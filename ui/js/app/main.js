@@ -37,6 +37,7 @@
     bench: null,
     configs: [],
     manualMain: null,
+    runError: null,
     coreId: 'm4',
     cores: ['m4'],
     coreModels: {},
@@ -152,14 +153,9 @@
     const el = U.$('#status');
     const h = R.helper;
     if (h.online) {
-      const tcs = h.status.toolchains || [];
-      const tc =
-        tcs.find((t) => t.id === S.toolchain) ||
-        tcs.find((t) => t.id === h.status.default_toolchain) ||
-        tcs.find((t) => t.kind === 'gcc') ||
-        tcs[0];
+      const tc = R.pickToolchain(h.status.toolchains || [], S.toolchain, h.status.default_toolchain);
       el.innerHTML = tc
-        ? `<span class="dot ok"></span>${U.esc(tc.kind === 'gcc' ? 'GCC ' : 'clang ')}${U.esc(tc.version)}<small>${U.esc(tc.source)}</small>`
+        ? `<span class="dot ${tc.problem ? 'warn' : 'ok'}"></span>${U.esc(tc.kind === 'gcc' ? 'GCC ' : 'clang ')}${U.esc(tc.version)}<small>${tc.problem ? '<button class="lnk" data-go="ustawienia">niekompletny</button>' : U.esc(tc.source)}</small>`
         : `<span class="dot warn"></span>helper działa, brak kompilatora <button class="lnk" data-go="ustawienia">pobierz GCC</button>`;
     } else
       el.innerHTML = `<span class="dot off"></span>tryb offline<small>dane demo · <button class="lnk" data-go="ustawienia">jak kompilować?</button></small>`;
@@ -215,6 +211,7 @@
     }
     const hash = U.hash(JSON.stringify(vs));
     S.running = true;
+    S.runError = null;
     S.progress = { phase: 'build', done: 0, total: vs.length * cfgs.length, log: [] };
     renderRunbar();
     try {
@@ -235,9 +232,19 @@
         }
       }
       await analyzeBuilds(res, vs, cfgs, hash, !R.helper.online || !!opts.demo);
-      U.toast(`Gotowe: ${S.results.order.length} buildów`, 'ok');
+      const total = S.results.order.length;
+      const failed = S.results.order.filter((k) => S.results.builds.get(k).error).length;
+      if (!failed) U.toast(`Gotowe: ${total} buildów`, 'ok');
+      else
+        U.toast(
+          failed === total
+            ? `Żaden z ${total} buildów się nie udał. Błędy kompilatora są pod przyciskiem „Kompiluj i porównaj”.`
+            : `Gotowe: ${total - failed} z ${total} buildów. ${failed} z błędem (szczegóły pod przyciskiem „Kompiluj i porównaj”).`,
+          'err',
+        );
     } catch (e) {
       console.error(e);
+      S.runError = e.message;
       U.toast('Błąd: ' + e.message, 'err');
     }
     S.running = false;
@@ -448,6 +455,12 @@
         e.preventDefault();
         setTab(g.dataset.go);
       }
+      const lg = e.target.closest('[data-log]');
+      if (lg) {
+        e.preventDefault();
+        CL.App.showLog(lg.dataset.log);
+      }
+      if (e.target.closest('[data-close]')) U.$('#modal').classList.remove('show');
     });
     document.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {

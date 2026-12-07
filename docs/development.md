@@ -6,7 +6,7 @@
 |---|---|
 | Python 3.10+ | helper, testy helpera, generatory |
 | Node.js 20+ | testy JavaScript, ESLint, Prettier, generator lekcji |
-| `arm-none-eabi-gcc` z newlib | regresja firmware z GCC (np. pakiety `gcc-arm-none-eabi libnewlib-arm-none-eabi` w Ubuntu) |
+| `arm-none-eabi-gcc` z newlib | regresja firmware z GCC (np. pakiety `gcc-arm-none-eabi libnewlib-arm-none-eabi` w Ubuntu 24.04; GCC z picolibc nie jest obsługiwany) |
 | clang z obsługą ARM, `ld.lld`, `llvm-mc`, `llvm-objcopy`, `llvm-objdump` | lekcje, dane demo, testy modelu czasowego i dekodera |
 | ruff 0.16.9 | lint i formatowanie Pythona |
 

@@ -22,6 +22,18 @@ i w folderze `toolchains/` repozytorium. Clang z obsługą ARM (i `ld.lld`) też
 używają uproszczonej biblioteki C i soft-float z `runtime/clang` zamiast newlib i libgcc, więc czasy funkcji
 programowych float/double różnią się od GCC.
 
+Programy testowe są linkowane z newlib-nano (`--specs=nano.specs`). GCC ze STM32CubeIDE, STM32CubeCLT, Arm GNU
+Toolchain i xPack („Pobierz GCC”) ma ją w komplecie. Z kompilatorami z pakietów dystrybucji bywa inaczej, a Ustawienia
+pokazują wtedy kompilator z opisem braku i nie wybierają go domyślnie:
+
+- **GCC bez biblioteki C** (`stdint.h: No such file or directory`): GCC szuka jej względem własnego katalogu
+  instalacji, a dystrybucje dostarczają ją osobno. W wydaniach, w których `gcc-arm-none-eabi` używa newlib
+  (np. Ubuntu 24.04, Debian 13), doinstaluj `libnewlib-arm-none-eabi`.
+- **GCC z picolibc**: od 2026 roku Debian testing i unstable budują `gcc-arm-none-eabi` z biblioteką picolibc
+  (pakiet `picolibc-arm-none-eabi`), a `libnewlib-arm-none-eabi` koliduje z tym kompilatorem. CortexLab nie obsługuje
+  jeszcze picolibc, więc użyj jednego z kompilatorów wymienionych wyżej.
+- **clang bez lld** (`invalid linker name in argument '-fuse-ld=lld'`): doinstaluj pakiet `lld`.
+
 W zakładce **Ustawienia**:
 
 - **Wskaż GCC**: ścieżka do pliku `arm-none-eabi-gcc` albo do folderu `bin` (przycisk „Przeglądaj…” otwiera
@@ -29,8 +41,9 @@ W zakładce **Ustawienia**:
 - **Pobierz GCC**: po kliknięciu i potwierdzeniu pobiera xPack GNU Arm Embedded GCC (ok. 150–300 MB), sprawdza sumę
   SHA-256, rozpakowuje do `toolchains/` i ustawia jako domyślny. Gdy GitHub jest niedostępny, próbuje oficjalnych
   paczek Arm. Pobieranie można przerwać.
-- **Autotest kompilatora**: kompiluje program testowy dla każdego rdzenia (także z LTO, soft-float i `-Ofast`),
-  uruchamia go w emulatorze i porównuje wyniki z oczekiwanymi.
+- **Autotest kompilatora**: kompiluje program testowy zaznaczonym kompilatorem dla każdego rdzenia (także z LTO,
+  soft-float i `-Ofast`), uruchamia go w emulatorze i porównuje wyniki z oczekiwanymi. Przy błędzie pełny log
+  i polecenia są pod „pełny log i polecenia”.
 
 ## Zakładka Kod
 
@@ -42,10 +55,14 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
   LTO tak/nie, FPU kontra CPU, Wszystkie rdzenie). Każda konfiguracja to poziom optymalizacji, LTO, tryb FPU i dodatkowe
   flagi.
 - **Co mierzymy**: funkcja benchmarku i jej argumenty. Bufory wypełniane są deterministycznie (sinus, szum, rampa,
-  zera albo własne dane CSV), więc każdy build dostaje te same dane.
+  zera albo własne dane CSV), więc każdy build dostaje te same dane. Parametry o nazwach rozmiaru (`n`, `len`,
+  `n_len`, `blockSize`…) dostają wartość `N`, a liczba współczynników (`taps`, `numTaps`, `c_len`, `h_len`…) 32.
+  Sprawdź te wartości przed pomiarem: dla innych nazw parametr dostaje 1.
 - **Powtórzenia**: przy wartości 2 lub większej pierwsze wywołanie mierzy potok „zimny”, kolejne „rozgrzany”
   (predyktor skoków M7, ART, cache).
 - **Ctrl+Enter** albo „Kompiluj i porównaj” uruchamia wszystkie buildy.
+- **Błędy**: gdy build się nie uda, pod przyciskiem pojawiają się pierwsze komunikaty kompilatora lub linkera
+  (jednakowe błędy wielu konfiguracji są zgrupowane), a „pełny log” pokazuje całe wyjście i polecenia.
 
 ### Testy jednostkowe
 
@@ -93,8 +110,13 @@ Makra harnessu: `CL_IRQ_ENABLE(n)`, `CL_IRQ_DISABLE(n)`, `CL_IRQ_PEND(n)`, `CL_I
 ## Zakładka Testy
 
 Macierz test × konfiguracja. Wiersz „wyjścia” porównuje wyniki benchmarku z buildem referencyjnym: `=` oznacza
-identyczne bity, `≈n` różnicę o n ULP (np. inna kolejność dodawania przy `-ffast-math` albo VFMA zamiast
+identyczne bity, `≈n` różnicę o n ULP skali wyjścia (np. inna kolejność dodawania przy `-ffast-math` albo VFMA zamiast
 VMUL+VADD).
+
+ULP to odstęp między sąsiednimi liczbami float32 i rośnie razem z wartością. „ULP skali” dzieli największą różnicę
+|Δ| przez ten odstęp przy największej wartości danego wyjścia. „Max ULP elementu” liczy kroki dla każdej liczby osobno
+i przy wynikach bliskich zera bywa bardzo duży mimo pomijalnej różnicy: w przykładzie FFT prążki bliskie zera dają
+setki milionów ULP elementu, a ULP skali wynosi ok. 5.
 
 ## Zakładki Sugestie i Optymalizator
 

@@ -527,7 +527,7 @@
     const h = R.helper;
     const st = h.status || {};
     const tcs = h.online ? st.toolchains || [] : [];
-    const cur = S.toolchain || st.default_toolchain || (tcs.find((t) => t.kind === 'gcc') || tcs[0] || {}).id;
+    const cur = (R.pickToolchain(tcs, S.toolchain, st.default_toolchain) || {}).id;
     const core = S.core,
       mem = core.mem || {};
     const hasGcc = tcs.some((t) => t.kind === 'gcc');
@@ -577,7 +577,7 @@
         h.online
           ? `
         ${!hasGcc ? `<div class="callout"><b>Nie znaleziono arm-none-eabi-gcc.</b> Wskaż istniejący GCC (np. ze STM32CubeIDE albo CubeCLT) albo pobierz go jednym kliknięciem. Nic nie jest pobierane bez Twojej decyzji.</div>` : ''}
-        ${tcs.length ? `<div class="tclist">${tcs.map((t) => `<label class="tc"><input type="radio" name="tc" value="${esc(t.id)}"${t.id === cur ? ' checked' : ''}><b>${esc(t.kind === 'gcc' ? 'GCC ' + t.version : 'clang ' + t.version)}</b><small>${esc(t.source)} · <code>${esc(t.path)}</code></small></label>`).join('')}</div>` : ''}
+        ${tcs.length ? `<div class="tclist">${tcs.map((t) => `<label class="tc"><input type="radio" name="tc" value="${esc(t.id)}"${t.id === cur ? ' checked' : ''}><b>${esc(t.kind === 'gcc' ? 'GCC ' + t.version : 'clang ' + t.version)}</b><small>${esc(t.source)} · <code>${esc(t.path)}</code></small>${t.problem ? `<small class="err">Niekompletny: ${esc(t.problem)}</small>` : ''}</label>`).join('')}</div>` : ''}
         <h3 class="mt">Wskaż GCC</h3>
         <div class="row"><label class="fld grow">Ścieżka do arm-none-eabi-gcc albo folderu bin <input id="tcPath" placeholder="${st.platform === 'win32' ? 'C:\\ST\\STM32CubeIDE_1.16.0\\…\\tools\\bin' : '/opt/st/stm32cubeide/…/tools/bin'}"></label><button class="btn" id="tcBrowse">Przeglądaj…</button><button class="btn" id="tcAdd">Dodaj</button></div>
         <h3 class="mt">Pobierz GCC</h3>
@@ -698,8 +698,9 @@
       U.$('#tcTest', el).onclick = async () => {
         const out = U.$('#tcTestRes', el);
         out.innerHTML = '<p class="muted">Kompiluję…</p>';
+        const checked = U.$('input[name=tc]:checked', el);
         try {
-          out.innerHTML = await selftest(cur);
+          out.innerHTML = await selftest(checked ? checked.value : S.toolchain || cur);
         } catch (e) {
           out.innerHTML = `<div class="err">${esc(e.message)}</div>`;
         }
@@ -774,15 +775,18 @@
         } catch (e) {
           msg = e.message;
         }
-      } else
-        msg =
-          (it.stage === 'link' ? 'błąd linkowania: ' : 'błąd kompilacji: ') +
-          (it.log || '').split('\n').slice(-4).join(' ');
+      } else msg = (it.stage === 'link' ? 'błąd linkowania: ' : 'błąd kompilacji: ') + CL.App.errExcerpt(it, 2);
+      const details = it.ok
+        ? ''
+        : `<details><summary>pełny log i polecenia</summary><pre class="log">${esc([it.log || '', ...(it.cmds || [])].join('\n\n'))}</pre></details>`;
       rows.push(
-        `<tr><td>${esc(EX.cfgLabel(it.cfg))}</td><td class="${ok ? 'good' : 'badt'}">${ok ? 'OK' : 'BŁĄD'}</td><td class="n">${run && run.benches[0] ? U.fmt(run.benches[0].cycles) : '–'}</td><td class="n">${sz != null ? U.fmtB(sz) : ''}</td><td><small>${esc(msg)}</small>${!it.ok && it.cmds && it.cmds[0] ? `<details><summary>polecenie</summary><code class="blk">${esc(it.cmds[0])}</code></details>` : ''}</td></tr>`,
+        `<tr><td>${esc(EX.cfgLabel(it.cfg))}</td><td class="${ok ? 'good' : 'badt'}">${ok ? 'OK' : 'BŁĄD'}</td><td class="n">${run && run.benches[0] ? U.fmt(run.benches[0].cycles) : '–'}</td><td class="n">${sz != null ? U.fmtB(sz) : ''}</td><td><small>${esc(msg)}</small>${details}</td></tr>`,
       );
     }
     const nOk = rows.filter((r) => r.includes('>OK<')).length;
-    return `<p><b>${nOk}/${rows.length}</b> konfiguracji działa · ${esc(res.toolchain.banner)}</p><div class="scroll"><table class="tbl"><thead><tr><th>konfiguracja</th><th>wynik</th><th class="n">cykle</th><th class="n">flash</th><th>szczegóły</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+    const problem = res.toolchain.problem
+      ? `<p class="err">Ten kompilator jest niekompletny: ${esc(res.toolchain.problem)}</p>`
+      : '';
+    return `${problem}<p><b>${nOk}/${rows.length}</b> konfiguracji działa · ${esc(res.toolchain.banner)}</p><div class="scroll"><table class="tbl"><thead><tr><th>konfiguracja</th><th>wynik</th><th class="n">cykle</th><th class="n">flash</th><th>szczegóły</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
   }
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

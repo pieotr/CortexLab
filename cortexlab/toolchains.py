@@ -3,7 +3,10 @@
 A toolchain is described by a plain dict (it is sent to the UI as JSON)::
 
     {"id": "gcc:1a2b3c4d", "kind": "gcc" | "clang", "path": ..., "version": "14.2.1",
-     "banner": first line of --version, "source": where it was found}
+     "banner": first line of --version, "source": where it was found,
+     "problem": None or why builds will fail (missing newlib or lld)}
+
+Incomplete toolchains stay in the list, so the user sees what to install, but are never chosen by default.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import re
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -29,6 +33,45 @@ def _gcc_banner(gcc: str) -> str | None:
     if code != 0:
         return None
     return out.splitlines()[0].strip() if out else "?"
+
+
+_USE_COMPLETE_GCC = "Użyj GCC ze STM32CubeIDE, STM32CubeCLT, Arm GNU Toolchain albo przycisku „Pobierz GCC”."
+
+
+def _gcc_problem(gcc: str) -> str | None:
+    """Why this GCC cannot build CortexLab benchmarks, or ``None``.
+
+    CortexLab links with newlib-nano (``nano.specs``). GCC looks for the C library relative to its own install
+    folder, and distribution packages ship it separately: ``libnewlib-arm-none-eabi`` in older releases, while
+    newer Debian packages build ``gcc-arm-none-eabi`` around picolibc, which CortexLab does not support.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        src, out = Path(tmp) / "probe.c", Path(tmp) / "probe.i"
+        src.write_text("#include <stdint.h>\n#include <string.h>\n#ifdef __PICOLIBC__\nCL_PICOLIBC\n#endif\n")
+        code, _, _ = run([gcc, "-E", "-P", str(src), "-o", str(out)], timeout=20)
+        picolibc = code == 0 and out.exists() and "CL_PICOLIBC" in out.read_text(encoding="utf-8", errors="replace")
+    if code != 0:
+        return (
+            "brak biblioteki C dla arm-none-eabi (stdint.h). Jeśli dystrybucja ma pakiet libnewlib-arm-none-eabi, "
+            "doinstaluj go. Jeśli koliduje on z gcc-arm-none-eabi (Debian testing i unstable), ten GCC używa "
+            "picolibc, której CortexLab nie obsługuje. " + _USE_COMPLETE_GCC
+        )
+    if picolibc:
+        return "ten GCC używa biblioteki picolibc, a CortexLab linkuje z newlib-nano. " + _USE_COMPLETE_GCC
+    code, out_text, _ = run([gcc, "-print-file-name=nano.specs"], timeout=20)
+    found = out_text.strip().splitlines()[-1] if code == 0 and out_text.strip() else ""
+    if not (Path(found).is_absolute() and Path(found).exists()):
+        return "brak newlib-nano (nano.specs), z którym CortexLab linkuje programy testowe. " + _USE_COMPLETE_GCC
+    return None
+
+
+def _clang_problem(clang: str) -> str | None:
+    """Why this clang cannot link CortexLab benchmarks (they need ``ld.lld``), or ``None``."""
+    code, out, _ = run([clang, "-print-prog-name=ld.lld"], timeout=20)
+    found = out.strip().splitlines()[-1] if code == 0 and out.strip() else "ld.lld"
+    if (Path(found).is_absolute() and Path(found).exists()) or shutil.which(found):
+        return None
+    return "brak linkera lld (ld.lld). W Debianie i Ubuntu doinstaluj pakiet lld."
 
 
 def _clang_banner(clang: str) -> str | None:
@@ -156,6 +199,7 @@ def detect(force: bool = False) -> list[dict]:
                     "version": _version(banner),
                     "banner": banner,
                     "source": source,
+                    "problem": _gcc_problem(str(gcc)),
                 }
             )
     clang = shutil.which("clang")
@@ -170,6 +214,7 @@ def detect(force: bool = False) -> list[dict]:
                     "version": _version(banner),
                     "banner": banner,
                     "source": "PATH (clang + lld)",
+                    "problem": _clang_problem(clang),
                 }
             )
     _cache.update(t=time.time(), list=found)
@@ -177,7 +222,7 @@ def detect(force: bool = False) -> list[dict]:
 
 
 def get(tc_id: str | None) -> dict:
-    """Return the requested toolchain, else the saved default, else the first GCC, else anything."""
+    """Return the requested toolchain, else the saved default, else the first complete GCC, else anything."""
     available = detect()
     if not available:
         raise RuntimeError(
@@ -189,7 +234,8 @@ def get(tc_id: str | None) -> dict:
             match = next((t for t in available if t["id"] == want), None)
             if match:
                 return match
-    return next((t for t in available if t["kind"] == "gcc"), available[0])
+    complete = [t for t in available if not t.get("problem")] or available
+    return next((t for t in complete if t["kind"] == "gcc"), complete[0])
 
 
 def tool_path(tc: dict, name: str) -> str:

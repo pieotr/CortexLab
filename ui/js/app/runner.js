@@ -48,6 +48,18 @@
       await U.sleep(350);
     }
   };
+  /** Toolchain used by builds: the chosen one, else the saved default, else the first complete GCC (as the helper). */
+  R.pickToolchain = (tcs, id, def) => {
+    const ok = tcs.filter((t) => !t.problem);
+    return (
+      tcs.find((t) => t.id === id) ||
+      tcs.find((t) => t.id === def) ||
+      ok.find((t) => t.kind === 'gcc') ||
+      ok[0] ||
+      tcs[0] ||
+      null
+    );
+  };
   R.fetchBytes = async (url) => {
     const r = await fetch(R.helper.base + url);
     if (!r.ok) throw new Error('Nie mogę pobrać ' + url);
@@ -149,6 +161,16 @@
     R.groupBenches(CL.Machine.run(elf, { core, traceBench: benchId, traceLimit: limit || 3000, maxIns: 40e6 }));
 
   // ---- porównanie wyjść (ULP dla float)
+  /** Odstęp między sąsiednimi liczbami float32 przy wartości |x|. */
+  function ulpAt(x) {
+    x = Math.abs(Math.fround(x));
+    if (!Number.isFinite(x)) return NaN;
+    if (x < 1.1754943508222875e-38) return 1.401298464324817e-45; // subnormale: stały krok 2^-149
+    let e = Math.floor(Math.log2(x));
+    if (2 ** e > x) e--;
+    return 2 ** (e - 23);
+  }
+  R.ulpAt = ulpAt;
   function ulp32(a, b) {
     if (Number.isNaN(a) || Number.isNaN(b)) return Number.isNaN(a) && Number.isNaN(b) ? 0 : Infinity;
     const ia = CL.Thumb.f32bits(a) | 0,
@@ -189,6 +211,8 @@
         maxAbs,
         maxRel,
         maxUlp,
+        // |Δ| w krokach float32 przy największej wartości wyjścia: nie rośnie sztucznie przy wynikach bliskich zera
+        scaleUlp: o.type === 'f32' && refMax > 0 && Number.isFinite(maxAbs) ? maxAbs / ulpAt(refMax) : maxUlp,
         refMax,
         lenMismatch: o.values.length !== r.values.length,
         exact: diff === 0 && o.values.length === r.values.length,

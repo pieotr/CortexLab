@@ -100,9 +100,20 @@
     return String(v | 0);
   }
 
-  const SIZE_NAMES =
-    /^(n|len|length|size|count|cnt|num|block|blockSize|block_size|N|numSamples|samples|nsamples|liczba|dlugosc|rozmiar)$/i;
-  const TAP_NAMES = /^(taps|numTaps|ntaps|order|m|M|k|K)$/;
+  // parametry rozmiaru: n, len, blockSize, n_len, x_len, numSamples… → N
+  const SIZE_NAMES = new RegExp(
+    '^(n|len|length|size|count|cnt|num|block|blocksize|block_size|samples|nsamples|liczba|dlugosc|rozmiar' +
+      '|(n|x|in|input|src|data|sig|signal|buf|block|sample|samples|frame)_?(len|length|size|count|cnt|num|n)' +
+      '|(len|num|n)_?(x|in|src|data|samples|elems|elements|points|items))$',
+    'i',
+  );
+  // liczba współczynników filtru: taps, numTaps, order, c_len, h_len, coef_len, numCoeffs… → 32
+  const TAP_NAMES = new RegExp(
+    '^(taps|numtaps|ntaps|order|m|k' +
+      '|(c|h|w|k|coef|coefs|coeff|coeffs|filt|filter|kernel|tap|wsp)_?(len|length|size|count|cnt|num|n)' +
+      '|(num|n)_?(coef|coefs|coeff|coeffs|taps))$',
+    'i',
+  );
   function guessSpec(func) {
     const args = func.params.map((p) => {
       const et = C.elemType(p.base);

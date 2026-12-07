@@ -3,6 +3,37 @@
 Format według [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracja według
 [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [2.1.2] - 2026-12-08
+
+Poprawki po pierwszych testach na Debianie (GCC ze STM32CubeIDE, GCC i clang z pakietów systemu).
+
+### Poprawione
+
+- Przycisk „log” na stronie „Wszystkie buildy się nie powiodły” nic nie robił (brak obsługi kliknięcia). Przyciski
+  logu w całej aplikacji obsługuje teraz jeden wspólny mechanizm.
+- Błędy kompilacji są widoczne od razu: pod przyciskiem „Kompiluj i porównaj” i na górze Porównania pojawiają się
+  pierwsze komunikaty kompilatora lub linkera (ścieżki skrócone do nazw plików, jednakowe błędy wielu konfiguracji
+  zgrupowane). Wcześniej przy częściowo udanym przebiegu porównanie pokazywało udane buildy, a błąd był tylko w wierszu
+  tabeli. Powiadomienie mówi, ile buildów się nie udało; przerwana kompilacja zostawia komunikat nad poprzednimi
+  wynikami.
+- Okno logu pokazuje najpierw pierwsze błędy i niezdefiniowane symbole z podpowiedzią, polecenia są zwinięte.
+- Autotest kompilatora używał kompilatora zaznaczonego przy otwarciu Ustawień, a nie aktualnie zaznaczonego. Przy błędzie
+  pokazuje pełny log i polecenia.
+- Wykrywanie kompilatorów sprawdza, czy da się nimi zbudować program testowy: GCC bez biblioteki C (`stdint.h: No
+  such file or directory`), GCC z picolibc (nowe pakiety Debiana) albo bez `nano.specs` oraz clang bez `ld.lld` są
+  pokazywane z opisem braku i nie są wybierane domyślnie.
+- Zakładka Kod rozpoznaje więcej nazw parametrów rozmiaru (`n_len`, `x_len`, `numSamples`…) i liczby współczynników
+  (`c_len`, `h_len`, `numCoeffs`…). Wcześniej dostawały wartość 1, więc pomiar obejmował pustą pętlę.
+- Zakładka Testy: komórka `≈n` i tabela wyjść pokazują „ULP skali” (największa różnica w odstępach float32 przy
+  największej wartości wyjścia) obok ULP najgorszego elementu. Sam ULP elementu przy wynikach bliskich zera dochodził do
+  setek milionów (np. prążki FFT), choć różnica była pomijalna; notka nie twierdzi już, że duża wartość zawsze oznacza
+  błąd.
+
+### Dokumentacja
+
+- Przewodnik: kompilatory z pakietów dystrybucji (newlib, picolibc, lld), panel błędów, rozpoznawanie parametrów,
+  ULP skali.
+
 ## [2.1.1] - 2026-12-07
 
 Poprawki CI; aplikacja i jej treść bez zmian.

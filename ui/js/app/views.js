@@ -150,7 +150,8 @@
             <button class="btn" id="cAdd">Dodaj</button></div>
         </div>
         <div class="runbar panel"><button class="btn pri run" id="runBtn">Kompiluj i porównaj</button><div class="prog"></div></div>
-        ${S.results ? miniResults() : ''}
+        ${S.runError ? `<div class="panel failp" role="alert"><h3>Kompilacja przerwana</h3><pre class="log">${esc(S.runError)}</pre><p class="muted">Wyniki poniżej pochodzą z poprzedniego uruchomienia.</p></div>` : ''}
+        ${S.results ? failPanel() + miniResults() : ''}
       </div>
     </div>
   </section>`;
@@ -577,7 +578,7 @@
     const ks = keysOk();
     const all = S.results.order;
     if (!ks.length) {
-      el.innerHTML = `<section class="band"><h1>Wszystkie buildy się nie powiodły</h1>${failList(all)}</section>`;
+      el.innerHTML = `<section class="band"><h1>Wszystkie buildy się nie powiodły</h1>${failPanel('Błędy kompilatora')}</section>`;
       return;
     }
     const ms = ks.map(M);
@@ -617,6 +618,7 @@
   <section class="band">
     <div class="head2"><div><h1>${esc(finding)}</h1><p class="lede">${ms.length} buildów, benchmark „${esc(best.bench.name)}”, modele: ${esc([...new Set(ms.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag" title="Przykłady skompilowane wcześniej clangiem z uproszczoną biblioteką C i soft-float CortexLab (bez newlib i libgcc). Czasy programowych funkcji float/double różnią się od buildów GCC.">dane demo (clang)</span>' : ''} · toolchain: ${esc(S.results.toolchain ? S.results.toolchain.banner : '?')}</p></div>
       <div class="row">${benchPicker()}<label class="fld">Bazowy build <select id="baseSel">${ks.map((k) => `<option value="${esc(k)}"${k === S.base ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div></div>
+    ${failPanel()}
     <div class="kpis">
       <div class="kpi"><span>Najszybciej</span><b>${U.fmt(best.cyc)}</b><small>cykli · ${U.fmtUs(best.cyc, best.mhz)} · ${esc(best.label)}</small></div>
       <div class="kpi"><span>Najmniejszy flash</span><b>${U.fmtB(small.flash)}</b><small>${esc(small.label)}</small></div>
@@ -812,29 +814,74 @@
           A.setTab('potok');
         }),
     );
-    U.$$('[data-log]', el).forEach((b) => (b.onclick = () => showLog(b.dataset.log)));
   };
+  /** ULP do wyświetlenia: ułamki jako „<1”, resztę zaokrąglamy. */
+  function fmtUlp(n) {
+    return n > 0 && n < 1 ? '<1' : U.fmt(Math.round(n || 0));
+  }
   function geo(a) {
     return Math.exp(a.reduce((s, x) => s + Math.log(x), 0) / a.length);
   }
-  function failList(keys) {
-    return (
-      '<ul>' +
-      keys
-        .map((k) => {
-          const b = S.results.builds.get(k);
-          return `<li>${esc(k)}: ${esc(b.error || '')} <button class="lnk" data-log="${esc(k)}">log</button></li>`;
-        })
-        .join('') +
-      '</ul>'
+  /** First compiler/linker messages of a failed build; build-directory paths are cut to file names. */
+  function errExcerpt(b, max) {
+    const lines = String(b.log || '')
+      .split('\n')
+      .map((l) =>
+        l
+          .replace(/^\[[^\]]+\]\s*/, '')
+          .replace(/(?:[A-Za-z]:)?(?:[\\/][^\s\\/:]+)+[\\/]([^\s\\/:]+)(?=:)/g, '$1')
+          .trimEnd(),
+      )
+      .filter(Boolean);
+    let hits = lines.filter((l) =>
+      /\berror\b|undefined reference|multiple definition|overflowed|No such file|cannot find|not found/i.test(l),
     );
+    if (hits.length > 1)
+      hits = hits.filter((l) => !/ld returned \d+ exit status|command failed with exit code/.test(l));
+    return (hits.length ? hits : lines.slice(-3)).slice(0, max || 5).join('\n');
   }
+  CL.App.errExcerpt = errExcerpt;
+
+  /** Failed builds of the last run, grouped by variant and message (one error usually repeats in every config). */
+  function failPanel(title) {
+    const fails = S.results.order.map(M).filter((m) => m && !m.ok);
+    if (!fails.length) return '';
+    const groups = new Map();
+    for (const m of fails) {
+      const msg = m.b.ok ? m.b.error || 'błąd' : errExcerpt(m.b) || m.b.error || 'błąd';
+      const id = m.v.id + '\n' + msg;
+      if (!groups.has(id)) groups.set(id, { m, msg, labels: [] });
+      groups.get(id).labels.push(m.c.label);
+    }
+    const shown = [...groups.values()].slice(0, 6);
+    const configsOf = (vid) => S.results.order.filter((k) => k.startsWith(vid + '|')).length;
+    const where = (g) =>
+      g.labels.length > 1 && g.labels.length === configsOf(g.m.v.id)
+        ? `wszystkie konfiguracje (${g.labels.length})`
+        : g.labels.length > 4
+          ? `${g.labels.slice(0, 3).join(', ')} i ${g.labels.length - 3} innych`
+          : g.labels.join(', ');
+    return `<div class="panel failp" role="alert"><h3>${esc(title || `${fails.length} z ${S.results.order.length} buildów nie powiodło się`)}</h3>${shown
+      .map(
+        (g) =>
+          `<div class="failg"><p><b>${esc(g.m.v.id)}</b> · ${esc(where(g))}: ${esc(g.m.b.error || 'błąd')} <button class="lnk" data-log="${esc(g.m.key)}">pełny log</button></p><pre class="log">${esc(g.msg)}</pre></div>`,
+      )
+      .join(
+        '',
+      )}${groups.size > shown.length ? `<p class="muted">Pozostałe błędy: tabela „Wszystkie buildy” w zakładce Porównanie.</p>` : ''}</div>`;
+  }
+
   function showLog(key) {
-    const b = S.results.builds.get(key);
+    const b = S.results && S.results.builds.get(key);
+    if (!b) return;
+    const und = b.undefined || [];
+    const first = b.ok ? '' : errExcerpt(b, 8);
     const m = U.$('#modal');
-    m.innerHTML = `<div class="dlg wide" role="dialog" aria-modal="true"><h2>Log: ${esc(key)}</h2>${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}${b.undefined && b.undefined.length ? `<p>Niezdefiniowane symbole: <code>${esc(b.undefined.join(', '))}</code></p>` : ''}<h3>Polecenia</h3><pre class="log">${esc((b.cmds || []).join('\n\n') || '(dane demo — brak poleceń)')}</pre><h3>Komunikaty kompilatora</h3><pre class="log">${esc(b.log || '(brak)')}</pre>${b.run && b.run.periph ? `<p class="note">Kod odwołał się ${b.run.periph}× do peryferiów (0x4000_0000+). W emulatorze odczyty dają 0, a zapisy są ignorowane.</p>` : ''}<div class="row end"><button class="btn pri" onclick="document.getElementById('modal').classList.remove('show')">Zamknij</button></div></div>`;
+    m.innerHTML = `<div class="dlg wide" role="dialog" aria-modal="true" aria-labelledby="logT"><h2 id="logT">Log: ${esc(key)}</h2>${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}${first ? `<h3>Pierwsze błędy</h3><pre class="log">${esc(first)}</pre>` : ''}${und.length ? `<p>Niezdefiniowane symbole: <code>${esc(und.join(', '))}</code>. Kod je wywołuje, ale żaden plik ich nie definiuje: dodaj plik z definicją (+ plik) albo usuń wywołanie.</p>` : ''}<h3>Komunikaty kompilatora</h3><pre class="log">${esc(b.log || '(brak)')}</pre><details><summary>Polecenia kompilatora</summary><pre class="log">${esc((b.cmds || []).join('\n\n') || '(dane demo — brak poleceń)')}</pre></details>${b.run && b.run.periph ? `<p class="note">Kod odwołał się ${b.run.periph}× do peryferiów (0x4000_0000+). W emulatorze odczyty dają 0, a zapisy są ignorowane.</p>` : ''}<div class="row end"><button class="btn pri" data-close>Zamknij</button></div></div>`;
     m.classList.add('show');
+    U.$('[data-close]', m).focus();
   }
+  CL.App.showLog = showLog;
 
   // =================================================================== POTOK
   V.potok = (el) => {
@@ -1013,12 +1060,18 @@
       if (!c.length) return '<td class="c na">·</td>';
       const exact = c.every((x) => x.exact);
       const maxUlp = Math.max(...c.map((x) => x.maxUlp || 0));
+      const scaleUlp = Math.max(...c.map((x) => x.scaleUlp || 0));
       const maxAbs = Math.max(...c.map((x) => x.maxAbs || 0));
       const miss = c.some((x) => x.missing || x.lenMismatch);
-      return `<td class="c ${miss ? 'fail' : exact ? 'pass' : 'warn'}" data-out="${esc(k)}" data-tip="${esc(exact ? 'identyczne bit w bit' : miss ? 'brak/inna długość wyjścia' : 'różnica: max ' + U.fmt(maxUlp) + ' ULP, |Δ| ' + maxAbs.toExponential(2))}">${miss ? '✗' : exact ? '=' : '≈' + (maxUlp ? U.fmt(maxUlp) : '')}</td>`;
+      const tip = exact
+        ? 'identyczne bit w bit'
+        : miss
+          ? 'brak/inna długość wyjścia'
+          : `różnica: ${fmtUlp(scaleUlp)} ULP skali wyjścia, ${U.fmt(maxUlp)} ULP najgorszego elementu, |Δ| ${maxAbs.toExponential(2)}`;
+      return `<td class="c ${miss ? 'fail' : exact ? 'pass' : 'warn'}" data-out="${esc(k)}" data-tip="${esc(tip)}">${miss ? '✗' : exact ? '=' : '≈' + (scaleUlp ? fmtUlp(scaleUlp) : '')}</td>`;
     };
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>${esc(header)}</h1><p class="lede">Każdy test uruchamiany w emulatorze dla każdego wariantu i konfiguracji. Wiersz „wyjścia” porównuje wyniki benchmarku z buildem referencyjnym: = to identyczne bity, ≈n to różnica o n ULP (np. inna kolejność dodawania przy -Ofast).</p></div>
+    <div class="head2"><div><h1>${esc(header)}</h1><p class="lede">Każdy test uruchamiany w emulatorze dla każdego wariantu i konfiguracji. Wiersz „wyjścia” porównuje wyniki benchmarku z buildem referencyjnym: = to identyczne bity, ≈n to różnica o n ULP skali wyjścia (np. inna kolejność dodawania przy -Ofast).</p></div>
     <label class="fld">Referencja <select id="refSel">${okKeys.map((k) => `<option value="${esc(k)}"${k === S.ref ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div>
     <div class="panel"><div class="scroll"><table class="tmx"><thead><tr><th rowspan="2">test</th>${groups.map((g, i) => `<th colspan="${g.ks.length}" class="vg" style="--c:${SER[i % 8]}">${esc(g.v.id)} · ${esc(g.v.name)}</th>`).join('')}</tr>
       <tr>${groups.map((g) => g.ks.map((k) => `<th class="cfg"><span>${esc(M(k).c.label)}</span></th>`).join('')).join('')}</tr></thead>
@@ -1052,8 +1105,8 @@
     const m = M(ts.k);
     if (ts.out) {
       const c = R.compareOutputs(M(S.ref).run.outputs, m.run.outputs);
-      return `<h2>Wyjścia: ${esc(m.label)} vs ${esc(M(S.ref).label)}</h2><div class="scroll"><table class="tbl"><thead><tr><th>wyjście</th><th class="n">elementów</th><th class="n">różnych</th><th class="n">max |Δ|</th><th class="n">max względna</th><th class="n">max ULP</th></tr></thead><tbody>${c.map((x) => (x.missing ? `<tr><td>${esc(x.name)}</td><td colspan="5">brak w referencji</td></tr>` : `<tr><td>${esc(x.name)}</td><td class="n">${U.fmt(x.n)}</td><td class="n">${U.fmt(x.diff)}</td><td class="n">${x.maxAbs ? x.maxAbs.toExponential(3) : '0'}</td><td class="n">${x.maxRel ? x.maxRel.toExponential(2) : '0'}</td><td class="n">${x.type === 'f32' ? U.fmt(x.maxUlp) : '–'}</td></tr>`)).join('')}</tbody></table></div>
-    <p class="note">ULP to odległość w „krokach” float32. 1–4 ULP to zwykle skutek innej kolejności operacji albo fused multiply-add (VFMA). Duże wartości oznaczają prawdziwy błąd.</p>`;
+      return `<h2>Wyjścia: ${esc(m.label)} vs ${esc(M(S.ref).label)}</h2><div class="scroll"><table class="tbl"><thead><tr><th>wyjście</th><th class="n">elementów</th><th class="n">różnych</th><th class="n">max |Δ|</th><th class="n">max względna</th><th class="n">ULP skali</th><th class="n">max ULP elementu</th></tr></thead><tbody>${c.map((x) => (x.missing ? `<tr><td>${esc(x.name)}</td><td colspan="6">brak w referencji</td></tr>` : `<tr><td>${esc(x.name)}</td><td class="n">${U.fmt(x.n)}</td><td class="n">${U.fmt(x.diff)}</td><td class="n">${x.maxAbs ? x.maxAbs.toExponential(3) : '0'}</td><td class="n">${x.maxRel ? x.maxRel.toExponential(2) : '0'}</td><td class="n">${x.type === 'f32' ? fmtUlp(x.scaleUlp) : '–'}</td><td class="n">${x.type === 'f32' ? U.fmt(x.maxUlp) : '–'}</td></tr>`)).join('')}</tbody></table></div>
+    <p class="note">ULP to odstęp między sąsiednimi liczbami float32; rośnie razem z wartością. <b>ULP skali</b> to max |Δ| podzielone przez ten odstęp przy największej wartości wyjścia: 1–4 to zwykle inna kolejność działań albo VFMA zamiast VMUL + VADD, większe wartości wskazują inny algorytm (np. przybliżenie z tablicy) albo błąd. <b>Max ULP elementu</b> liczy kroki dla każdej liczby osobno, więc przy wynikach bliskich zera (np. pustych prążkach widma) bywa bardzo duży, choć różnica jest pomijalna.</p>`;
     }
     const t = m.run.tests.find((x) => x.name === ts.t);
     if (!t) return '';

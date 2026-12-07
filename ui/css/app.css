@@ -1219,6 +1219,19 @@ pre.log {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.failp {
+  border-left: 3px solid var(--bad);
+}
+.failp h3 {
+  color: var(--bad);
+}
+.failg + .failg {
+  margin-top: 12px;
+}
+.failg pre.log {
+  max-height: 160px;
+  margin-top: 6px;
+}
 .loopres {
   border-top: 1px solid var(--line);
   padding: 10px 0;
@@ -1405,6 +1418,10 @@ pre.log {
 .tc small {
   color: var(--muted);
   overflow-wrap: anywhere;
+}
+.tc small.err {
+  grid-column: 2;
+  color: var(--bad);
 }
 /* learn */
 .learn {

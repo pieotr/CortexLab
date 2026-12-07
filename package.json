@@ -1,6 +1,6 @@
 {
   "name": "cortexlab",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "private": true,
   "description": "Cortex-M optimisation lab: browser UI, Thumb-2 emulator and timing models",
   "license": "Apache-2.0",
