@@ -15,6 +15,8 @@ Poprawki CI; aplikacja i jej treść bez zmian.
   `configure-pages@v6`, `upload-pages-artifact@v5`, `deploy-pages@v5`, `action-gh-release@v3`); Node 20 nie jest już
   dostępny na runnerach GitHub.
 - `pages.yml` pomija publikację, gdy GitHub Pages nie jest włączone, zamiast kończyć się błędem.
+- `pages.yml` wysyła artefakt i publikuje go w osobnych jobach. `deploy-pages` uruchomione w tym samym jobie zaraz po
+  `upload-pages-artifact` czasem nie widziało artefaktu (`No artifacts named "github-pages" were found`).
 
 ## [2.1.0] - 2026-12-07
 

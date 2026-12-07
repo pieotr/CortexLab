@@ -33,13 +33,10 @@ jobs:
             echo "::notice::GitHub Pages is not enabled (Settings → Pages → Source: GitHub Actions); deployment skipped."
           fi
 
-  deploy:
+  build:
     needs: check
     if: needs.check.outputs.enabled == 'true'
     runs-on: ubuntu-24.04
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
       - run: python3 tools/build_standalone.py site/index.html
@@ -47,5 +44,15 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
+
+  # A separate job: deploy-pages run in the same job right after the upload sometimes sees no artifact
+  # ("No artifacts named github-pages were found", actions/deploy-pages#451).
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v5
