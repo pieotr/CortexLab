@@ -8,30 +8,34 @@ on:
 permissions:
   contents: read
 
+env:
+  # Style tools are pinned: a newer release may format the same code differently (see docs/development.md).
+  RUFF: ruff==0.16.9
+
 jobs:
   lint:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: npm install --no-audit --no-fund
       - run: npm run lint
-      - run: pipx run ruff check .
-      - run: pipx run ruff format --check cortexlab tools tests
+      - run: pipx run "$RUFF" check .
+      - run: pipx run "$RUFF" format --check cortexlab tools tests
 
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install toolchains (GCC from Ubuntu, clang/LLVM for lessons and demo builds)
@@ -50,9 +54,9 @@ jobs:
   standalone:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: python3 tools/build_standalone.py dist/cortexlab.html
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cortexlab-standalone
           path: dist/cortexlab.html

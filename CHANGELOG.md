@@ -3,6 +3,19 @@
 Format według [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracja według
 [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [2.1.1] - 2026-12-07
+
+Poprawki CI; aplikacja i jej treść bez zmian.
+
+### Poprawione
+
+- Lint w CI: ESLint i Prettier są przypięte do wersji, którymi sformatowano kod (10.1.0 i 3.8.1). Wcześniej zakres
+  `^3.8.1` instalował Prettier 3.9, który inaczej formatuje `ui/js/emu/thumb.js`. ruff w CI przypięty do 0.16.9.
+- Workflowy używają akcji na Node 24 (`checkout@v6`, `setup-node@v6`, `setup-python@v6`, `upload-artifact@v7`,
+  `configure-pages@v6`, `upload-pages-artifact@v5`, `deploy-pages@v5`, `action-gh-release@v3`); Node 20 nie jest już
+  dostępny na runnerach GitHub.
+- `pages.yml` pomija publikację, gdy GitHub Pages nie jest włączone, zamiast kończyć się błędem.
+
 ## [2.1.0] - 2026-12-07
 
 Pełna weryfikacja treści z dokumentacją Arm, modelami GCC, pomiarami i kodem CMSIS-DSP oraz repozytorium gotowe

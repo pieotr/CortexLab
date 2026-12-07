@@ -8,4 +8,4 @@ browser (``ui/js/emu``).
 Run it with ``python -m cortexlab``.
 """
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"

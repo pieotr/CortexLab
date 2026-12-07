@@ -12,10 +12,10 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: python3 tools/build_standalone.py dist/cortexlab.html
       - run: git archive --format=zip --prefix=cortexlab-${GITHUB_REF_NAME}/ -o dist/cortexlab-${GITHUB_REF_NAME}.zip HEAD
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/cortexlab.html

@@ -8,9 +8,11 @@
 | Node.js 20+ | testy JavaScript, ESLint, Prettier, generator lekcji |
 | `arm-none-eabi-gcc` z newlib | regresja firmware z GCC (np. pakiety `gcc-arm-none-eabi libnewlib-arm-none-eabi` w Ubuntu) |
 | clang z obsługą ARM, `ld.lld`, `llvm-mc`, `llvm-objcopy`, `llvm-objdump` | lekcje, dane demo, testy modelu czasowego i dekodera |
-| ruff | lint i formatowanie Pythona |
+| ruff 0.16.9 | lint i formatowanie Pythona |
 
-Helper nie ma zależności poza biblioteką standardową. `npm install` instaluje tylko ESLint i Prettier.
+Helper nie ma zależności poza biblioteką standardową. `npm install` instaluje tylko ESLint i Prettier, w wersjach
+przypiętych w `package.json`. Wersje narzędzi do stylu są przypięte (także ruff w `ci.yml`), bo nowsze wydania
+potrafią inaczej formatować ten sam kod. Podnosząc którąś z nich, sformatuj całe repozytorium w jednym commicie.
 
 ## Testy
 
@@ -81,5 +83,5 @@ CI sprawdza, czy `lessons_data.js` odpowiada źródłom lekcji.
 | Workflow | Działanie |
 |---|---|
 | `ci.yml` | lint (ESLint, Prettier, ruff), testy Pythona i JavaScript, regresja firmware z GCC i clangiem, artefakt `cortexlab.html` |
-| `pages.yml` | publikuje wersję jednoplikową na GitHub Pages (włącz w Settings → Pages → Source: GitHub Actions) |
+| `pages.yml` | publikuje wersję jednoplikową na GitHub Pages (włącz w Settings → Pages → Source: GitHub Actions); bez włączonego Pages publikacja jest pomijana |
 | `release.yml` | po wypchnięciu tagu `v*` tworzy wydanie z plikiem HTML i archiwum źródeł |

@@ -1,6 +1,6 @@
 {
   "name": "cortexlab",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "description": "Cortex-M optimisation lab: browser UI, Thumb-2 emulator and timing models",
   "license": "Apache-2.0",
@@ -13,8 +13,8 @@
     "build:standalone": "python3 tools/build_standalone.py dist/cortexlab.html"
   },
   "devDependencies": {
-    "eslint": "^10.1.0",
-    "prettier": "^3.8.1"
+    "eslint": "10.1.0",
+    "prettier": "3.8.1"
   },
   "engines": {
     "node": ">=20"
