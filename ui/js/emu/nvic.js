@@ -1,0 +1,634 @@
+/* CortexLab — model wyjątków Cortex-M: NVIC, SysTick, SVC/PendSV, priorytety i wywłaszczanie,
+ * tail-chaining, leniwe odkładanie kontekstu FPU (lazy stacking), WFI, symulowane źródła przerwań.
+ *
+ * Koszty wejścia/wyjścia/tail-chain pochodzą z profilu rdzenia (CL.Timing.CORES). Zbierane są
+ * statystyki na każde przerwanie: opóźnienie obsługi, czas ciała ISR, narzut, obciążenie CPU, oś czasu.
+ */
+(function (CL) {
+  'use strict';
+  const T = CL.Thumb;
+  const NAMES = {
+    1: 'Reset',
+    2: 'NMI',
+    3: 'HardFault',
+    4: 'MemManage',
+    5: 'BusFault',
+    6: 'UsageFault',
+    11: 'SVCall',
+    12: 'DebugMon',
+    14: 'PendSV',
+    15: 'SysTick',
+  };
+
+  class Exc {
+    constructor(cpu, timer, opts) {
+      this.cpu = cpu;
+      this.timer = timer;
+      this.mem = cpu.mem;
+      this.p = timer.p;
+      this.opts = opts || {};
+      this.nexc = 16 + (this.opts.nIrq || 96);
+      this.prio = new Int16Array(this.nexc); // wartości z rejestrów (8 bit)
+      this.enabled = new Uint8Array(this.nexc);
+      this.pending = new Uint8Array(this.nexc);
+      this.pendAt = new Float64Array(this.nexc).fill(-1);
+      this.active = []; // stos aktywnych wyjątków
+      this.dirty = false;
+      this.next = Infinity;
+      this.vtor = this.opts.vtor || 0;
+      this.lspen = this.opts.lazyFp !== false;
+      this.aspen = true;
+      this.st = { ctrl: 0, load: 0, start: 0, flag: 0, next: Infinity };
+      this.sources = [];
+      this.windowOn = this.opts.window !== 'bench';
+      this.stats = new Map();
+      this.timeline = [];
+      this.tlLimit = this.opts.timelineLimit || 3000;
+      this.over = { entry: 0, exit: 0, tail: 0, lazy: 0, n: 0, tails: 0, preempt: 0 };
+      this.names = this.opts.names || {};
+      for (let i = 0; i < 16; i++) this.enabled[i] = 1;
+      this.mask = (0xff << (8 - (this.p.prioBits || 4))) & 0xff;
+    }
+    name(num) {
+      return this.names[num] || NAMES[num] || 'IRQ' + (num - 16);
+    }
+    st_(num) {
+      let s = this.stats.get(num);
+      if (!s) {
+        s = {
+          num,
+          name: this.name(num),
+          n: 0,
+          lat: [0, Infinity, 0],
+          dur: [0, Infinity, 0],
+          incl: 0,
+          excl: 0,
+          preempted: 0,
+          nested: 0,
+          lost: 0,
+          tail: 0,
+          pends: 0,
+        };
+        this.stats.set(num, s);
+      }
+      return s;
+    }
+    now() {
+      return this.timer.now();
+    }
+    // ---- priorytety ---------------------------------------------------------
+    prioOf(num) {
+      if (num === 1) return -3;
+      if (num === 2) return -2;
+      if (num === 3) return -1;
+      return this.prio[num] & this.mask;
+    }
+    execPrio() {
+      const c = this.cpu;
+      let p = 256;
+      for (const a of this.active) p = Math.min(p, a.prio);
+      if (c.basepri && c.basepri & this.mask) p = Math.min(p, c.basepri & this.mask);
+      if (c.primask) p = Math.min(p, 0);
+      if (c.faultmask) p = Math.min(p, -1);
+      return p;
+    }
+    best() {
+      let bn = 0,
+        bp = 1e9;
+      for (let n = 2; n < this.nexc; n++)
+        if (this.pending[n] && this.enabled[n]) {
+          const p = this.prioOf(n);
+          if (p < bp) {
+            bp = p;
+            bn = n;
+          }
+        }
+      return bn ? { num: bn, prio: bp } : null;
+    }
+    pend(num, at) {
+      if (num <= 0 || num >= this.nexc) return;
+      const s = this.st_(num);
+      s.pends++;
+      if (this.pending[num]) {
+        s.lost++;
+        return;
+      }
+      this.pending[num] = 1;
+      this.pendAt[num] = at === undefined ? this.now() : at;
+      this.dirty = true;
+    }
+    // ---- źródła zdarzeń ------------------------------------------------------
+    addSource(src) {
+      const per = Math.max(1, Math.round(src.period || 1000));
+      const s = {
+        num: src.num,
+        period: per,
+        jitter: Math.max(0, src.jitter || 0),
+        left: src.count > 0 ? src.count : Infinity,
+        first: Math.round(src.first != null ? src.first : per),
+        at: Infinity,
+        seed: 12345 + src.num,
+      };
+      if (src.prio != null) this.prio[src.num] = (src.prio << (8 - (this.p.prioBits || 4))) & 0xff;
+      if (src.enable !== false) this.enabled[src.num] = 1;
+      this.sources.push(s);
+      if (this.windowOn) this.armSources(this.now());
+    }
+    armSources(t0) {
+      for (const s of this.sources) if (s.at === Infinity && s.left > 0) s.at = t0 + s.first;
+      this.recalc();
+    }
+    startWindow() {
+      if (this.windowOn) return;
+      this.windowOn = true;
+      this.armSources(this.now());
+    }
+    stopWindow() {
+      if (this.opts.window !== 'bench') return;
+      this.windowOn = false;
+      for (const s of this.sources) s.at = Infinity;
+      this.recalc();
+    }
+    rnd(s) {
+      s.seed = (s.seed * 1103515245 + 12345) & 0x7fffffff;
+      return s.seed / 0x7fffffff;
+    }
+    recalc() {
+      let n = Infinity;
+      for (const s of this.sources) if (s.at < n) n = s.at;
+      if (this.st.next < n) n = this.st.next;
+      this.next = n;
+    }
+    fire(t) {
+      for (const s of this.sources) {
+        while (s.at <= t && s.left > 0) {
+          this.pend(s.num, s.at);
+          s.left--;
+          const j = s.jitter ? Math.round((this.rnd(s) * 2 - 1) * s.jitter * s.period) : 0;
+          s.at = s.left > 0 ? s.at + Math.max(1, s.period + j) : Infinity;
+        }
+      }
+      const st = this.st;
+      while (st.next <= t) {
+        st.flag = 1;
+        if (st.ctrl & 2) this.pend(15, st.next);
+        st.next += st.load + 1;
+      }
+      this.recalc();
+    }
+    // ---- wywoływane przez CPU -------------------------------------------------
+    poll(cpu) {
+      const t = this.now();
+      if (t >= this.next) this.fire(t);
+      this.dirty = false;
+      const b = this.best();
+      if (b && b.prio < this.execPrio()) this.enter(cpu, b.num, false);
+    }
+    wait(cpu) {
+      cpu.sleep = 0;
+      const b = this.best();
+      if (b && b.prio < this.execPrio()) return;
+      if (this.next === Infinity) return; // brak źródeł: WFI zachowuje się jak NOP
+      this.timer.skipTo(this.next);
+      this.tl(this.now(), this.now(), 0, 'sleep');
+      this.poll(cpu);
+    }
+    svc(cpu) {
+      this.pend(11);
+    }
+    // ---- wejście --------------------------------------------------------------
+    enter(cpu, num, tail) {
+      const mem = this.mem,
+        P = this.p;
+      const s = this.st_(num);
+      const pendT = this.pendAt[num] >= 0 ? this.pendAt[num] : this.now();
+      this.pending[num] = 0;
+      this.pendAt[num] = -1;
+      let frame = null;
+      if (!tail) {
+        const fpFrame = !!(cpu.fpca && P.hasFPU);
+        let sp = cpu.r[13] >>> 0;
+        const size = fpFrame ? 0x68 : 0x20;
+        let align = 0;
+        if (((sp - size) & 7) !== 0) {
+          align = 1;
+          sp = (sp - 4) >>> 0;
+        }
+        sp = (sp - size) >>> 0;
+        const it = cpu.it & 0xff;
+        const xpsr =
+          (cpu.apsr() | (1 << 24) | ((it & 3) << 25) | ((it >>> 2) << 10) | (align << 9) | (cpu.ipsr & 0x1ff)) >>> 0;
+        const ra = cpu.pc >>> 0;
+        const w = [cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3], cpu.r[12], cpu.r[14], ra, xpsr];
+        try {
+          for (let i = 0; i < 8; i++) mem.w32(sp + 4 * i, w[i]);
+          if (fpFrame) {
+            for (let i = 0; i < 16; i++) mem.w32(sp + 0x20 + 4 * i, cpu.s[i]);
+            mem.w32(sp + 0x60, cpu.fpscr);
+          }
+        } catch (e) {
+          cpu.halted = {
+            kind: 'fault',
+            msg: 'Przepełnienie stosu przy wejściu do przerwania (' + e.message + ')',
+            pc: cpu.pc,
+          };
+          return;
+        }
+        cpu.r[13] = sp;
+        const handlerMode = this.active.length > 0;
+        cpu.r[14] = ((fpFrame ? 0xffffffe1 : 0xfffffff1) | (handlerMode ? 0 : 0x8)) >>> 0;
+        frame = { sp, fpFrame, lazy: fpFrame && this.lspen, fpSaved: fpFrame && !this.lspen };
+        cpu.fpca = 0;
+      } else {
+        frame = this.retFrame;
+        cpu.r[14] = this.retLR;
+      }
+      cpu.it = 0;
+      // wywłaszczenie
+      if (!tail && this.active.length) {
+        const top = this.active[this.active.length - 1];
+        top.preempts++;
+        this.st_(top.num).preempted++;
+        s.nested++;
+        this.over.preempt++;
+      }
+      let cost = tail ? P.irqTail : P.irqEntry;
+      if (!tail && frame.fpSaved) cost += P.irqLazyFp;
+      const kind = tail ? 'tail' : 'entry';
+      const t0 = this.timer.excEvent(kind, cost, (tail ? 'tail-chain → ' : 'wejście → ') + this.name(num));
+      if (tail) {
+        this.over.tail += cost;
+        this.over.tails++;
+        s.tail++;
+      } else {
+        this.over.entry += cost;
+        if (frame.fpSaved) this.over.lazy += P.irqLazyFp;
+      }
+      this.over.n++;
+      this.tl(t0, t0 + cost, num, kind);
+      const vec = (this.vtor + 4 * num) >>> 0;
+      let h = 0;
+      try {
+        h = mem.r32(vec);
+      } catch (e) {
+        h = 0;
+      }
+      if (!h || h === 0xffffffff) {
+        cpu.halted = {
+          kind: 'fault',
+          msg: 'Brak procedury obsługi dla ' + this.name(num) + ' w tablicy wektorów (VTOR=' + T.hx(this.vtor) + ')',
+          pc: cpu.pc,
+        };
+        return;
+      }
+      cpu.pc = (h & ~1) >>> 0;
+      cpu.ipsr = num;
+      const start = this.now();
+      const lat = start - pendT;
+      s.n++;
+      s.lat[0] += lat;
+      s.lat[1] = Math.min(s.lat[1], lat);
+      s.lat[2] = Math.max(s.lat[2], lat);
+      this.active.push({
+        num,
+        prio: this.prioOf(num),
+        frame,
+        start,
+        child: 0,
+        preempts: 0,
+        chainStart: tail ? this.retChainStart : t0,
+      });
+      this.dirty = true;
+    }
+    fpUse(cpu) {
+      // pierwsza instrukcja FP w ISR przy leniwym odkładaniu
+      if (!this.active.length) return;
+      const top = this.active[this.active.length - 1];
+      if (top.frame && top.frame.lazy && !top.frame.fpSaved) {
+        top.frame.fpSaved = true;
+        const t0 = this.timer.excEvent('lazy', this.p.irqLazyFp, 'lazy stacking FPU (' + this.name(top.num) + ')');
+        this.over.lazy += this.p.irqLazyFp;
+        this.tl(t0, t0 + this.p.irqLazyFp, top.num, 'lazy');
+      }
+    }
+    // ---- powrót z wyjątku --------------------------------------------------------
+    ret(cpu) {
+      const excRet = cpu.pc >>> 0,
+        P = this.p,
+        mem = this.mem;
+      const top = this.active.pop();
+      if (!top) {
+        cpu.halted = { kind: 'fault', msg: 'EXC_RETURN poza trybem obsługi wyjątku', pc: cpu.pc };
+        return;
+      }
+      const end = this.now(),
+        s = this.st_(top.num);
+      const incl = end - top.start,
+        excl = incl - top.child;
+      s.incl += incl;
+      s.excl += excl;
+      s.dur[0] += excl;
+      s.dur[1] = Math.min(s.dur[1], excl);
+      s.dur[2] = Math.max(s.dur[2], excl);
+      this.tl(top.start, end, top.num, 'body');
+      // tail-chaining: oczekujący wyjątek o priorytecie wyższym niż kontekst, do którego wracamy
+      if (this.next <= end) this.fire(end);
+      const b = this.best();
+      if (b && b.prio < this.execPrio()) {
+        this.retFrame = top.frame;
+        this.retLR = (excRet | 1) >>> 0;
+        this.retChainStart = top.chainStart;
+        this.enter(cpu, b.num, true);
+        return;
+      }
+      // zdjęcie ramki
+      const fr = top.frame;
+      let w;
+      try {
+        w = [];
+        for (let i = 0; i < 8; i++) w.push(mem.r32(fr.sp + 4 * i));
+      } catch (e) {
+        cpu.halted = { kind: 'fault', msg: 'Błąd odczytu ramki wyjątku: ' + e.message, pc: cpu.pc };
+        return;
+      }
+      cpu.r[0] = w[0];
+      cpu.r[1] = w[1];
+      cpu.r[2] = w[2];
+      cpu.r[3] = w[3];
+      cpu.r[12] = w[4];
+      cpu.r[14] = w[5];
+      if (fr.fpFrame) {
+        try {
+          for (let i = 0; i < 16; i++) cpu.s[i] = mem.r32(fr.sp + 0x20 + 4 * i);
+          cpu.fpscr = mem.r32(fr.sp + 0x60);
+        } catch (e) {
+          /* ramka poza pamięcią */
+        }
+      }
+      const xpsr = w[7];
+      cpu.N = xpsr >>> 31;
+      cpu.Z = (xpsr >>> 30) & 1;
+      cpu.C = (xpsr >>> 29) & 1;
+      cpu.V = (xpsr >>> 28) & 1;
+      cpu.Q = (xpsr >>> 27) & 1;
+      cpu.GE = (xpsr >>> 16) & 15;
+      cpu.it = (((xpsr >>> 25) & 3) | (((xpsr >>> 10) & 0x3f) << 2)) & 0xff;
+      const size = fr.fpFrame ? 0x68 : 0x20;
+      cpu.r[13] = (fr.sp + size + ((xpsr >>> 9) & 1 ? 4 : 0)) >>> 0;
+      cpu.pc = (w[6] & ~1) >>> 0;
+      cpu.fpca = fr.fpFrame ? 1 : 0;
+      let cost = P.irqExit;
+      if (fr.fpFrame && fr.fpSaved) cost += P.irqLazyFp;
+      const t0 = this.timer.excEvent('exit', cost, 'wyjście ← ' + this.name(top.num));
+      this.over.exit += cost;
+      if (fr.fpFrame && fr.fpSaved) this.over.lazy += P.irqLazyFp;
+      this.tl(t0, t0 + cost, top.num, 'exit');
+      const parent = this.active[this.active.length - 1];
+      if (parent) parent.child += this.now() - top.chainStart;
+      cpu.ipsr = parent ? parent.num : 0;
+      this.dirty = true;
+    }
+    tl(t0, t1, num, kind) {
+      if (this.timeline.length < this.tlLimit) this.timeline.push([t0, t1, num, kind]);
+    }
+    // ---- rejestry systemowe ----------------------------------------------------------
+    read(a) {
+      if (a >= 0xe000e100 && a < 0xe000e140) {
+        const base = (a - 0xe000e100) * 8 + 16;
+        let v = 0;
+        for (let i = 0; i < 32; i++) if (this.enabled[base + i]) v |= 1 << i;
+        return v >>> 0;
+      }
+      if (a >= 0xe000e180 && a < 0xe000e1c0) return this.read(a - 0x80);
+      if (a >= 0xe000e200 && a < 0xe000e240) {
+        const base = (a - 0xe000e200) * 8 + 16;
+        let v = 0;
+        for (let i = 0; i < 32; i++) if (this.pending[base + i]) v |= 1 << i;
+        return v >>> 0;
+      }
+      if (a >= 0xe000e280 && a < 0xe000e2c0) return this.read(a - 0x80);
+      if (a >= 0xe000e300 && a < 0xe000e340) {
+        const base = (a - 0xe000e300) * 8 + 16;
+        let v = 0;
+        for (const x of this.active) if (x.num >= base && x.num < base + 32) v |= 1 << (x.num - base);
+        return v >>> 0;
+      }
+      if (a >= 0xe000e400 && a < 0xe000e5f0) {
+        const n = 16 + (a - 0xe000e400);
+        let v = 0;
+        for (let i = 0; i < 4; i++) v |= ((this.prio[n + i] || 0) & 0xff) << (8 * i);
+        return v >>> 0;
+      }
+      if (a >= 0xe000ed18 && a < 0xe000ed24) {
+        const n = 4 + (a - 0xe000ed18);
+        let v = 0;
+        for (let i = 0; i < 4; i++) v |= ((this.prio[n + i] || 0) & 0xff) << (8 * i);
+        return v >>> 0;
+      }
+      switch (a) {
+        case 0xe000e010: {
+          const t = this.now();
+          if (t >= this.next) this.fire(t);
+          const v = (this.st.ctrl & 7) | (this.st.flag ? 0x10000 : 0);
+          this.st.flag = 0;
+          return v;
+        }
+        case 0xe000e014:
+          return this.st.load;
+        case 0xe000e018: {
+          if (!(this.st.ctrl & 1)) return this.st.load;
+          const el = Math.floor(this.now() - this.st.start);
+          return (this.st.load - (el % (this.st.load + 1))) >>> 0;
+        }
+        case 0xe000e01c:
+          return 0x40000000 | Math.round(((this.p.clockMHz || 100) * 1000) / 8);
+        case 0xe000ed04: {
+          let v = this.cpu.ipsr & 0x1ff;
+          const b = this.best();
+          if (b) v |= (b.num & 0x1ff) << 12;
+          if (this.pending[14]) v |= 1 << 28;
+          if (this.pending[15]) v |= 1 << 26;
+          return v >>> 0;
+        }
+        case 0xe000ed08:
+          return this.vtor;
+        case 0xe000ed0c:
+          return 0xfa050000;
+        case 0xe000ef34:
+          return (((this.aspen ? 1 : 0) << 31) | ((this.lspen ? 1 : 0) << 30)) >>> 0;
+        default:
+          return null;
+      }
+    }
+    write(a, v, size) {
+      v >>>= 0;
+      const bits = (base, fn) => {
+        for (let i = 0; i < 32; i++) if (v & (1 << i)) fn(base + i);
+      };
+      if (a >= 0xe000e100 && a < 0xe000e140) {
+        bits((a - 0xe000e100) * 8 + 16, (n) => {
+          if (n < this.nexc) this.enabled[n] = 1;
+        });
+        this.dirty = true;
+        return true;
+      }
+      if (a >= 0xe000e180 && a < 0xe000e1c0) {
+        bits((a - 0xe000e180) * 8 + 16, (n) => {
+          if (n < this.nexc) this.enabled[n] = 0;
+        });
+        return true;
+      }
+      if (a >= 0xe000e200 && a < 0xe000e240) {
+        bits((a - 0xe000e200) * 8 + 16, (n) => this.pend(n));
+        return true;
+      }
+      if (a >= 0xe000e280 && a < 0xe000e2c0) {
+        bits((a - 0xe000e280) * 8 + 16, (n) => {
+          if (n < this.nexc) this.pending[n] = 0;
+        });
+        return true;
+      }
+      if (a >= 0xe000e400 && a < 0xe000e5f0) {
+        const n = 16 + (a - 0xe000e400);
+        const k = size || 4;
+        for (let i = 0; i < k; i++) if (n + i < this.nexc) this.prio[n + i] = (v >>> (8 * i)) & 0xff & this.mask;
+        this.dirty = true;
+        return true;
+      }
+      if (a >= 0xe000ed18 && a < 0xe000ed24) {
+        const n = 4 + (a - 0xe000ed18);
+        const k = size || 4;
+        for (let i = 0; i < k; i++) this.prio[n + i] = (v >>> (8 * i)) & 0xff & this.mask;
+        this.dirty = true;
+        return true;
+      }
+      switch (a) {
+        case 0xe000e010: {
+          const was = this.st.ctrl & 1;
+          this.st.ctrl = v & 7;
+          if (v & 1 && !was) {
+            this.st.start = this.now();
+            this.st.next = this.st.start + this.st.load + 1;
+          }
+          if (!(v & 1)) this.st.next = Infinity;
+          this.recalc();
+          return true;
+        }
+        case 0xe000e014:
+          this.st.load = v & 0xffffff;
+          if (this.st.ctrl & 1) {
+            this.st.next = this.st.start + this.st.load + 1;
+            this.recalc();
+          }
+          return true;
+        case 0xe000e018:
+          this.st.start = this.now();
+          this.st.flag = 0;
+          if (this.st.ctrl & 1) {
+            this.st.next = this.st.start + this.st.load + 1;
+            this.recalc();
+          }
+          return true;
+        case 0xe000ed04:
+          if (v & (1 << 28)) this.pend(14);
+          if (v & (1 << 26)) this.pend(15);
+          if (v & (1 << 27)) this.pending[14] = 0;
+          if (v & (1 << 25)) this.pending[15] = 0;
+          return true;
+        case 0xe000ed08:
+          this.vtor = v & ~0x7f;
+          return true;
+        case 0xe000ef00:
+          this.pend(16 + (v & 0x1ff));
+          return true;
+        case 0xe000ef34:
+          this.aspen = !!(v >>> 31);
+          this.lspen = !!((v >>> 30) & 1);
+          return true;
+        default:
+          return false;
+      }
+    }
+    // ---- raport ---------------------------------------------------------------------
+    report(totalCycles, windowCycles) {
+      const P = this.p,
+        mhz = P.clockMHz || 100;
+      const W = windowCycles || totalCycles || 1;
+      const list = [];
+      for (const s of this.stats.values()) {
+        if (!s.n && !s.pends) continue;
+        const avgDur = s.n ? s.dur[0] / s.n : 0,
+          avgLat = s.n ? s.lat[0] / s.n : 0;
+        const perCall = avgDur + P.irqEntry + P.irqExit;
+        list.push({
+          num: s.num,
+          name: s.name,
+          n: s.n,
+          pends: s.pends,
+          lost: s.lost,
+          tail: s.tail,
+          preempted: s.preempted,
+          nested: s.nested,
+          latAvg: avgLat,
+          latMin: s.n ? s.lat[1] : 0,
+          latMax: s.lat[2],
+          durAvg: avgDur,
+          durMin: s.n ? s.dur[1] : 0,
+          durMax: s.dur[2],
+          busy: s.excl,
+          load: s.excl / W,
+          perCall,
+          maxRateHz: perCall ? (mhz * 1e6) / perCall : 0,
+          prio: this.prioOf(s.num) >> (8 - (P.prioBits || 4)),
+        });
+      }
+      list.sort((a, b) => a.num - b.num);
+      const ovh = this.over.entry + this.over.exit + this.over.tail + this.over.lazy;
+      const body = list.reduce((x, y) => x + y.busy, 0);
+      return {
+        list,
+        overhead: Object.assign({ total: ovh }, this.over),
+        body,
+        load: (body + ovh) / W,
+        window: W,
+        clockMHz: mhz,
+        entry: P.irqEntry,
+        exit: P.irqExit,
+        tailCost: P.irqTail,
+        lazyCost: P.irqLazyFp,
+        timeline: this.timeline,
+        idle: this.timer.idle,
+      };
+    }
+  }
+
+  // mapowanie nazwy funkcji obsługi na numer wyjątku przez przeszukanie tablicy wektorów
+  function handlerMap(elf, mem, vtBase, n) {
+    const byAddr = new Map();
+    for (const f of elf.funcs) {
+      byAddr.set(f.addr >>> 0, f.name);
+    }
+    const out = {},
+      names = {};
+    for (let i = 1; i < (n || 256); i++) {
+      let v;
+      try {
+        v = mem.r32((vtBase + 4 * i) >>> 0);
+      } catch (e) {
+        break;
+      }
+      const a = (v & ~1) >>> 0;
+      const nm = byAddr.get(a);
+      if (nm && !(nm in out) && !/^(Default_Handler|Reset_Handler|cl_default_handler)$/.test(nm)) {
+        out[nm] = i;
+        names[i] = nm;
+      }
+      if (nm)
+        for (const f of elf.funcs)
+          if (f.addr >>> 0 === a && f.aliases) for (const al of f.aliases) if (!(al in out)) out[al] = i;
+    }
+    return { byName: out, names };
+  }
+
+  CL.NVIC = { Exc, handlerMap, NAMES };
+})(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

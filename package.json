@@ -1,0 +1,22 @@
+{
+  "name": "cortexlab",
+  "version": "2.1.0",
+  "private": true,
+  "description": "Cortex-M optimisation lab: browser UI, Thumb-2 emulator and timing models",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node --test tests/js/*.test.js",
+    "lint": "eslint . && prettier --check \"ui/**/*.{js,css,html}\" \"tools/*.js\" \"tests/**/*.js\" eslint.config.mjs",
+    "format": "prettier --write \"ui/**/*.{js,css,html}\" \"tools/*.js\" \"tests/**/*.js\" eslint.config.mjs",
+    "build:lessons": "node tools/build_lessons.js",
+    "build:demo": "node tools/gen_requests.js build/demo_req.json && python3 tools/build_demo.py build/demo_req.json",
+    "build:standalone": "python3 tools/build_standalone.py dist/cortexlab.html"
+  },
+  "devDependencies": {
+    "eslint": "^10.1.0",
+    "prettier": "^3.8.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

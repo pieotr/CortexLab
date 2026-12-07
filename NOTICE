@@ -1,0 +1,7 @@
+CortexLab
+Copyright 2026 CortexLab contributors
+
+This product includes software developed by Arm Limited:
+  - CMSIS-DSP (third_party/CMSIS-DSP), Apache License 2.0
+  - CMSIS-Core(M) headers from CMSIS 6 (third_party/CMSIS/Core/Include), Apache License 2.0
+The original license texts are in third_party/CMSIS-DSP/LICENSE and third_party/CMSIS/LICENSE.

@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.sh text eol=lf
+*.png binary
+*.elf binary
+# Generated and vendored files: excluded from language statistics and diffs on GitHub
+ui/js/demo_data.js linguist-generated=true -diff
+ui/js/app/lessons_data.js linguist-generated=true
+ui/js/data/cmsis_catalog.js linguist-generated=true
+third_party/** linguist-vendored=true

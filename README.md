@@ -1,0 +1,109 @@
+# CortexLab
+
+**Laboratorium wydajności dla mikrokontrolerów ARM Cortex-M.** CortexLab kompiluje Twój kod prawdziwym
+kompilatorem (`arm-none-eabi-gcc` albo clang) w wielu konfiguracjach i dla wielu rdzeni, wykonuje każdy build
+w emulatorze z modelem potoku i zestawia w jednym miejscu czas wykonania, rozmiar, przestoje potoku, koszt
+przerwań i wyniki testów jednostkowych. Do tego zawiera lekcje, opis instrukcji ARM, integrację z CMSIS-DSP
+i autooptymalizator.
+
+> *English summary:* CortexLab is a local web app for Cortex-M performance work. It builds C code with
+> arm-none-eabi-gcc or clang for many option sets and cores (M0, M0+, M3, M4F, M33, M7), runs every build in a
+> Thumb-2 emulator with per-core timing models, and compares cycles, code size, pipeline stalls, interrupt cost and
+> unit-test results. The user interface and documentation are in Polish.
+
+![Porównanie konfiguracji](docs/img/porownanie.png)
+
+## Najważniejsze możliwości
+
+- **Porównanie konfiguracji**: `-O0…-Ofast`, `-flto`, soft-float i hard-float, własne flagi; czas × rozmiar
+  z frontem Pareto, ranking, rozmiary sekcji i funkcji, przestoje według przyczyny.
+- **Wiele rdzeni naraz**: Cortex-M0, M0+, M3, M4F, M33, M7; każdy wariant kodu może mieć własny rdzeń.
+- **Model potoku**: diagram F/D/E z przyczyną każdego przestoju, dual-issue i predykcja skoków na M7,
+  tryby „bez potoku / zimny / rozgrzany / ideał”, wykorzystanie potoku i CPI.
+- **Przerwania**: symulowane źródła IRQ, priorytety i wywłaszczanie, tail-chaining, leniwe odkładanie FPU,
+  opóźnienie obsługi, czas ISR, obciążenie CPU i oś czasu.
+- **Testy jednostkowe** (`TEST`, `EXPECT_*`) uruchamiane dla każdego buildu, porównanie wyjść bit w bit lub w ULP.
+- **CMSIS-DSP 1.18.0** w zestawie: kompilowane są tylko potrzebne pliki biblioteki, tymi samymi flagami co Twój kod.
+- **Sugestie i autooptymalizator**: transformacje źródła (akumulatory, rozwijanie, SMLAD, odwrotność zamiast
+  dzielenia, `restrict`, `volatile`), przeszukiwanie flag i zamiany pętli na CMSIS-DSP, każdy kandydat sprawdzany testami.
+- **Import projektów**: CMake (`compile_commands.json`), STM32CubeIDE i Makefile z STM32CubeMX.
+- **Nauka i dokumentacja**: lekcje wspólne i dla poszczególnych rdzeni (asembler z kosztem każdej linii
+  i odpowiednikiem w C), opis 92 grup instrukcji Thumb/Thumb-2/DSP/FPU, katalog ponad 600 funkcji CMSIS-DSP.
+
+## Szybki start
+
+1. Zainstaluj **Python 3.10 lub nowszy** (Windows: python.org, zaznacz „Add python.exe to PATH”). Dodatkowe pakiety
+   nie są potrzebne.
+2. Uruchom aplikację:
+   - Windows: `CortexLab.bat`
+   - Linux / macOS: `./cortexlab.sh`
+   - albo w dowolnym systemie: `python -m cortexlab`
+
+   Interfejs otworzy się w przeglądarce pod `http://127.0.0.1:8765/`.
+3. **Kompilator.** CortexLab szuka `arm-none-eabi-gcc` w `PATH`, w STM32CubeIDE, w STM32CubeCLT, w instalacjach
+   Arm GNU Toolchain i w folderze `toolchains/`. Jeśli go nie znajdzie, w zakładce **Ustawienia** możesz:
+   - **wskazać GCC** (plik `arm-none-eabi-gcc` albo folder `bin`),
+   - **pobrać GCC** przyciskiem: xPack GNU Arm Embedded GCC jest pobierany z GitHub dopiero po kliknięciu,
+     weryfikowany sumą SHA-256 i rozpakowywany do `toolchains/`. Z wiersza poleceń: `python -m cortexlab --get-gcc`.
+
+   Nic nie jest pobierane automatycznie. Przycisk **Autotest kompilatora** sprawdza wybrany kompilator na wszystkich
+   rdzeniach (z LTO, soft-float i `-Ofast`).
+
+Bez helpera (sam plik HTML, np. z GitHub Pages albo `dist/cortexlab.html`) działają lekcje, opis instrukcji,
+katalog CMSIS-DSP, analiza plików ELF i gotowe wyniki przykładów. Kompilacja własnego kodu wymaga uruchomionej
+aplikacji, bo strona w przeglądarce nie może wywołać kompilatora.
+
+## Dokładność
+
+- **Wyniki obliczeń** pochodzą z wykonania prawdziwego kodu maszynowego. Emulator jest sprawdzany bit w bit
+  z tym samym kodem skompilowanym na komputer, na wszystkich rdzeniach i poziomach optymalizacji.
+- **Cykle pochodzą z modeli.** Dla M0, M0+, M3 i M4 z tabel w dokumentacji technicznej ARM (TRM) i modeli potoku
+  w GCC. ARM nie publikuje czasów instrukcji dla M33 (model używa wartości M4) ani pełnych tabel dla M7 (model
+  oparty na niezależnych pomiarach i modelu GCC). Przy każdym parametrze modelu w Ustawieniach widać źródło
+  jego wartości: TRM, publikacja ARM, model GCC, pomiary albo założenie.
+- Trend i różnice między wariantami są wiarygodne; bezwzględne liczby cykli sprawdzaj na płytce licznikiem
+  `DWT->CYCCNT`. Pełna lista źródeł i ograniczeń: [docs/SOURCES.md](docs/SOURCES.md) i
+  [docs/timing-model.md](docs/timing-model.md).
+
+## Dokumentacja
+
+| Dokument | Zawartość |
+|---|---|
+| [Przewodnik użytkownika](docs/user-guide.md) | zakładki, tryby pracy, harness i testy, przerwania, import projektów |
+| [Model czasowy](docs/timing-model.md) | jak liczone są cykle na każdym rdzeniu, przerwania, pamięć, ograniczenia |
+| [Źródła](docs/SOURCES.md) | skąd pochodzi każda liczba w aplikacji |
+| [Architektura](docs/architecture.md) | budowa aplikacji, API helpera, protokół harnessu, generowane pliki |
+| [Rozwój](docs/development.md) | środowisko, testy, lint, regenerowanie danych, wydania |
+| [CONTRIBUTING](CONTRIBUTING.md) · [CHANGELOG](CHANGELOG.md) · [SECURITY](SECURITY.md) | zasady współpracy, historia zmian, bezpieczeństwo |
+
+## Struktura repozytorium
+
+```
+cortexlab/          helper w Pythonie: serwer lokalny, wykrywanie i pobieranie GCC, buildy, CMSIS-DSP, import projektów
+ui/                 aplikacja w przeglądarce: emulator (ui/js/emu), widoki i lekcje (ui/js/app), dane (ui/js/data)
+runtime/            harness benchmarków, startup, linker script, minimalny runtime dla clang
+third_party/        CMSIS-DSP i CMSIS-Core (Apache-2.0, bez zmian)
+examples/           przykładowe projekty: CMake, STM32CubeIDE, Makefile z STM32CubeMX
+tests/              testy: Python (helper), JavaScript (model czasowy, emulator, treści), firmware (regresja)
+tools/              generatory: lekcje, dane demo, katalog CMSIS, wersja jednoplikowa
+docs/               dokumentacja
+```
+
+## Rozwój
+
+```sh
+python -m unittest discover -s tests/python -t .   # helper
+npm test                                           # model czasowy, treści, emulator, dekoder
+python tests/firmware/run.py                       # regresja firmware (wymaga GCC albo clang)
+npm run lint && ruff check .                       # styl kodu
+```
+
+Szczegóły w [docs/development.md](docs/development.md).
+
+## Licencja
+
+CortexLab jest udostępniony na licencji [Apache 2.0](LICENSE). Katalog `third_party/` zawiera CMSIS-DSP i CMSIS-Core
+firmy Arm, również na licencji Apache 2.0 (patrz [NOTICE](NOTICE)).
+
+Arm i Cortex są znakami towarowymi Arm Limited. STM32, STM32CubeIDE i STM32CubeMX są znakami towarowymi
+STMicroelectronics. Projekt nie jest powiązany z tymi firmami.

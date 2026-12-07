@@ -1,0 +1,31 @@
+# CortexLab is run from the repository (python -m cortexlab); it is not installed with pip,
+# because the helper serves ui/, runtime/ and third_party/ from the repository tree.
+[project]
+name = "cortexlab"
+version = "2.1.0"
+description = "Cortex-M optimisation lab: compiler option comparison, pipeline model, CMSIS-DSP and interrupt timing"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = []  # standard library only
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["third_party", "examples", "toolchains"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "I", "N", "RUF"]
+ignore = [
+  "RUF001", # Polish text uses typographic quotes and dashes on purpose
+  "RUF002",
+  "RUF003",
+  "RUF005", # list concatenation reads better for command lines
+  "SIM105",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"cortexlab/selftest.py" = ["E501"] # embedded C test program
+
+[tool.ruff.format]
+quote-style = "double"

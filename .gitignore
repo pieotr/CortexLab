@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+.venv/
+
+# Node
+node_modules/
+
+# CortexLab runtime data
+/toolchains/
+/cortexlab_config.json
+/dist/
+
+# Example projects: build outputs are created locally
+/examples/projekt_cmake/build/
+/examples/**/*.o
+/examples/**/*.elf
+/examples/**/*.map
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+/build/

@@ -1,0 +1,219 @@
+"""Benchmark builds: user code + CortexLab harness (+ CMSIS-DSP) linked for the emulator."""
+
+from __future__ import annotations
+
+import concurrent.futures as cf
+import hashlib
+import re
+from pathlib import Path
+
+from . import cmsis
+from .cores import CORES
+from .flags import cpu_flags, filter_project_flags, opt_flags
+from .jobs import POOL, Job
+from .paths import CLANG_RUNTIME_DIR, RUNTIME_DIR, WORK_DIR
+from .procs import quote_cmd, run, sanitize_name
+from .toolchains import get as get_toolchain
+
+_CLANG_RUNTIME_SOURCES = ("cl_libc_min.c", "cl_softfloat_min.c")
+_SOURCE_SUFFIXES = (".c", ".cpp", ".cc", ".s", ".S")
+
+
+def clang_runtime_objs(tc: dict, cfg: dict) -> list[str]:
+    """Minimal libc and soft-float for clang builds (clang ships no newlib). Cached per CPU/FPU flags."""
+    src_hash = hashlib.sha1(b"".join((CLANG_RUNTIME_DIR / name).read_bytes() for name in _CLANG_RUNTIME_SOURCES))
+    cpu = "_".join(cpu_flags(cfg, tc))
+    key = f"{sanitize_name(cpu)[:40]}_{hashlib.sha1(cpu.encode()).hexdigest()[:8]}_{src_hash.hexdigest()[:8]}"
+    out_dir = WORK_DIR / "clang_rt" / key
+    out_dir.mkdir(parents=True, exist_ok=True)
+    objs = []
+    for name in _CLANG_RUNTIME_SOURCES:
+        obj = out_dir / (name + ".o")
+        if not obj.exists():
+            cmd = [
+                tc["path"],
+                *cpu_flags(cfg, tc),
+                "-O2",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-ffunction-sections",
+                "-c",
+                str(CLANG_RUNTIME_DIR / name),
+                "-o",
+                str(obj),
+            ]
+            code, out, _ = run(cmd)
+            if code != 0:
+                raise RuntimeError("Błąd kompilacji runtime clang: " + out)
+        objs.append(str(obj))
+    return objs
+
+
+def _common_flags(tc: dict, cfg: dict) -> list[str]:
+    flags = cpu_flags(cfg, tc) + opt_flags(cfg, tc)
+    flags += ["-g", "-ffunction-sections", "-fdata-sections", "-DCL_SIM=1", "-I", str(RUNTIME_DIR)]
+    if tc["kind"] == "clang":
+        flags += ["-ffreestanding", "-fno-math-errno", "-I", str(CLANG_RUNTIME_DIR / "include")]
+    return flags
+
+
+def _project_source_flags(tc: dict, cfg: dict, project_args: list[str]) -> list[str]:
+    """Flags for a file taken from a user project: keep its includes/defines, override CPU and -O."""
+    flags = cpu_flags(cfg, tc) + opt_flags(cfg, tc) + filter_project_flags(project_args)
+    flags += ["-g", "-DCL_SIM=1", "-I", str(RUNTIME_DIR)]
+    if tc["kind"] == "clang":
+        flags += ["-ffreestanding", "-I", str(CLANG_RUNTIME_DIR / "include")]
+    return flags
+
+
+def build_bench(
+    tc: dict,
+    cfg: dict,
+    sources: list[dict],
+    outdir: Path,
+    include_dirs=(),
+    defines=(),
+    extra_objs=(),
+    stub_src: str | None = None,
+    use_cmsis: bool | None = None,
+) -> dict:
+    """Compile and link one benchmark ELF.
+
+    ``sources``: ``[{"path", "flags"?: project flags, "cwd"?, "nolto"?}]``.
+    Returns ``{"ok", "elf"?, "log", "cmds", "stage"?, "undefined"?}``.
+    """
+    outdir.mkdir(parents=True, exist_ok=True)
+    log: list[str] = []
+    cmds: list[str] = []
+    common = _common_flags(tc, cfg)
+    common += [f for d in include_dirs for f in ("-I", str(d))]
+    common += ["-D" + d for d in defines]
+
+    user_texts = []
+    for src in sources:
+        try:
+            user_texts.append(Path(src["path"]).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+    if use_cmsis is None:
+        use_cmsis = cmsis.available() and cmsis.uses_cmsis(user_texts)
+    if use_cmsis:
+        common += cmsis.compile_flags()
+
+    harness = [{"path": str(RUNTIME_DIR / "cl_startup.c")}, {"path": str(RUNTIME_DIR / "cl_harness.c")}]
+    all_sources = harness + list(sources)
+    if stub_src:
+        stub_path = outdir / "cl_stubs.c"
+        stub_path.write_text(stub_src, encoding="utf-8")
+        all_sources.append({"path": str(stub_path), "nolto": True})
+
+    def compile_one(i: int, src: dict):
+        path = Path(src["path"])
+        obj = outdir / f"{i:02d}_{sanitize_name(path.stem)}.o"
+        flags = _project_source_flags(tc, cfg, src["flags"]) if src.get("flags") else list(common)
+        if src.get("nolto"):
+            flags = [f for f in flags if not f.startswith("-flto")]
+        cmd = [tc["path"], *flags, "-c", str(path), "-o", str(obj)]
+        code, out, _ = run(cmd, cwd=src.get("cwd"))
+        return code, out, str(obj), quote_cmd(cmd), path.name
+
+    objs: list[str] = []
+    with cf.ThreadPoolExecutor(max_workers=4) as pool:
+        for code, out, obj, cmd, name in pool.map(lambda a: compile_one(*a), enumerate(all_sources)):
+            cmds.append(cmd)
+            if out.strip():
+                log.append(f"[{name}] {out.strip()}")
+            if code != 0:
+                return {"ok": False, "stage": "compile", "log": "\n".join(log), "cmds": cmds}
+            objs.append(obj)
+
+    if use_cmsis:
+        try:
+            extra_objs = list(extra_objs) + cmsis.objects(tc, cfg, objs[len(harness) :], user_texts, log)
+        except (RuntimeError, OSError) as exc:
+            log.append(str(exc))
+            return {"ok": False, "stage": "cmsis", "log": "\n".join(log), "cmds": cmds}
+
+    elf = outdir / "bench.elf"
+    link = cpu_flags(cfg, tc) + opt_flags(cfg, tc)
+    link += ["-T", str(RUNTIME_DIR / "cl_link.ld"), "-Wl,--gc-sections", f"-Wl,-Map={outdir / 'bench.map'}"]
+    if tc["kind"] == "clang":
+        link += ["-nostdlib", "-fuse-ld=lld", "-Wl,-n"]
+        cmd = [tc["path"], *link, *objs, *extra_objs, *clang_runtime_objs(tc, cfg), "-o", str(elf)]
+    else:
+        link += ["-nostartfiles", "--specs=nano.specs", "--specs=nosys.specs"]
+        cmd = [tc["path"], *link, *objs, *extra_objs, "-lm", "-o", str(elf)]
+    code, out, _ = run(cmd)
+    cmds.append(quote_cmd(cmd))
+    if out.strip():
+        log.append("[link] " + out.strip())
+    if code != 0:
+        undefined = sorted(set(re.findall(r"undefined (?:reference to|symbol:?) [`'\"]?([A-Za-z_][\w.$]*)", out)))
+        return {"ok": False, "stage": "link", "log": "\n".join(log), "cmds": cmds, "undefined": undefined}
+    return {"ok": True, "elf": str(elf), "log": "\n".join(log), "cmds": cmds}
+
+
+def make_stubs(names: list[str]) -> str:
+    """Weak stubs for symbols missing in a project benchmark (HAL handles become data arrays)."""
+    lines = [
+        "/* CortexLab: automatyczne stuby dla brakujących symboli (build benchmarkowy bez HAL). */",
+        "#include <stdint.h>",
+    ]
+    for name in names:
+        if re.match(r"^h[a-z]+\d*$", name):
+            lines.append(f"__attribute__((weak)) uint32_t {name}[64];")
+        else:
+            lines.append(f"__attribute__((weak)) uint32_t {name}(void) {{ return 0; }}")
+    return "\n".join(lines) + "\n"
+
+
+def fragment_build(job: Job, req: dict) -> dict:
+    """Build every (variant × configuration) pair of code typed into the UI."""
+    tc = get_toolchain(req.get("toolchain"))
+    variants, configs = req["variants"], req["configs"]
+    root = WORK_DIR / "jobs" / job.id
+    root.mkdir(parents=True, exist_ok=True)
+    job.add_log(f"Toolchain: {tc['banner']} ({tc['source']})")
+
+    prepared: dict[str, tuple[Path, Path, list[dict]]] = {}
+    shared = list((req.get("shared") or {}).items())
+    for variant in variants:  # write the sources once, before the parallel builds
+        vdir = root / sanitize_name(variant["id"])
+        src_dir = vdir / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        sources = []
+        for fname, code in list(variant["files"].items()) + shared:
+            path = src_dir / sanitize_name(fname)
+            path.write_text(code, encoding="utf-8")
+            if path.suffix in _SOURCE_SUFFIXES:
+                sources.append({"path": str(path)})
+        prepared[variant["id"]] = (vdir, src_dir, sources)
+
+    def one(variant: dict, cfg: dict) -> dict:
+        vdir, src_dir, sources = prepared[variant["id"]]
+        if variant.get("core") in CORES:  # variant pinned to one core
+            cfg = dict(cfg, core=variant["core"])
+        res = build_bench(tc, cfg, sources, vdir / sanitize_name(cfg["id"]), include_dirs=[src_dir])
+        name = f"{sanitize_name(variant['id'])}__{sanitize_name(cfg['id'])}.elf"
+        if res.get("ok"):
+            job.add_file(res["elf"], name)
+        job.done += 1
+        job.add_log(
+            ("OK   " if res.get("ok") else "BŁĄD ")
+            + f"{variant.get('name', variant['id'])} @ {cfg.get('label', cfg['id'])}"
+        )
+        return {
+            "variant": variant["id"],
+            "config": cfg["id"],
+            "ok": res.get("ok", False),
+            "stage": res.get("stage"),
+            "log": res.get("log", ""),
+            "cmds": res.get("cmds", []),
+            "elf": f"/api/files/{job.id}/{name}" if res.get("ok") else None,
+            "undefined": res.get("undefined", []),
+        }
+
+    pairs = [(v, c) for v in variants for c in configs if not v.get("only") or c["id"] in v["only"]]
+    job.total = len(pairs)
+    results = [f.result() for f in [POOL.submit(one, v, c) for v, c in pairs]]
+    return {"toolchain": tc, "builds": results}

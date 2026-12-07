@@ -1,0 +1,472 @@
+/* CortexLab — stan aplikacji, nawigacja, uruchamianie porównań */
+(function (CL) {
+  'use strict';
+  const U = CL.U,
+    R = CL.Runner,
+    EX = CL.Examples,
+    H = CL.Harness;
+
+  const TABS = [
+    ['kod', 'Kod'],
+    ['porownanie', 'Porównanie'],
+    ['potok', 'Potok'],
+    ['przerwania', 'Przerwania'],
+    ['testy', 'Testy'],
+    ['sugestie', 'Sugestie'],
+    ['optymalizator', 'Optymalizator'],
+    ['cmsis', 'CMSIS-DSP'],
+    ['projekt', 'Projekt'],
+    ['elf', 'ELF'],
+    ['instrukcje', 'Instrukcje'],
+    ['nauka', 'Nauka'],
+    ['ustawienia', 'Ustawienia'],
+  ];
+  const MODEL_VER = 2;
+  const TM = CL.Timing;
+  function freshModel(id) {
+    return JSON.parse(JSON.stringify(TM.CORES[id] || TM.CORES.m4));
+  }
+  const S = (CL.S = {
+    tab: 'kod',
+    exId: 'dot',
+    variants: [],
+    av: 0,
+    af: 0,
+    fileMode: 'code',
+    tests: '',
+    bench: null,
+    configs: [],
+    manualMain: null,
+    coreId: 'm4',
+    cores: ['m4'],
+    coreModels: {},
+    toolchain: null,
+    irq: { on: false, sources: [], window: 'bench', lazyFp: true, compare: true },
+    results: null,
+    sel: null,
+    ref: null,
+    base: null,
+    benchIdx: 0,
+    running: false,
+    progress: null,
+    pipe: { key: null, bench: 0, start: 0, trace: null, func: null },
+    suggestions: null,
+    project: { path: '', info: null, fw: null, files: [], func: null, bench: null },
+    elfs: [],
+    dirty: false,
+  });
+
+  function loadExample(id, keepConfigs) {
+    const ex = EX.byId(id) || EX.list[0];
+    S.exId = ex.id;
+    S.variants = JSON.parse(JSON.stringify(ex.variants));
+    S.tests = ex.tests;
+    S.bench = JSON.parse(JSON.stringify(ex.bench));
+    S.manualMain = null;
+    S.av = 0;
+    S.af = 0;
+    S.fileMode = 'code';
+    S.suggestions = null;
+    if (ex.preset) {
+      S.configs = EX.presetConfigs(ex.preset);
+      S.cores = [...new Set(S.configs.map((c) => c.core))];
+    } else if (!keepConfigs || !S.configs.length || S.configs.some((c) => !S.cores.includes(c.core)))
+      S.configs = EX.presetConfigs('standard', S.cores);
+    if (ex.irq) S.irq = JSON.parse(JSON.stringify(ex.irq));
+    else if (S.irq && S.irq.fromExample) S.irq.on = false;
+    if (S.irq) S.irq.fromExample = !!ex.irq;
+  }
+  function persist() {
+    U.store.set('state', {
+      v: MODEL_VER,
+      exId: S.exId,
+      variants: S.variants,
+      tests: S.tests,
+      bench: S.bench,
+      configs: S.configs,
+      coreId: S.coreId,
+      cores: S.cores,
+      coreModels: S.coreModels,
+      irq: S.irq,
+      toolchain: S.toolchain,
+      manualMain: S.manualMain,
+    });
+  }
+  function restore() {
+    const st = U.store.get('state', null);
+    if (st && st.variants && st.variants.length) {
+      const { core, coreModels, v, ...rest } = st;
+      Object.assign(S, rest);
+      S.coreModels = {};
+      if (v === MODEL_VER && coreModels)
+        for (const id in coreModels)
+          if (TM.CORES[id])
+            S.coreModels[id] = Object.assign(freshModel(id), coreModels[id], {
+              mem: Object.assign({}, TM.CORES[id].mem, (coreModels[id] || {}).mem || {}),
+            });
+      if (!S.cores || !S.cores.length) S.cores = ['m4'];
+      if (!TM.CORES[S.coreId]) S.coreId = 'm4';
+      S.irq = Object.assign({ on: false, sources: [], window: 'bench', lazyFp: true, compare: true }, st.irq || {});
+      S.configs = (S.configs || []).map((c) => Object.assign({ core: 'm4' }, c));
+      return true;
+    }
+    return false;
+  }
+  Object.defineProperty(S, 'core', {
+    get() {
+      return coreFor(S.coreId);
+    },
+    set(v) {
+      S.coreModels[S.coreId] = v;
+    },
+  });
+  function coreFor(id) {
+    id = TM.CORES[id] ? id : 'm4';
+    if (!S.coreModels[id]) S.coreModels[id] = freshModel(id);
+    return S.coreModels[id];
+  }
+  CL.App = { S, TABS, loadExample, persist, coreFor, freshModel };
+
+  // ------------------------------------------------------------------ navigation
+  function setTab(t) {
+    S.tab = t;
+    U.$$('.tabs button').forEach((b) => b.setAttribute('aria-selected', b.dataset.tab === t ? 'true' : 'false'));
+    if (location.hash !== '#' + t) history.replaceState(null, '', '#' + t);
+    render();
+    window.scrollTo(0, 0);
+  }
+  function render() {
+    const v = U.$('#view');
+    const fn = CL.Views[S.tab] || CL.Views.kod;
+    try {
+      fn(v);
+    } catch (e) {
+      console.error(e);
+      v.innerHTML = `<div class="band"><div class="err">Błąd widoku: ${U.esc(e.message)}</div></div>`;
+    }
+  }
+  CL.App.setTab = setTab;
+  CL.App.render = render;
+
+  function renderStatus() {
+    const el = U.$('#status');
+    const h = R.helper;
+    if (h.online) {
+      const tcs = h.status.toolchains || [];
+      const tc =
+        tcs.find((t) => t.id === S.toolchain) ||
+        tcs.find((t) => t.id === h.status.default_toolchain) ||
+        tcs.find((t) => t.kind === 'gcc') ||
+        tcs[0];
+      el.innerHTML = tc
+        ? `<span class="dot ok"></span>${U.esc(tc.kind === 'gcc' ? 'GCC ' : 'clang ')}${U.esc(tc.version)}<small>${U.esc(tc.source)}</small>`
+        : `<span class="dot warn"></span>helper działa, brak kompilatora <button class="lnk" data-go="ustawienia">pobierz GCC</button>`;
+    } else
+      el.innerHTML = `<span class="dot off"></span>tryb offline<small>dane demo · <button class="lnk" data-go="ustawienia">jak kompilować?</button></small>`;
+  }
+  CL.App.renderStatus = renderStatus;
+
+  // ------------------------------------------------------------------ run
+  function cfgById(id) {
+    return S.configs.find((c) => c.id === id) || (S.results && S.results.configs.find((c) => c.id === id));
+  }
+  function variantById(id) {
+    return S.variants.find((v) => v.id === id) || (S.results && S.results.variants.find((v) => v.id === id));
+  }
+  CL.App.cfgById = cfgById;
+  CL.App.variantById = variantById;
+
+  function requestVariants() {
+    const problems = [];
+    const on = S.configs.filter((c) => c.on);
+    const vs = S.variants.map((v) => {
+      const vf = H.variantFiles(v, S.bench, S.tests, S.manualMain);
+      problems.push(...vf.problems);
+      const r = { id: v.id, name: v.name, files: vf.files };
+      if (v.core && CL.Timing.CORES[v.core]) {
+        // wariant przypięty do rdzenia: po jednym buildzie na zestaw flag
+        r.core = v.core;
+        const seen = new Set();
+        r.only = on
+          .filter((c) => {
+            const k = [c.opt, c.lto, CL.Examples.hasFpu(v.core) ? c.fpu : 'x', c.flags || ''].join('|');
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          })
+          .map((c) => c.id);
+      }
+      return r;
+    });
+    return { vs, problems: [...new Set(problems)] };
+  }
+
+  async function runAll(opts) {
+    opts = opts || {};
+    if (S.running) return;
+    const cfgs = S.configs.filter((c) => c.on);
+    if (!cfgs.length) {
+      U.toast('Zaznacz przynajmniej jedną konfigurację', 'err');
+      return;
+    }
+    const { vs, problems } = requestVariants();
+    if (problems.length && !S.manualMain) {
+      U.toast(problems[0], 'err');
+    }
+    const hash = U.hash(JSON.stringify(vs));
+    S.running = true;
+    S.progress = { phase: 'build', done: 0, total: vs.length * cfgs.length, log: [] };
+    renderRunbar();
+    try {
+      let res = null;
+      if (R.helper.online && !opts.demo) {
+        res = await R.buildFragment(vs, cfgs, S.toolchain, (j) => {
+          S.progress = { phase: 'build', done: j.done, total: j.total, log: j.log };
+          renderRunbar();
+        });
+      } else {
+        res = await R.demoBuilds(S.exId, hash, cfgs);
+        if (!res) {
+          S.running = false;
+          S.progress = null;
+          renderRunbar();
+          showOffline();
+          return;
+        }
+      }
+      await analyzeBuilds(res, vs, cfgs, hash, !R.helper.online || !!opts.demo);
+      U.toast(`Gotowe: ${S.results.order.length} buildów`, 'ok');
+    } catch (e) {
+      console.error(e);
+      U.toast('Błąd: ' + e.message, 'err');
+    }
+    S.running = false;
+    S.progress = null;
+    renderRunbar();
+    render();
+  }
+  CL.App.runAll = runAll;
+
+  async function analyzeBuilds(res, vs, cfgs, hash, demo, extra) {
+    const builds = new Map();
+    const order = [];
+    S.progress = { phase: 'sim', done: 0, total: res.builds.length, log: [] };
+    renderRunbar();
+    for (const b of res.builds) {
+      const key = b.variant + '|' + b.config;
+      const entry = {
+        key,
+        variant: b.variant,
+        config: b.config,
+        ok: b.ok,
+        log: b.log || '',
+        cmds: b.cmds || [],
+        bytes: b.bytes || null,
+        stage: b.stage,
+        undefined: b.undefined || [],
+      };
+      const v = vs.find((x) => x.id === b.variant) || {};
+      if (v.core) entry.core = v.core;
+      if (b.ok && b.bytes) {
+        const cfg = Object.assign({}, cfgs.find((c) => c.id === b.config) || {}, v.core ? { core: v.core } : {});
+        Object.assign(entry, analyzeOne(b.bytes, cfg));
+      } else entry.error = b.stage === 'link' ? 'Błąd linkowania' : 'Błąd kompilacji';
+      builds.set(key, entry);
+      order.push(key);
+      S.progress.done++;
+      renderRunbar();
+      await U.sleep(0);
+    }
+    const vorder = vs.map((v) => v.id);
+    order.sort(
+      (a, b) =>
+        vorder.indexOf(a.split('|')[0]) - vorder.indexOf(b.split('|')[0]) ||
+        cfgs.findIndex((c) => c.id === a.split('|')[1]) - cfgs.findIndex((c) => c.id === b.split('|')[1]),
+    );
+    S.results = Object.assign(
+      {
+        stamp: Date.now(),
+        toolchain: res.toolchain,
+        builds,
+        order,
+        demo,
+        hash,
+        configs: cfgs.map((c) => Object.assign({}, c)),
+        variants: S.variants.map((v) => ({
+          id: v.id,
+          name: v.name,
+          core: v.core || '',
+          files: v.files.map((f) => Object.assign({}, f)),
+        })),
+        exId: S.exId,
+        tests: S.tests,
+      },
+      extra || {},
+    );
+    const okKeys = order.filter((k) => builds.get(k).run && !builds.get(k).error);
+    const cyc = (k) => {
+      const r = builds.get(k).run;
+      const b = r && r.benches[S.benchIdx];
+      return b ? b.cycles : Infinity;
+    };
+    S.sel = okKeys.slice().sort((a, b) => cyc(a) - cyc(b))[0] || order[0];
+    S.ref = okKeys.find((k) => k.endsWith('|O0')) || okKeys[0] || order[0];
+    S.base = okKeys.find((k) => k.startsWith(vs[0].id + '|O2')) || S.ref;
+    S.pipe = { key: S.sel, bench: 0, start: 0, trace: null, func: null };
+    S.suggestions = null;
+  }
+  CL.App.analyzeBuilds = analyzeBuilds;
+
+  function irqOpts() {
+    if (!S.irq.on || !S.irq.sources.length) return null;
+    return {
+      sources: S.irq.sources
+        .filter((x) => x.on !== false && x.handler)
+        .map((x) => ({
+          handler: x.handler,
+          period: Math.max(1, Math.round(x.unit === 'hz' ? 0 : x.period)),
+          hz: x.hz,
+          count: x.count | 0,
+          prio: x.prio,
+          jitter: (x.jitter || 0) / 100,
+          first: x.first,
+        })),
+      window: S.irq.window,
+      lazyFp: S.irq.lazyFp,
+    };
+  }
+  function analyzeOne(bytes, cfg) {
+    const core = coreFor(cfg.core || 'm4');
+    const io = irqOpts();
+    if (io)
+      io.sources.forEach((x) => {
+        if (x.hz) x.period = Math.max(1, Math.round((core.clockMHz * 1e6) / x.hz));
+      });
+    const r = R.analyze(bytes, core, io ? { irq: io } : null);
+    r.core = core.id;
+    if (io && S.irq.compare && r.run) {
+      // ten sam build bez przerwań: wpływ przerwań na benchmark
+      try {
+        const base = CL.Machine.run(r.elf, { core, maxIns: 40e6 });
+        r.noIrq = {
+          benches: base.benches.map((b) => ({ id: b.id, name: b.name, cycles: b.cycles })),
+          cycles: base.cycles,
+        };
+      } catch (e) {
+        /* bez porównania */
+      }
+    }
+    return r;
+  }
+  CL.App.analyzeOne = analyzeOne;
+  CL.App.irqOpts = irqOpts;
+
+  async function reanalyze() {
+    // after model params change
+    if (!S.results) return;
+    for (const k of S.results.order) {
+      const b = S.results.builds.get(k);
+      if (b.bytes)
+        Object.assign(
+          b,
+          analyzeOne(
+            b.bytes,
+            Object.assign({}, S.results.configs.find((c) => c.id === b.config) || {}, b.core ? { core: b.core } : {}),
+          ),
+        );
+      await U.sleep(0);
+    }
+    S.pipe.trace = null;
+    U.toast('Przeliczono z nowym modelem rdzenia', 'ok');
+  }
+  CL.App.reanalyze = reanalyze;
+
+  function renderRunbar() {
+    U.$$('.runbar').forEach((el) => {
+      const p = S.progress;
+      const btn = el.querySelector('button.run');
+      if (btn) {
+        btn.disabled = S.running;
+        btn.textContent = S.running
+          ? p && p.phase === 'sim'
+            ? 'Symuluję…'
+            : 'Kompiluję…'
+          : R.helper.online
+            ? 'Kompiluj i porównaj'
+            : 'Pokaż wyniki demo';
+      }
+      const pr = el.querySelector('.prog');
+      if (pr) {
+        if (!p) {
+          pr.innerHTML = runHint();
+          return;
+        }
+        const pct = p.total ? Math.round((100 * p.done) / p.total) : 0;
+        pr.innerHTML = `<div class="pbar"><i style="width:${pct}%"></i></div><span>${p.phase === 'sim' ? 'Emulacja' : 'Kompilacja'} ${p.done}/${p.total}</span>`;
+      }
+    });
+  }
+  function runHint() {
+    const n = S.configs.filter((c) => c.on).length * S.variants.length;
+    return `<span class="muted">${S.variants.length} ${S.variants.length === 1 ? 'wariant' : 'warianty'} × ${S.configs.filter((c) => c.on).length} konfiguracji = ${n} buildów</span>`;
+  }
+  CL.App.renderRunbar = renderRunbar;
+
+  function showOffline() {
+    const m = U.$('#modal');
+    m.innerHTML = `<div class="dlg" role="dialog" aria-modal="true" aria-labelledby="offt"><h2 id="offt">Do kompilacji potrzebny jest helper</h2>
+  <p>Ta strona działa sama w przeglądarce, więc nie ma dostępu do kompilatora. Gotowe wyniki (skompilowane wcześniej clangiem z uproszczoną biblioteką C i soft-float CortexLab zamiast newlib i libgcc) są tylko dla przykładów bez zmian. Żeby kompilować własny kod prawdziwym GCC:</p>
+  <ol><li>Pobierz repozytorium CortexLab (zip ze źródłami) i rozpakuj.</li><li>Uruchom <code>CortexLab.bat</code> (Windows), <code>./cortexlab.sh</code> (Linux/macOS) albo <code>python -m cortexlab</code> (Python 3.10+, bez instalowania pakietów).</li><li>Aplikacja otworzy się w przeglądarce i wykryje GCC: z PATH, ze STM32CubeIDE albo CubeCLT. Na Twoje żądanie może też pobrać GCC (przycisk „Pobierz GCC” w Ustawieniach).</li></ol>
+  <p>Bez helpera możesz też w zakładce <b>ELF</b> przeciągnąć pliki .elf zbudowane samodzielnie.</p>
+  <div class="row end"><button class="btn" id="offDemo">Przywróć przykład</button><button class="btn pri" id="offClose">Zamknij</button></div></div>`;
+    m.classList.add('show');
+    U.$('#offClose').onclick = () => m.classList.remove('show');
+    U.$('#offDemo').onclick = () => {
+      m.classList.remove('show');
+      loadExample(S.exId, true);
+      persist();
+      render();
+      runAll({ demo: true });
+    };
+  }
+  CL.App.showOffline = showOffline;
+
+  // ------------------------------------------------------------------ init
+  async function init() {
+    U.initTips();
+    const nav = U.$('.tabs');
+    nav.innerHTML = TABS.map(
+      ([id, l]) => `<button role="tab" data-tab="${id}" aria-selected="false">${l}</button>`,
+    ).join('');
+    nav.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-tab]');
+      if (b) setTab(b.dataset.tab);
+    });
+    document.addEventListener('click', (e) => {
+      const g = e.target.closest('[data-go]');
+      if (g) {
+        e.preventDefault();
+        setTab(g.dataset.go);
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        runAll();
+      }
+      if (e.key === 'Escape') U.$('#modal').classList.remove('show');
+    });
+    if (!restore()) loadExample('dot');
+    await R.probe();
+    renderStatus();
+    const h = (location.hash || '').slice(1);
+    S.tab = TABS.some((t) => t[0] === h) ? h : 'kod';
+    setTab(S.tab);
+    // otwórz z wynikami: demo dla niezmienionego przykładu
+    const { vs } = requestVariants();
+    const d = CL.DEMO && CL.DEMO.examples[S.exId];
+    if (d && d.hash === U.hash(JSON.stringify(vs))) runAll({ demo: true });
+  }
+  CL.App.init = init;
+  if (typeof window !== 'undefined') window.addEventListener('DOMContentLoaded', init);
+})(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

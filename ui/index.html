@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="pl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CortexLab</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 22 22%22%3E%3Crect x=%221%22 y=%221%22 width=%2220%22 height=%2220%22 rx=%224%22 fill=%22%2317101c%22 stroke=%22%23ff8fa3%22 stroke-width=%222%22/%3E%3Cpath d=%22M5 15h3v-5h3v5h3V7h3%22 fill=%22none%22 stroke=%22%23ff8fa3%22 stroke-width=%222%22/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="css/app.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
+          <rect x="1" y="1" width="20" height="20" rx="4" fill="none" stroke="#ff8fa3" stroke-width="2" />
+          <path d="M5 15h3v-5h3v5h3V7h3" fill="none" stroke="#ff8fa3" stroke-width="2" stroke-linejoin="round" /></svg
+        >CortexLab
+        <span
+          class="muted"
+          style="
+            font:
+              500 13px Inter,
+              sans-serif;
+          "
+          >Cortex-M0…M7</span
+        >
+      </div>
+      <nav class="tabs" role="tablist" aria-label="Zakładki"></nav>
+      <div class="status" id="status"></div>
+    </header>
+    <main id="view">
+      <section class="band">
+        <h1>CortexLab</h1>
+        <p class="lede">Ładowanie emulatora…</p>
+      </section>
+    </main>
+    <footer>
+      CortexLab 2.1 · emulator ARMv6-M/ARMv7E-M/ARMv8-M (Thumb-2, DSP, FPv4/FPv5) z modelami potoku Cortex-M0, M0+, M3,
+      M4, M33 i M7, NVIC i CMSIS-DSP. Cykle pochodzą z modelu, wyniki testów z wykonania prawdziwego kodu maszynowego.
+    </footer>
+    <div class="modal" id="modal"></div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <div class="tip" id="tip"></div>
+    <!-- emulator -->
+    <script src="js/emu/thumb.js"></script>
+    <script src="js/emu/elf.js"></script>
+    <script src="js/emu/timing.js"></script>
+    <script src="js/emu/nvic.js"></script>
+    <script src="js/emu/machine.js"></script>
+    <!-- aplikacja -->
+    <script src="js/app/util.js"></script>
+    <script src="js/app/cparse.js"></script>
+    <script src="js/app/harness.js"></script>
+    <script src="js/app/examples.js"></script>
+    <script src="js/app/runner.js"></script>
+    <script src="js/app/editor.js"></script>
+    <script src="js/app/charts.js"></script>
+    <script src="js/app/pipeline.js"></script>
+    <script src="js/app/suggest.js"></script>
+    <script src="js/app/main.js"></script>
+    <script src="js/app/views.js"></script>
+    <script src="js/app/views2.js"></script>
+    <script src="js/app/optimizer.js"></script>
+    <script src="js/app/views3.js"></script>
+    <script src="js/data/isa.js"></script>
+    <script src="js/data/cmsis_catalog.js"></script>
+    <script src="js/app/lessons.js"></script>
+    <script src="js/app/lessons_data.js"></script>
+    <script src="js/demo_data.js"></script>
+  </body>
+</html>

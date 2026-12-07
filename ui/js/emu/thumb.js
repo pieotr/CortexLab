@@ -1,0 +1,3711 @@
+/* CortexLab — emulator Thumb-2 (ARMv7E-M + DSP + FPv4-SP / FPv5-DP)
+ * Dekoder, wykonanie i deasembler w jednym miejscu.
+ * Każda zdekodowana instrukcja niesie metadane dla modelu czasowego:
+ *   cls  – klasa czasowa, ri/wi – rejestry całkowite czytane/pisane,
+ *   rs/ws – rejestry S czytane/pisane, ar – rejestry adresowe, acc – akumulator MAC.
+ */
+(function (CL) {
+  'use strict';
+
+  const REG = ['r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9', 'r10', 'r11', 'r12', 'sp', 'lr', 'pc'];
+  const CC = ['eq', 'ne', 'cs', 'cc', 'mi', 'pl', 'vs', 'vc', 'hi', 'ls', 'ge', 'lt', 'gt', 'le', '', ''];
+  const SHN = ['lsl', 'lsr', 'asr', 'ror', 'rrx'];
+  const E = Object.freeze([]);
+  const MAGIC_RET = 0xfffffffe;
+
+  function hx(v) {
+    return '0x' + (v >>> 0).toString(16);
+  }
+  function imms(v) {
+    v = v >>> 0;
+    return v < 1000 ? '#' + v : '#' + hx(v);
+  }
+  function simms(v) {
+    return v < 0 ? '#-' + -v : '#' + v;
+  }
+  function sx(v, bits) {
+    const s = 32 - bits;
+    return (v << s) >> s;
+  }
+  function ror(v, r) {
+    r &= 31;
+    return r ? ((v >>> r) | (v << (32 - r))) >>> 0 : v >>> 0;
+  }
+
+  // ---------------------------------------------------------------- shifter
+  let SC = 0;
+  function shiftC(v, t, n, cin) {
+    v >>>= 0;
+    if (t === 4) {
+      SC = v & 1;
+      return ((cin << 31) | (v >>> 1)) >>> 0;
+    }
+    if (n === 0) {
+      SC = cin;
+      return v;
+    }
+    switch (t) {
+      case 0:
+        if (n < 32) {
+          SC = (v >>> (32 - n)) & 1;
+          return (v << n) >>> 0;
+        }
+        SC = n === 32 ? v & 1 : 0;
+        return 0;
+      case 1:
+        if (n < 32) {
+          SC = (v >>> (n - 1)) & 1;
+          return v >>> n;
+        }
+        SC = n === 32 ? v >>> 31 : 0;
+        return 0;
+      case 2:
+        if (n < 32) {
+          SC = ((v | 0) >> (n - 1)) & 1;
+          return ((v | 0) >> n) >>> 0;
+        }
+        SC = v >>> 31;
+        return ((v | 0) >> 31) >>> 0;
+      default: {
+        const r = n & 31;
+        if (r === 0) {
+          SC = v >>> 31;
+          return v;
+        }
+        const res = ror(v, r);
+        SC = res >>> 31;
+        return res;
+      }
+    }
+  }
+  function decImmShift(type, imm5) {
+    if (type === 0) return [0, imm5];
+    if (type === 1) return [1, imm5 === 0 ? 32 : imm5];
+    if (type === 2) return [2, imm5 === 0 ? 32 : imm5];
+    return imm5 === 0 ? [4, 1] : [3, imm5];
+  }
+  function shStr(t, n) {
+    if (t === 4) return ', rrx';
+    if (t === 0 && n === 0) return '';
+    return ', ' + SHN[t] + ' #' + n;
+  }
+
+  // ---------------------------------------------------------------- arithmetic helpers
+  function adc(c, a, b, cin, sf) {
+    a >>>= 0;
+    b >>>= 0;
+    const u = a + b + cin;
+    const res = u >>> 0;
+    if (sf) {
+      c.N = res >>> 31;
+      c.Z = res === 0 ? 1 : 0;
+      c.C = u > 0xffffffff ? 1 : 0;
+      const s = (a | 0) + (b | 0) + cin;
+      c.V = s > 2147483647 || s < -2147483648 ? 1 : 0;
+    }
+    return res;
+  }
+  function nz(c, v) {
+    c.N = v >>> 31;
+    c.Z = v >>> 0 === 0 ? 1 : 0;
+  }
+  let TE_C = -1;
+  function teImm(imm12) {
+    if (imm12 >>> 10 === 0) {
+      const b = imm12 & 0xff;
+      let v;
+      switch ((imm12 >>> 8) & 3) {
+        case 0:
+          v = b;
+          break;
+        case 1:
+          v = (b << 16) | b;
+          break;
+        case 2:
+          v = (b << 24) | (b << 8);
+          break;
+        default:
+          v = b * 0x01010101;
+      }
+      TE_C = -1;
+      return v >>> 0;
+    }
+    const v = ror(0x80 | (imm12 & 0x7f), (imm12 >>> 7) & 0x1f);
+    TE_C = v >>> 31;
+    return v;
+  }
+  function condOK(c, cond) {
+    let r;
+    switch (cond >>> 1) {
+      case 0:
+        r = c.Z === 1;
+        break;
+      case 1:
+        r = c.C === 1;
+        break;
+      case 2:
+        r = c.N === 1;
+        break;
+      case 3:
+        r = c.V === 1;
+        break;
+      case 4:
+        r = c.C === 1 && c.Z === 0;
+        break;
+      case 5:
+        r = c.N === c.V;
+        break;
+      case 6:
+        r = c.N === c.V && c.Z === 0;
+        break;
+      default:
+        return true;
+    }
+    return cond & 1 ? !r : r;
+  }
+  function ssat(c, v, n) {
+    const mx = 2 ** (n - 1) - 1,
+      mn = -(2 ** (n - 1));
+    if (v > mx) {
+      c.Q = 1;
+      return mx;
+    }
+    if (v < mn) {
+      c.Q = 1;
+      return mn;
+    }
+    return v;
+  }
+  function usat(c, v, n) {
+    const mx = 2 ** n - 1;
+    if (v > mx) {
+      c.Q = 1;
+      return mx;
+    }
+    if (v < 0) {
+      c.Q = 1;
+      return 0;
+    }
+    return v;
+  }
+  function ssatQ(v, n) {
+    const mx = 2 ** (n - 1) - 1,
+      mn = -(2 ** (n - 1));
+    return v > mx ? mx : v < mn ? mn : v;
+  }
+  function usatQ(v, n) {
+    const mx = 2 ** n - 1;
+    return v > mx ? mx : v < 0 ? 0 : v;
+  }
+
+  let HI = 0,
+    LO = 0;
+  function umul64(a, b) {
+    a >>>= 0;
+    b >>>= 0;
+    const al = a & 0xffff,
+      ah = a >>> 16,
+      bl = b & 0xffff,
+      bh = b >>> 16;
+    const ll = al * bl,
+      mid = al * bh + ah * bl,
+      hh = ah * bh;
+    const midLo = mid % 65536,
+      midHi = Math.floor(mid / 65536);
+    const lo = ll + midLo * 65536;
+    LO = lo >>> 0;
+    HI = (hh + midHi + (lo >= 4294967296 ? 1 : 0)) >>> 0;
+  }
+  function smul64(a, b) {
+    umul64(a, b);
+    let h = HI;
+    if (a & 0x80000000) h -= b >>> 0;
+    if (b & 0x80000000) h -= a >>> 0;
+    HI = h >>> 0;
+  }
+  function add64(h, l, ah, al) {
+    const s = (l >>> 0) + (al >>> 0);
+    LO = s >>> 0;
+    HI = ((h >>> 0) + (ah >>> 0) + (s >= 4294967296 ? 1 : 0)) >>> 0;
+  }
+
+  const S16 = (v) => (v << 16) >> 16;
+  const H16 = (v) => v >> 16;
+  const S8 = (v) => (v << 24) >> 24;
+
+  // ---------------------------------------------------------------- FP helpers
+  const FPB = new ArrayBuffer(8),
+    FPF = new Float32Array(FPB),
+    FPU32 = new Uint32Array(FPB),
+    FPD = new Float64Array(FPB);
+  function f32bits(f) {
+    FPF[0] = f;
+    return FPU32[0];
+  }
+  function bitsf32(b) {
+    FPU32[0] = b;
+    return FPF[0];
+  }
+  function vfpImm32(i8) {
+    const s = (i8 >>> 7) & 1,
+      b6 = (i8 >>> 6) & 1;
+    return (
+      ((s << 31) | ((b6 ? 0 : 1) << 30) | ((b6 ? 0x1f : 0) << 25) | (((i8 >>> 4) & 3) << 23) | ((i8 & 15) << 19)) >>> 0
+    );
+  }
+  function vfpImm64(i8) {
+    // returns [lo, hi]
+    const s = (i8 >>> 7) & 1,
+      b6 = (i8 >>> 6) & 1;
+    const hi =
+      ((s << 31) | ((b6 ? 0 : 1) << 30) | ((b6 ? 0xff : 0) << 22) | (((i8 >>> 4) & 3) << 20) | ((i8 & 15) << 16)) >>> 0;
+    return [0, hi];
+  }
+  function rne(v) {
+    const r = Math.round(v);
+    return Math.abs(v % 1) === 0.5 ? 2 * Math.round(v / 2) : r;
+  }
+  function f2int(v, uns, rz, mode) {
+    if (Number.isNaN(v)) return 0;
+    let t;
+    if (rz) t = Math.trunc(v);
+    else
+      switch (mode) {
+        case 1:
+          t = Math.ceil(v);
+          break;
+        case 2:
+          t = Math.floor(v);
+          break;
+        case 3:
+          t = Math.trunc(v);
+          break;
+        default:
+          t = rne(v);
+      }
+    if (uns) {
+      if (t < 0) t = 0;
+      if (t > 4294967295) t = 4294967295;
+      return t >>> 0;
+    }
+    if (t > 2147483647) t = 2147483647;
+    if (t < -2147483648) t = -2147483648;
+    return t >>> 0;
+  }
+  function fcmpFlags(a, b) {
+    if (Number.isNaN(a) || Number.isNaN(b)) return 0x3; // C V
+    if (a === b) return 0x6; // Z C
+    if (a < b) return 0x8; // N
+    return 0x2; // C
+  }
+  function sname(i) {
+    return 's' + i;
+  }
+  function dname(i) {
+    return 'd' + i;
+  }
+
+  // ---------------------------------------------------------------- instruction object
+  function Ins(addr, size, raw) {
+    this.addr = addr;
+    this.size = size;
+    this.raw = raw;
+    this.mn = 'udf';
+    this.ops = '';
+    this.cls = 'alu';
+    this.ri = E;
+    this.wi = E;
+    this.rs = E;
+    this.ws = E;
+    this.ar = E;
+    this.rf = false;
+    this.wf = false;
+    this.rfp = false;
+    this.wfp = false;
+    this.acc = -1;
+    this.n = 0;
+    this.wb = false;
+    this.regoff = false;
+    this.br = '';
+    this.cond = -1;
+    this.target = -1;
+    this.lit = -1;
+    this.dp = false;
+    this.mem = '';
+    this.isIT = false;
+    this.x = null;
+  }
+  function undef(ins, why) {
+    ins.mn = '.inst';
+    ins.ops = hx(ins.raw) + (why ? ' ; ' + why : '');
+    ins.cls = 'undef';
+    ins.x = (c) => {
+      c.fault(
+        'Nieobsługiwana lub niezdefiniowana instrukcja ' +
+          hx(ins.raw) +
+          ' @' +
+          hx(ins.addr) +
+          (why ? ' (' + why + ')' : ''),
+      );
+    };
+    return ins;
+  }
+  function W(c, d, v) {
+    if (d === 15) {
+      c.nextPC = (v & ~1) >>> 0;
+      c.taken = true;
+    } else c.r[d] = v >>> 0;
+  }
+  function regList(mask) {
+    const out = [];
+    for (let i = 0; i < 16; ) {
+      if (!(mask & (1 << i))) {
+        i++;
+        continue;
+      }
+      let j = i;
+      if (i <= 12) while (j + 1 <= 12 && mask & (1 << (j + 1))) j++;
+      if (j >= i + 2) out.push(REG[i] + '-' + REG[j]);
+      else for (let k = i; k <= j; k++) out.push(REG[k]);
+      i = j + 1;
+    }
+    return '{' + out.join(', ') + '}';
+  }
+  function maskRegs(mask) {
+    const a = [];
+    for (let i = 0; i < 16; i++) if (mask & (1 << i)) a.push(i);
+    return a;
+  }
+
+  // load/store primitives (set c.ea for timing)
+  function LDw(c, a) {
+    c.ea = a;
+    if (c.strict && a & 3) c.alignFault(a, 4);
+    return c.mem.r32(a);
+  }
+  function LDh(c, a) {
+    c.ea = a;
+    if (c.strict && a & 1) c.alignFault(a, 2);
+    return c.mem.r16(a);
+  }
+  function LDb(c, a) {
+    c.ea = a;
+    return c.mem.r8(a);
+  }
+  function LDsh(c, a) {
+    c.ea = a;
+    if (c.strict && a & 1) c.alignFault(a, 2);
+    return S16(c.mem.r16(a)) >>> 0;
+  }
+  function LDsb(c, a) {
+    c.ea = a;
+    return S8(c.mem.r8(a)) >>> 0;
+  }
+  function STw(c, a, v) {
+    c.ea = a;
+    if (c.strict && a & 3) c.alignFault(a, 4);
+    c.mem.w32(a, v);
+  }
+  function STh(c, a, v) {
+    c.ea = a;
+    if (c.strict && a & 1) c.alignFault(a, 2);
+    c.mem.w16(a, v & 0xffff);
+  }
+  function STb(c, a, v) {
+    c.ea = a;
+    c.mem.w8(a, v & 0xff);
+  }
+
+  // ================================================================ 16-bit decoder
+  function d16(hw, a, inIT) {
+    const ins = new Ins(a, 2, hw);
+    const S = inIT ? '' : 's';
+    const top = hw >>> 11;
+    switch (top) {
+      case 0:
+      case 1:
+      case 2: {
+        // shift by immediate
+        const imm5 = (hw >>> 6) & 31,
+          m = (hw >>> 3) & 7,
+          d = hw & 7;
+        const [t, n] = decImmShift(top, imm5);
+        ins.ri = [m];
+        ins.wi = [d];
+        ins.wf = !inIT;
+        if (top === 0 && imm5 === 0) {
+          ins.mn = 'mov' + S;
+          ins.ops = REG[d] + ', ' + REG[m];
+          ins.x = (c) => {
+            const v = c.r[m];
+            c.r[d] = v;
+            if (!c.inIT) nz(c, v);
+          };
+        } else {
+          ins.mn = SHN[t] + S;
+          ins.ops = REG[d] + ', ' + REG[m] + ', #' + n;
+          ins.x = (c) => {
+            const v = shiftC(c.r[m], t, n, c.C);
+            c.r[d] = v;
+            if (!c.inIT) {
+              nz(c, v);
+              c.C = SC;
+            }
+          };
+        }
+        return ins;
+      }
+      case 3: {
+        const I = (hw >>> 10) & 1,
+          sub = (hw >>> 9) & 1,
+          m = (hw >>> 6) & 7,
+          n = (hw >>> 3) & 7,
+          d = hw & 7;
+        ins.wi = [d];
+        ins.wf = !inIT;
+        ins.mn = (sub ? 'sub' : 'add') + S;
+        if (I) {
+          ins.ri = [n];
+          ins.ops = REG[d] + ', ' + REG[n] + ', #' + m;
+          ins.x = sub
+            ? (c) => {
+                c.r[d] = adc(c, c.r[n], ~m >>> 0, 1, !c.inIT);
+              }
+            : (c) => {
+                c.r[d] = adc(c, c.r[n], m, 0, !c.inIT);
+              };
+        } else {
+          ins.ri = [n, m];
+          ins.ops = REG[d] + ', ' + REG[n] + ', ' + REG[m];
+          ins.x = sub
+            ? (c) => {
+                c.r[d] = adc(c, c.r[n], ~c.r[m] >>> 0, 1, !c.inIT);
+              }
+            : (c) => {
+                c.r[d] = adc(c, c.r[n], c.r[m], 0, !c.inIT);
+              };
+        }
+        return ins;
+      }
+      case 4: {
+        const d = (hw >>> 8) & 7,
+          imm = hw & 0xff;
+        ins.mn = 'mov' + S;
+        ins.ops = REG[d] + ', #' + imm;
+        ins.wi = [d];
+        ins.wf = !inIT;
+        ins.x = (c) => {
+          c.r[d] = imm;
+          if (!c.inIT) nz(c, imm);
+        };
+        return ins;
+      }
+      case 5: {
+        const n = (hw >>> 8) & 7,
+          imm = hw & 0xff;
+        ins.mn = 'cmp';
+        ins.ops = REG[n] + ', #' + imm;
+        ins.ri = [n];
+        ins.wf = true;
+        ins.x = (c) => {
+          adc(c, c.r[n], ~imm >>> 0, 1, true);
+        };
+        return ins;
+      }
+      case 6: {
+        const d = (hw >>> 8) & 7,
+          imm = hw & 0xff;
+        ins.mn = 'add' + S;
+        ins.ops = REG[d] + ', #' + imm;
+        ins.ri = [d];
+        ins.wi = [d];
+        ins.wf = !inIT;
+        ins.x = (c) => {
+          c.r[d] = adc(c, c.r[d], imm, 0, !c.inIT);
+        };
+        return ins;
+      }
+      case 7: {
+        const d = (hw >>> 8) & 7,
+          imm = hw & 0xff;
+        ins.mn = 'sub' + S;
+        ins.ops = REG[d] + ', #' + imm;
+        ins.ri = [d];
+        ins.wi = [d];
+        ins.wf = !inIT;
+        ins.x = (c) => {
+          c.r[d] = adc(c, c.r[d], ~imm >>> 0, 1, !c.inIT);
+        };
+        return ins;
+      }
+      case 8: {
+        if (((hw >>> 10) & 1) === 0) return dp16(ins, hw, inIT);
+        const op = (hw >>> 8) & 3,
+          D = (hw >>> 7) & 1,
+          m = (hw >>> 3) & 15,
+          dn = (D << 3) | (hw & 7);
+        if (op === 0) {
+          ins.mn = 'add';
+          ins.ops = REG[dn] + ', ' + REG[m];
+          ins.ri = [dn, m];
+          ins.wi = [dn];
+          if (dn === 15) {
+            ins.br = 'bx';
+            ins.cls = 'branch';
+          }
+          ins.x = (c) => {
+            W(c, dn, c.r[dn] + c.r[m]);
+          };
+          return ins;
+        }
+        if (op === 1) {
+          ins.mn = 'cmp';
+          ins.ops = REG[dn] + ', ' + REG[m];
+          ins.ri = [dn, m];
+          ins.wf = true;
+          ins.x = (c) => {
+            adc(c, c.r[dn], ~c.r[m] >>> 0, 1, true);
+          };
+          return ins;
+        }
+        if (op === 2) {
+          ins.mn = 'mov';
+          ins.ops = REG[dn] + ', ' + REG[m];
+          ins.ri = [m];
+          ins.wi = [dn];
+          if (dn === 15) {
+            ins.br = 'bx';
+            ins.cls = 'branch';
+          }
+          ins.x = (c) => {
+            W(c, dn, c.r[m]);
+          };
+          return ins;
+        }
+        const L = (hw >>> 7) & 1;
+        ins.mn = L ? 'blx' : 'bx';
+        ins.ops = REG[m];
+        ins.ri = [m];
+        ins.cls = L ? 'call' : 'branch';
+        ins.br = L ? 'blxr' : m === 14 ? 'ret' : 'bx';
+        if (L) ins.wi = [14];
+        ins.x = (c) => {
+          const t = c.r[m];
+          if (L) c.r[14] = (a + 2) | 1;
+          c.nextPC = (t & ~1) >>> 0;
+          c.taken = true;
+        };
+        return ins;
+      }
+      case 9: {
+        const t = (hw >>> 8) & 7,
+          imm = (hw & 0xff) << 2,
+          ad = ((a + 4) & ~3) + imm;
+        ins.mn = 'ldr';
+        ins.ops = REG[t] + ', [pc, #' + imm + ']';
+        ins.cls = 'load';
+        ins.wi = [t];
+        ins.lit = ad;
+        ins.mem = 'w';
+        ins.x = (c) => {
+          c.r[t] = LDw(c, ad);
+        };
+        return ins;
+      }
+      case 10:
+      case 11: {
+        const opB = (hw >>> 9) & 7,
+          m = (hw >>> 6) & 7,
+          n = (hw >>> 3) & 7,
+          t = hw & 7;
+        const names = ['str', 'strh', 'strb', 'ldrsb', 'ldr', 'ldrh', 'ldrb', 'ldrsh'];
+        ins.mn = names[opB];
+        ins.ops = REG[t] + ', [' + REG[n] + ', ' + REG[m] + ']';
+        ins.ar = [n, m];
+        ins.regoff = true;
+        if (opB < 3) {
+          ins.cls = 'store';
+          ins.ri = [t, n, m];
+          ins.mem = ['w', 'h', 'b'][opB];
+          const f = [STw, STh, STb][opB];
+          ins.x = (c) => {
+            f(c, (c.r[n] + c.r[m]) >>> 0, c.r[t]);
+          };
+        } else {
+          ins.cls = 'load';
+          ins.ri = [n, m];
+          ins.wi = [t];
+          ins.mem = ['sb', 'w', 'h', 'b', 'sh'][opB - 3];
+          const f = [LDsb, LDw, LDh, LDb, LDsh][opB - 3];
+          ins.x = (c) => {
+            c.r[t] = f(c, (c.r[n] + c.r[m]) >>> 0);
+          };
+        }
+        return ins;
+      }
+      case 12:
+      case 13:
+      case 14:
+      case 15:
+      case 16:
+      case 17: {
+        const imm5 = (hw >>> 6) & 31,
+          n = (hw >>> 3) & 7,
+          t = hw & 7;
+        const L = top & 1;
+        let sz, scale, f;
+        if (top <= 13) {
+          sz = 'w';
+          scale = 4;
+        } else if (top <= 15) {
+          sz = 'b';
+          scale = 1;
+        } else {
+          sz = 'h';
+          scale = 2;
+        }
+        const imm = imm5 * scale;
+        const nm = (L ? 'ldr' : 'str') + (sz === 'w' ? '' : sz);
+        ins.mn = nm;
+        ins.ops = REG[t] + ', [' + REG[n] + (imm ? ', #' + imm : '') + ']';
+        ins.ar = [n];
+        ins.mem = sz;
+        if (L) {
+          ins.cls = 'load';
+          ins.ri = [n];
+          ins.wi = [t];
+          f = { w: LDw, b: LDb, h: LDh }[sz];
+          ins.x = (c) => {
+            c.r[t] = f(c, (c.r[n] + imm) >>> 0);
+          };
+        } else {
+          ins.cls = 'store';
+          ins.ri = [t, n];
+          f = { w: STw, b: STb, h: STh }[sz];
+          ins.x = (c) => {
+            f(c, (c.r[n] + imm) >>> 0, c.r[t]);
+          };
+        }
+        return ins;
+      }
+      case 18:
+      case 19: {
+        const L = top & 1,
+          t = (hw >>> 8) & 7,
+          imm = (hw & 0xff) << 2;
+        ins.mn = L ? 'ldr' : 'str';
+        ins.ops = REG[t] + ', [sp' + (imm ? ', #' + imm : '') + ']';
+        ins.ar = [13];
+        ins.mem = 'w';
+        if (L) {
+          ins.cls = 'load';
+          ins.ri = [13];
+          ins.wi = [t];
+          ins.x = (c) => {
+            c.r[t] = LDw(c, (c.r[13] + imm) >>> 0);
+          };
+        } else {
+          ins.cls = 'store';
+          ins.ri = [t, 13];
+          ins.x = (c) => {
+            STw(c, (c.r[13] + imm) >>> 0, c.r[t]);
+          };
+        }
+        return ins;
+      }
+      case 20: {
+        const d = (hw >>> 8) & 7,
+          imm = (hw & 0xff) << 2,
+          v = (((a + 4) & ~3) + imm) >>> 0;
+        ins.mn = 'adr';
+        ins.ops = REG[d] + ', ' + hx(v);
+        ins.wi = [d];
+        ins.x = (c) => {
+          c.r[d] = v;
+        };
+        return ins;
+      }
+      case 21: {
+        const d = (hw >>> 8) & 7,
+          imm = (hw & 0xff) << 2;
+        ins.mn = 'add';
+        ins.ops = REG[d] + ', sp, #' + imm;
+        ins.ri = [13];
+        ins.wi = [d];
+        ins.x = (c) => {
+          c.r[d] = (c.r[13] + imm) >>> 0;
+        };
+        return ins;
+      }
+      case 22:
+      case 23:
+        return misc16(ins, hw, a, inIT);
+      case 24:
+      case 25: {
+        const L = top & 1,
+          n = (hw >>> 8) & 7,
+          list = hw & 0xff,
+          regs = maskRegs(list),
+          cnt = regs.length;
+        const wb = !L || !(list & (1 << n));
+        ins.mn = L ? 'ldmia' : 'stmia';
+        ins.ops = REG[n] + (wb ? '!' : '') + ', ' + regList(list);
+        ins.cls = L ? 'loadm' : 'storem';
+        ins.n = cnt;
+        ins.wb = wb;
+        ins.ar = [n];
+        if (L) {
+          ins.ri = [n];
+          ins.wi = wb ? regs.concat([n]) : regs;
+          ins.x = (c) => {
+            let ad = c.r[n];
+            c.ea = ad;
+            for (let i = 0; i < cnt; i++) {
+              c.r[regs[i]] = c.mem.r32(ad);
+              ad = (ad + 4) >>> 0;
+            }
+            if (wb) c.r[n] = ad;
+          };
+        } else {
+          ins.ri = regs.concat([n]);
+          ins.wi = [n];
+          ins.x = (c) => {
+            let ad = c.r[n];
+            c.ea = ad;
+            for (let i = 0; i < cnt; i++) {
+              c.mem.w32(ad, c.r[regs[i]]);
+              ad = (ad + 4) >>> 0;
+            }
+            c.r[n] = ad;
+          };
+        }
+        return ins;
+      }
+      case 26:
+      case 27: {
+        const cond = (hw >>> 8) & 15;
+        if (cond === 14) return undef(ins, 'udf');
+        if (cond === 15) {
+          ins.mn = 'svc';
+          ins.ops = '#' + (hw & 0xff);
+          ins.cls = 'branch';
+          ins.x = (c) => {
+            if (c.exc) c.exc.svc(c, hw & 0xff);
+            else c.fault('SVC #' + (hw & 0xff) + ' – wywołania systemowe wymagają modelu przerwań');
+          };
+          return ins;
+        }
+        const tgt = (a + 4 + sx((hw & 0xff) << 1, 9)) >>> 0;
+        ins.mn = 'b' + CC[cond];
+        ins.ops = hx(tgt);
+        ins.cls = 'branch';
+        ins.br = 'b';
+        ins.cond = cond;
+        ins.target = tgt;
+        ins.rf = true;
+        ins.x = (c) => {
+          if (condOK(c, cond)) {
+            c.nextPC = tgt;
+            c.taken = true;
+          }
+        };
+        return ins;
+      }
+      case 28: {
+        const tgt = (a + 4 + sx((hw & 0x7ff) << 1, 12)) >>> 0;
+        ins.mn = 'b';
+        ins.ops = hx(tgt);
+        ins.cls = 'branch';
+        ins.br = 'b';
+        ins.target = tgt;
+        ins.x = (c) => {
+          c.nextPC = tgt;
+          c.taken = true;
+        };
+        return ins;
+      }
+    }
+    return undef(ins);
+  }
+
+  function dp16(ins, hw, inIT) {
+    const opc = (hw >>> 6) & 15,
+      m = (hw >>> 3) & 7,
+      dn = hw & 7;
+    const S = inIT ? '' : 's';
+    const NM = [
+      'and',
+      'eor',
+      'lsl',
+      'lsr',
+      'asr',
+      'adc',
+      'sbc',
+      'ror',
+      'tst',
+      'rsb',
+      'cmp',
+      'cmn',
+      'orr',
+      'mul',
+      'bic',
+      'mvn',
+    ];
+    ins.mn = NM[opc] + (opc === 8 || opc === 10 || opc === 11 ? '' : S);
+    ins.ops = REG[dn] + ', ' + REG[m] + (opc === 9 ? ', #0' : '') + (opc === 13 ? ', ' + REG[dn] : '');
+    ins.ri = [dn, m];
+    ins.wi = [dn];
+    ins.wf = opc === 8 || opc === 10 || opc === 11 ? true : !inIT;
+    switch (opc) {
+      case 0:
+        ins.x = (c) => {
+          const v = (c.r[dn] & c.r[m]) >>> 0;
+          c.r[dn] = v;
+          if (!c.inIT) nz(c, v);
+        };
+        break;
+      case 1:
+        ins.x = (c) => {
+          const v = (c.r[dn] ^ c.r[m]) >>> 0;
+          c.r[dn] = v;
+          if (!c.inIT) nz(c, v);
+        };
+        break;
+      case 2:
+      case 3:
+      case 4:
+      case 7: {
+        const t = opc === 2 ? 0 : opc === 3 ? 1 : opc === 4 ? 2 : 3;
+        ins.x = (c) => {
+          const v = shiftC(c.r[dn], t, c.r[m] & 0xff, c.C);
+          c.r[dn] = v;
+          if (!c.inIT) {
+            nz(c, v);
+            c.C = SC;
+          }
+        };
+        break;
+      }
+      case 5:
+        ins.rf = true;
+        ins.x = (c) => {
+          c.r[dn] = adc(c, c.r[dn], c.r[m], c.C, !c.inIT);
+        };
+        break;
+      case 6:
+        ins.rf = true;
+        ins.x = (c) => {
+          c.r[dn] = adc(c, c.r[dn], ~c.r[m] >>> 0, c.C, !c.inIT);
+        };
+        break;
+      case 8:
+        ins.wi = E;
+        ins.x = (c) => {
+          nz(c, (c.r[dn] & c.r[m]) >>> 0);
+        };
+        break;
+      case 9:
+        ins.ri = [m];
+        ins.ops = REG[dn] + ', ' + REG[m] + ', #0';
+        ins.x = (c) => {
+          c.r[dn] = adc(c, ~c.r[m] >>> 0, 0, 1, !c.inIT);
+        };
+        break;
+      case 10:
+        ins.wi = E;
+        ins.x = (c) => {
+          adc(c, c.r[dn], ~c.r[m] >>> 0, 1, true);
+        };
+        break;
+      case 11:
+        ins.wi = E;
+        ins.x = (c) => {
+          adc(c, c.r[dn], c.r[m], 0, true);
+        };
+        break;
+      case 12:
+        ins.x = (c) => {
+          const v = (c.r[dn] | c.r[m]) >>> 0;
+          c.r[dn] = v;
+          if (!c.inIT) nz(c, v);
+        };
+        break;
+      case 13:
+        ins.cls = 'mul';
+        ins.ops = REG[dn] + ', ' + REG[m] + ', ' + REG[dn];
+        ins.x = (c) => {
+          const v = Math.imul(c.r[m], c.r[dn]) >>> 0;
+          c.r[dn] = v;
+          if (!c.inIT) nz(c, v);
+        };
+        break;
+      case 14:
+        ins.x = (c) => {
+          const v = (c.r[dn] & ~c.r[m]) >>> 0;
+          c.r[dn] = v;
+          if (!c.inIT) nz(c, v);
+        };
+        break;
+      case 15:
+        ins.ri = [m];
+        ins.ops = REG[dn] + ', ' + REG[m];
+        ins.x = (c) => {
+          const v = ~c.r[m] >>> 0;
+          c.r[dn] = v;
+          if (!c.inIT) nz(c, v);
+        };
+        break;
+    }
+    return ins;
+  }
+
+  function misc16(ins, hw, a, inIT) {
+    const b11_8 = (hw >>> 8) & 15;
+    if (b11_8 === 0) {
+      const imm = (hw & 0x7f) << 2,
+        sub = (hw >>> 7) & 1;
+      ins.mn = sub ? 'sub' : 'add';
+      ins.ops = 'sp, #' + imm;
+      ins.ri = [13];
+      ins.wi = [13];
+      ins.x = sub
+        ? (c) => {
+            c.r[13] = (c.r[13] - imm) >>> 0;
+          }
+        : (c) => {
+            c.r[13] = (c.r[13] + imm) >>> 0;
+          };
+      return ins;
+    }
+    if ((b11_8 & 5) === 1) {
+      // CBZ/CBNZ: 1011 o0i1
+      const nzr = (hw >>> 11) & 1,
+        i = (hw >>> 9) & 1,
+        n = hw & 7,
+        off = (i << 6) | (((hw >>> 3) & 31) << 1);
+      const tgt = (a + 4 + off) >>> 0;
+      ins.mn = nzr ? 'cbnz' : 'cbz';
+      ins.ops = REG[n] + ', ' + hx(tgt);
+      ins.cls = 'branch';
+      ins.br = 'cb';
+      ins.ri = [n];
+      ins.target = tgt;
+      ins.x = nzr
+        ? (c) => {
+            if (c.r[n] !== 0) {
+              c.nextPC = tgt;
+              c.taken = true;
+            }
+          }
+        : (c) => {
+            if (c.r[n] === 0) {
+              c.nextPC = tgt;
+              c.taken = true;
+            }
+          };
+      return ins;
+    }
+    if (b11_8 === 2) {
+      const op = (hw >>> 6) & 3,
+        m = (hw >>> 3) & 7,
+        d = hw & 7;
+      ins.mn = ['sxth', 'sxtb', 'uxth', 'uxtb'][op];
+      ins.ops = REG[d] + ', ' + REG[m];
+      ins.ri = [m];
+      ins.wi = [d];
+      ins.x = [
+        (c) => {
+          c.r[d] = S16(c.r[m]) >>> 0;
+        },
+        (c) => {
+          c.r[d] = S8(c.r[m]) >>> 0;
+        },
+        (c) => {
+          c.r[d] = c.r[m] & 0xffff;
+        },
+        (c) => {
+          c.r[d] = c.r[m] & 0xff;
+        },
+      ][op];
+      return ins;
+    }
+    if ((b11_8 & 0xe) === 4) {
+      // PUSH
+      const list = (hw & 0xff) | (((hw >>> 8) & 1) << 14),
+        regs = maskRegs(list),
+        cnt = regs.length;
+      ins.mn = 'push';
+      ins.ops = regList(list);
+      ins.cls = 'storem';
+      ins.n = cnt;
+      ins.ri = regs.concat([13]);
+      ins.wi = [13];
+      ins.ar = [13];
+      ins.wb = true;
+      ins.x = (c) => {
+        let ad = (c.r[13] - 4 * cnt) >>> 0;
+        c.r[13] = ad;
+        c.ea = ad;
+        for (let i = 0; i < cnt; i++) {
+          c.mem.w32(ad, c.r[regs[i]]);
+          ad = (ad + 4) >>> 0;
+        }
+      };
+      return ins;
+    }
+    if ((b11_8 & 0xe) === 0xc) {
+      // POP
+      const P = (hw >>> 8) & 1,
+        list = (hw & 0xff) | (P << 15),
+        regs = maskRegs(list),
+        cnt = regs.length;
+      ins.mn = 'pop';
+      ins.ops = regList(list);
+      ins.cls = 'loadm';
+      ins.n = cnt;
+      ins.ri = [13];
+      ins.wi = regs.filter((r) => r !== 15).concat([13]);
+      ins.ar = [13];
+      ins.wb = true;
+      if (P) {
+        ins.br = 'ret';
+        ins.cls = 'loadm';
+      }
+      ins.x = (c) => {
+        let ad = c.r[13];
+        c.ea = ad;
+        for (let i = 0; i < cnt; i++) {
+          const v = c.mem.r32(ad);
+          ad = (ad + 4) >>> 0;
+          if (regs[i] === 15) {
+            c.nextPC = (v & ~1) >>> 0;
+            c.taken = true;
+          } else c.r[regs[i]] = v;
+        }
+        c.r[13] = ad;
+      };
+      return ins;
+    }
+    if (b11_8 === 6) {
+      // CPS
+      const dis = (hw >>> 4) & 1,
+        F = hw & 1,
+        I = (hw >>> 1) & 1;
+      ins.mn = dis ? 'cpsid' : 'cpsie';
+      ins.ops = (I ? 'i' : '') + (F ? 'f' : '');
+      ins.cls = 'alu';
+      ins.x = (c) => {
+        if (I) c.primask = dis;
+        if (F) c.faultmask = dis;
+        if (c.exc) c.exc.dirty = true;
+      };
+      return ins;
+    }
+    if (b11_8 === 0xa) {
+      const op = (hw >>> 6) & 3,
+        m = (hw >>> 3) & 7,
+        d = hw & 7;
+      if (op === 2) return undef(ins);
+      ins.mn = ['rev', 'rev16', '', 'revsh'][op];
+      ins.ops = REG[d] + ', ' + REG[m];
+      ins.ri = [m];
+      ins.wi = [d];
+      ins.x = [
+        (c) => {
+          const v = c.r[m];
+          c.r[d] = (((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >>> 8) & 0xff00) | (v >>> 24)) >>> 0;
+        },
+        (c) => {
+          const v = c.r[m];
+          c.r[d] = (((v & 0x00ff00ff) << 8) | ((v >>> 8) & 0x00ff00ff)) >>> 0;
+        },
+        null,
+        (c) => {
+          const v = c.r[m];
+          c.r[d] = ((S8(v) << 8) | ((v >>> 8) & 0xff)) >>> 0;
+        },
+      ][op];
+      return ins;
+    }
+    if (b11_8 === 0xe) {
+      const imm = hw & 0xff;
+      ins.mn = 'bkpt';
+      ins.ops = '0x' + imm.toString(16).padStart(4, '0');
+      ins.cls = 'bkpt';
+      ins.x = (c) => {
+        c.bkpt(imm);
+      };
+      return ins;
+    }
+    if (b11_8 === 0xf) {
+      const fc = (hw >>> 4) & 15,
+        mask = hw & 15;
+      if (mask === 0) {
+        const h = (hw >>> 4) & 15;
+        ins.mn = ['nop', 'yield', 'wfe', 'wfi', 'sev'][h] || 'nop';
+        ins.cls = 'nop';
+        ins.x =
+          h === 2 || h === 3
+            ? (c) => {
+                c.sleep = h;
+              }
+            : (c) => {};
+        return ins;
+      }
+      let suf = '';
+      const tz = mask & -mask; // lowest set bit marks the end
+      for (let bit = 3; 1 << bit > tz; bit--) suf += ((mask >>> bit) & 1) === (fc & 1) ? 't' : 'e';
+      ins.mn = 'it' + suf;
+      ins.ops = CC[fc] || 'al';
+      ins.cls = 'it';
+      ins.isIT = true;
+      ins.rf = true;
+      const st = hw & 0xff;
+      ins.x = (c) => {
+        c.itNew = st;
+      };
+      return ins;
+    }
+    return undef(ins);
+  }
+
+  // ================================================================ 32-bit decoder
+  function d32(hw1, hw2, a, inIT) {
+    const ins = new Ins(a, 4, ((hw1 << 16) | hw2) >>> 0);
+    const op1 = (hw1 >>> 11) & 3,
+      op2 = (hw1 >>> 4) & 0x7f;
+    if (op1 === 1) {
+      if ((op2 & 0x64) === 0x00) return lsm32(ins, hw1, hw2);
+      if ((op2 & 0x64) === 0x04) return lsd32(ins, hw1, hw2, a);
+      if ((op2 & 0x60) === 0x20) return dpsr32(ins, hw1, hw2);
+      if (op2 & 0x40) return cop32(ins, hw1, hw2, a);
+    } else if (op1 === 2) {
+      if (hw2 & 0x8000) return brmisc32(ins, hw1, hw2, a);
+      if ((op2 & 0x20) === 0) return dpmi32(ins, hw1, hw2);
+      return dppb32(ins, hw1, hw2, a);
+    } else if (op1 === 3) {
+      if ((op2 & 0x71) === 0x00 || (op2 & 0x67) === 0x01 || (op2 & 0x67) === 0x03 || (op2 & 0x67) === 0x05)
+        return ls32(ins, hw1, hw2, a);
+      if ((op2 & 0x70) === 0x20) return dpr32(ins, hw1, hw2);
+      if ((op2 & 0x78) === 0x30) return mul32(ins, hw1, hw2);
+      if ((op2 & 0x78) === 0x38) return lmul32(ins, hw1, hw2);
+      if (op2 & 0x40) return cop32(ins, hw1, hw2, a);
+    }
+    return undef(ins);
+  }
+
+  // ---- load/store multiple
+  function lsm32(ins, hw1, hw2) {
+    const op = (hw1 >>> 7) & 3,
+      W = (hw1 >>> 5) & 1,
+      L = (hw1 >>> 4) & 1,
+      n = hw1 & 15;
+    if (op !== 1 && op !== 2) return undef(ins, 'srs/rfe');
+    const list = L ? hw2 & 0xdfff : hw2 & 0x5fff,
+      regs = maskRegs(list),
+      cnt = regs.length;
+    const ia = op === 1;
+    ins.n = cnt;
+    ins.ar = [n];
+    ins.wb = !!W;
+    if (n === 13 && W && ((ia && L) || (!ia && !L))) {
+      ins.mn = L ? 'pop.w' : 'push.w';
+      ins.ops = regList(list);
+    } else {
+      ins.mn = (L ? 'ldm' : 'stm') + (ia ? '' : 'db') + '.w';
+      ins.ops = REG[n] + (W ? '!' : '') + ', ' + regList(list);
+    }
+    if (L) {
+      ins.cls = 'loadm';
+      ins.ri = [n];
+      ins.wi = regs.filter((r) => r !== 15).concat(W ? [n] : []);
+      if (list & 0x8000) ins.br = 'ret';
+      ins.x = (c) => {
+        let ad = ia ? c.r[n] : (c.r[n] - 4 * cnt) >>> 0;
+        const start = ad;
+        c.ea = ad;
+        for (let i = 0; i < cnt; i++) {
+          const v = c.mem.r32(ad);
+          ad = (ad + 4) >>> 0;
+          if (regs[i] === 15) {
+            c.nextPC = (v & ~1) >>> 0;
+            c.taken = true;
+          } else c.r[regs[i]] = v;
+        }
+        if (W && !(list & (1 << n))) c.r[n] = ia ? ad : start;
+      };
+    } else {
+      ins.cls = 'storem';
+      ins.ri = regs.concat([n]);
+      ins.wi = W ? [n] : E;
+      ins.x = (c) => {
+        let ad = ia ? c.r[n] : (c.r[n] - 4 * cnt) >>> 0;
+        const start = ad;
+        c.ea = ad;
+        for (let i = 0; i < cnt; i++) {
+          c.mem.w32(ad, c.r[regs[i]]);
+          ad = (ad + 4) >>> 0;
+        }
+        if (W) c.r[n] = ia ? ad : start;
+      };
+    }
+    return ins;
+  }
+
+  // ---- load/store dual, exclusive, table branch
+  function lsd32(ins, hw1, hw2, a) {
+    const op1 = (hw1 >>> 7) & 3,
+      op2 = (hw1 >>> 4) & 3,
+      op3 = (hw2 >>> 4) & 15,
+      n = hw1 & 15;
+    const t = (hw2 >>> 12) & 15,
+      t2 = (hw2 >>> 8) & 15;
+    if (op1 === 0 && op2 === 0) {
+      // STREX
+      const d = t2,
+        imm = (hw2 & 0xff) << 2;
+      ins.mn = 'strex';
+      ins.ops = REG[d] + ', ' + REG[t] + ', [' + REG[n] + (imm ? ', #' + imm : '') + ']';
+      ins.cls = 'store';
+      ins.ri = [t, n];
+      ins.wi = [d];
+      ins.ar = [n];
+      ins.mem = 'w';
+      ins.x = (c) => {
+        STw(c, (c.r[n] + imm) >>> 0, c.r[t]);
+        c.r[d] = 0;
+      };
+      return ins;
+    }
+    if (op1 === 0 && op2 === 1) {
+      const imm = (hw2 & 0xff) << 2;
+      ins.mn = 'ldrex';
+      ins.ops = REG[t] + ', [' + REG[n] + (imm ? ', #' + imm : '') + ']';
+      ins.cls = 'load';
+      ins.ri = [n];
+      ins.wi = [t];
+      ins.ar = [n];
+      ins.mem = 'w';
+      ins.x = (c) => {
+        c.r[t] = LDw(c, (c.r[n] + imm) >>> 0);
+      };
+      return ins;
+    }
+    if (op1 & 2 || op2 & 2) {
+      // LDRD/STRD
+      const P = (hw1 >>> 8) & 1,
+        U = (hw1 >>> 7) & 1,
+        Wb = (hw1 >>> 5) & 1,
+        L = (hw1 >>> 4) & 1,
+        imm = (hw2 & 0xff) << 2;
+      const off = U ? imm : -imm;
+      ins.mn = L ? 'ldrd' : 'strd';
+      ins.cls = L ? 'loadd' : 'stored';
+      ins.n = 2;
+      ins.wb = !!Wb;
+      ins.ar = [n];
+      ins.ops =
+        REG[t] +
+        ', ' +
+        REG[t2] +
+        ', [' +
+        REG[n] +
+        (P ? (imm ? ', ' + simms(off) : '') + ']' + (Wb ? '!' : '') : '], ' + simms(off));
+      if (n === 15 && L) {
+        const ad = (((a + 4) & ~3) + off) >>> 0;
+        ins.lit = ad;
+        ins.ri = E;
+        ins.wi = [t, t2];
+        ins.x = (c) => {
+          c.ea = ad;
+          c.r[t] = c.mem.r32(ad);
+          c.r[t2] = c.mem.r32((ad + 4) >>> 0);
+        };
+        return ins;
+      }
+      if (L) {
+        ins.ri = [n];
+        ins.wi = Wb ? [t, t2, n] : [t, t2];
+      } else {
+        ins.ri = [t, t2, n];
+        ins.wi = Wb ? [n] : E;
+      }
+      ins.x = (c) => {
+        const base = c.r[n],
+          oa = (base + off) >>> 0,
+          ad = P ? oa : base;
+        c.ea = ad;
+        if (L) {
+          c.r[t] = c.mem.r32(ad);
+          c.r[t2] = c.mem.r32((ad + 4) >>> 0);
+        } else {
+          c.mem.w32(ad, c.r[t]);
+          c.mem.w32((ad + 4) >>> 0, c.r[t2]);
+        }
+        if (Wb) c.r[n] = oa;
+      };
+      return ins;
+    }
+    if (op1 === 1 && op2 === 1 && (op3 === 0 || op3 === 1)) {
+      // TBB/TBH
+      const m = hw2 & 15,
+        h = op3 === 1;
+      ins.mn = h ? 'tbh' : 'tbb';
+      ins.ops = '[' + REG[n] + ', ' + REG[m] + (h ? ', lsl #1' : '') + ']';
+      ins.cls = 'tb';
+      ins.br = 'tb';
+      ins.ri = [n, m];
+      ins.ar = [n, m];
+      ins.x = (c) => {
+        const ad = h ? (c.r[n] + (c.r[m] << 1)) >>> 0 : (c.r[n] + c.r[m]) >>> 0;
+        c.ea = ad;
+        const v = h ? c.mem.r16(ad) : c.mem.r8(ad);
+        c.nextPC = (a + 4 + 2 * v) >>> 0;
+        c.taken = true;
+      };
+      return ins;
+    }
+    if (op1 === 1 && op2 === 0 && (op3 === 4 || op3 === 5)) {
+      const d = hw2 & 15,
+        h = op3 === 5;
+      ins.mn = h ? 'strexh' : 'strexb';
+      ins.ops = REG[d] + ', ' + REG[t] + ', [' + REG[n] + ']';
+      ins.cls = 'store';
+      ins.ri = [t, n];
+      ins.wi = [d];
+      ins.ar = [n];
+      ins.mem = h ? 'h' : 'b';
+      ins.x = (c) => {
+        (h ? STh : STb)(c, c.r[n], c.r[t]);
+        c.r[d] = 0;
+      };
+      return ins;
+    }
+    if (op1 === 1 && op2 === 1 && (op3 === 4 || op3 === 5)) {
+      const h = op3 === 5;
+      ins.mn = h ? 'ldrexh' : 'ldrexb';
+      ins.ops = REG[t] + ', [' + REG[n] + ']';
+      ins.cls = 'load';
+      ins.ri = [n];
+      ins.wi = [t];
+      ins.ar = [n];
+      ins.mem = h ? 'h' : 'b';
+      ins.x = (c) => {
+        c.r[t] = (h ? LDh : LDb)(c, c.r[n]);
+      };
+      return ins;
+    }
+    return undef(ins);
+  }
+
+  // ---- data processing, shifted register
+  function dpsr32(ins, hw1, hw2) {
+    const op = (hw1 >>> 5) & 15,
+      S = (hw1 >>> 4) & 1,
+      n = hw1 & 15,
+      d = (hw2 >>> 8) & 15,
+      m = hw2 & 15;
+    const imm5 = (((hw2 >>> 12) & 7) << 2) | ((hw2 >>> 6) & 3),
+      type = (hw2 >>> 4) & 3;
+    const [t, sn] = decImmShift(type, imm5);
+    const sh = shStr(t, sn),
+      s = S ? 's' : '';
+    const R3 = (nm) => {
+      ins.mn = nm + s + '.w';
+      ins.ops = REG[d] + ', ' + REG[n] + ', ' + REG[m] + sh;
+      ins.ri = [n, m];
+      ins.wi = [d];
+      ins.wf = !!S;
+    };
+    const needC = t === 4;
+    switch (op) {
+      case 0:
+        if (d === 15 && S) {
+          ins.mn = 'tst.w';
+          ins.ops = REG[n] + ', ' + REG[m] + sh;
+          ins.ri = [n, m];
+          ins.wf = true;
+          ins.x = (c) => {
+            const v = shiftC(c.r[m], t, sn, c.C);
+            nz(c, (c.r[n] & v) >>> 0);
+            c.C = SC;
+          };
+          return ins;
+        }
+        R3('and');
+        ins.x = (c) => {
+          const v = shiftC(c.r[m], t, sn, c.C);
+          const r = (c.r[n] & v) >>> 0;
+          W(c, d, r);
+          if (S) {
+            nz(c, r);
+            c.C = SC;
+          }
+        };
+        return ins;
+      case 1:
+        R3('bic');
+        ins.x = (c) => {
+          const v = shiftC(c.r[m], t, sn, c.C);
+          const r = (c.r[n] & ~v) >>> 0;
+          W(c, d, r);
+          if (S) {
+            nz(c, r);
+            c.C = SC;
+          }
+        };
+        return ins;
+      case 2:
+        if (n === 15) {
+          if (t === 0 && sn === 0) {
+            ins.mn = 'mov' + s + '.w';
+            ins.ops = REG[d] + ', ' + REG[m];
+          } else if (t === 4) {
+            ins.mn = 'rrx' + s;
+            ins.ops = REG[d] + ', ' + REG[m];
+          } else {
+            ins.mn = SHN[t] + s + '.w';
+            ins.ops = REG[d] + ', ' + REG[m] + ', #' + sn;
+          }
+          ins.ri = [m];
+          ins.wi = [d];
+          ins.wf = !!S;
+          if (needC) ins.rf = true;
+          ins.x = (c) => {
+            const r = shiftC(c.r[m], t, sn, c.C);
+            W(c, d, r);
+            if (S) {
+              nz(c, r);
+              c.C = SC;
+            }
+          };
+          return ins;
+        }
+        R3('orr');
+        ins.x = (c) => {
+          const v = shiftC(c.r[m], t, sn, c.C);
+          const r = (c.r[n] | v) >>> 0;
+          W(c, d, r);
+          if (S) {
+            nz(c, r);
+            c.C = SC;
+          }
+        };
+        return ins;
+      case 3:
+        if (n === 15) {
+          ins.mn = 'mvn' + s + '.w';
+          ins.ops = REG[d] + ', ' + REG[m] + sh;
+          ins.ri = [m];
+          ins.wi = [d];
+          ins.wf = !!S;
+          ins.x = (c) => {
+            const r = ~shiftC(c.r[m], t, sn, c.C) >>> 0;
+            W(c, d, r);
+            if (S) {
+              nz(c, r);
+              c.C = SC;
+            }
+          };
+          return ins;
+        }
+        R3('orn');
+        ins.x = (c) => {
+          const v = shiftC(c.r[m], t, sn, c.C);
+          const r = (c.r[n] | ~v) >>> 0;
+          W(c, d, r);
+          if (S) {
+            nz(c, r);
+            c.C = SC;
+          }
+        };
+        return ins;
+      case 4:
+        if (d === 15 && S) {
+          ins.mn = 'teq.w';
+          ins.ops = REG[n] + ', ' + REG[m] + sh;
+          ins.ri = [n, m];
+          ins.wf = true;
+          ins.x = (c) => {
+            const v = shiftC(c.r[m], t, sn, c.C);
+            nz(c, (c.r[n] ^ v) >>> 0);
+            c.C = SC;
+          };
+          return ins;
+        }
+        R3('eor');
+        ins.x = (c) => {
+          const v = shiftC(c.r[m], t, sn, c.C);
+          const r = (c.r[n] ^ v) >>> 0;
+          W(c, d, r);
+          if (S) {
+            nz(c, r);
+            c.C = SC;
+          }
+        };
+        return ins;
+      case 6: {
+        const tb = (hw2 >>> 5) & 1;
+        ins.mn = tb ? 'pkhtb' : 'pkhbt';
+        ins.ops =
+          REG[d] + ', ' + REG[n] + ', ' + REG[m] + (imm5 ? (tb ? ', asr #' : ', lsl #') + (tb ? sn : imm5) : '');
+        ins.ri = [n, m];
+        ins.wi = [d];
+        if (tb)
+          ins.x = (c) => {
+            const v = shiftC(c.r[m], 2, imm5 === 0 ? 32 : imm5, 0);
+            c.r[d] = ((c.r[n] & 0xffff0000) | (v & 0xffff)) >>> 0;
+          };
+        else
+          ins.x = (c) => {
+            const v = shiftC(c.r[m], 0, imm5, 0);
+            c.r[d] = ((c.r[n] & 0xffff) | (v & 0xffff0000)) >>> 0;
+          };
+        return ins;
+      }
+      case 8:
+        if (d === 15 && S) {
+          ins.mn = 'cmn.w';
+          ins.ops = REG[n] + ', ' + REG[m] + sh;
+          ins.ri = [n, m];
+          ins.wf = true;
+          ins.x = (c) => {
+            adc(c, c.r[n], shiftC(c.r[m], t, sn, c.C), 0, true);
+          };
+          return ins;
+        }
+        R3('add');
+        ins.x = (c) => {
+          W(c, d, adc(c, c.r[n], shiftC(c.r[m], t, sn, c.C), 0, !!S));
+        };
+        return ins;
+      case 10:
+        R3('adc');
+        ins.rf = true;
+        ins.x = (c) => {
+          W(c, d, adc(c, c.r[n], shiftC(c.r[m], t, sn, c.C), c.C, !!S));
+        };
+        return ins;
+      case 11:
+        R3('sbc');
+        ins.rf = true;
+        ins.x = (c) => {
+          W(c, d, adc(c, c.r[n], ~shiftC(c.r[m], t, sn, c.C) >>> 0, c.C, !!S));
+        };
+        return ins;
+      case 13:
+        if (d === 15 && S) {
+          ins.mn = 'cmp.w';
+          ins.ops = REG[n] + ', ' + REG[m] + sh;
+          ins.ri = [n, m];
+          ins.wf = true;
+          ins.x = (c) => {
+            adc(c, c.r[n], ~shiftC(c.r[m], t, sn, c.C) >>> 0, 1, true);
+          };
+          return ins;
+        }
+        R3('sub');
+        ins.x = (c) => {
+          W(c, d, adc(c, c.r[n], ~shiftC(c.r[m], t, sn, c.C) >>> 0, 1, !!S));
+        };
+        return ins;
+      case 14:
+        R3('rsb');
+        ins.x = (c) => {
+          W(c, d, adc(c, ~c.r[n] >>> 0, shiftC(c.r[m], t, sn, c.C), 1, !!S));
+        };
+        return ins;
+    }
+    return undef(ins);
+  }
+
+  // ---- data processing, modified immediate
+  function dpmi32(ins, hw1, hw2) {
+    const i = (hw1 >>> 10) & 1,
+      op = (hw1 >>> 5) & 15,
+      S = (hw1 >>> 4) & 1,
+      n = hw1 & 15;
+    const imm12 = (i << 11) | (((hw2 >>> 12) & 7) << 8) | (hw2 & 0xff),
+      d = (hw2 >>> 8) & 15;
+    const imm = teImm(imm12),
+      ic = TE_C,
+      s = S ? 's' : '',
+      is = imms(imm);
+    const L = (nm, f) => {
+      ins.mn = nm + s + '.w';
+      ins.ops = REG[d] + ', ' + REG[n] + ', ' + is;
+      ins.ri = [n];
+      ins.wi = [d];
+      ins.wf = !!S;
+      ins.x = (c) => {
+        const r = f(c.r[n]) >>> 0;
+        W(c, d, r);
+        if (S) {
+          nz(c, r);
+          if (ic >= 0) c.C = ic;
+        }
+      };
+    };
+    switch (op) {
+      case 0:
+        if (d === 15 && S) {
+          ins.mn = 'tst.w';
+          ins.ops = REG[n] + ', ' + is;
+          ins.ri = [n];
+          ins.wf = true;
+          ins.x = (c) => {
+            nz(c, (c.r[n] & imm) >>> 0);
+            if (ic >= 0) c.C = ic;
+          };
+          return ins;
+        }
+        L('and', (v) => v & imm);
+        return ins;
+      case 1:
+        L('bic', (v) => v & ~imm);
+        return ins;
+      case 2:
+        if (n === 15) {
+          ins.mn = 'mov' + s + '.w';
+          ins.ops = REG[d] + ', ' + is;
+          ins.wi = [d];
+          ins.wf = !!S;
+          ins.x = (c) => {
+            W(c, d, imm);
+            if (S) {
+              nz(c, imm);
+              if (ic >= 0) c.C = ic;
+            }
+          };
+          return ins;
+        }
+        L('orr', (v) => v | imm);
+        return ins;
+      case 3:
+        if (n === 15) {
+          const v = ~imm >>> 0;
+          ins.mn = 'mvn' + s + '.w';
+          ins.ops = REG[d] + ', ' + is;
+          ins.wi = [d];
+          ins.wf = !!S;
+          ins.x = (c) => {
+            W(c, d, v);
+            if (S) {
+              nz(c, v);
+              if (ic >= 0) c.C = ic;
+            }
+          };
+          return ins;
+        }
+        L('orn', (v) => v | ~imm);
+        return ins;
+      case 4:
+        if (d === 15 && S) {
+          ins.mn = 'teq.w';
+          ins.ops = REG[n] + ', ' + is;
+          ins.ri = [n];
+          ins.wf = true;
+          ins.x = (c) => {
+            nz(c, (c.r[n] ^ imm) >>> 0);
+            if (ic >= 0) c.C = ic;
+          };
+          return ins;
+        }
+        L('eor', (v) => v ^ imm);
+        return ins;
+      case 8:
+        if (d === 15 && S) {
+          ins.mn = 'cmn.w';
+          ins.ops = REG[n] + ', ' + is;
+          ins.ri = [n];
+          ins.wf = true;
+          ins.x = (c) => {
+            adc(c, c.r[n], imm, 0, true);
+          };
+          return ins;
+        }
+        ins.mn = 'add' + s + '.w';
+        ins.ops = REG[d] + ', ' + REG[n] + ', ' + is;
+        ins.ri = [n];
+        ins.wi = [d];
+        ins.wf = !!S;
+        ins.x = (c) => {
+          W(c, d, adc(c, c.r[n], imm, 0, !!S));
+        };
+        return ins;
+      case 10:
+        ins.mn = 'adc' + s + '.w';
+        ins.ops = REG[d] + ', ' + REG[n] + ', ' + is;
+        ins.ri = [n];
+        ins.wi = [d];
+        ins.wf = !!S;
+        ins.rf = true;
+        ins.x = (c) => {
+          W(c, d, adc(c, c.r[n], imm, c.C, !!S));
+        };
+        return ins;
+      case 11:
+        ins.mn = 'sbc' + s + '.w';
+        ins.ops = REG[d] + ', ' + REG[n] + ', ' + is;
+        ins.ri = [n];
+        ins.wi = [d];
+        ins.wf = !!S;
+        ins.rf = true;
+        ins.x = (c) => {
+          W(c, d, adc(c, c.r[n], ~imm >>> 0, c.C, !!S));
+        };
+        return ins;
+      case 13:
+        if (d === 15 && S) {
+          ins.mn = 'cmp.w';
+          ins.ops = REG[n] + ', ' + is;
+          ins.ri = [n];
+          ins.wf = true;
+          ins.x = (c) => {
+            adc(c, c.r[n], ~imm >>> 0, 1, true);
+          };
+          return ins;
+        }
+        ins.mn = 'sub' + s + '.w';
+        ins.ops = REG[d] + ', ' + REG[n] + ', ' + is;
+        ins.ri = [n];
+        ins.wi = [d];
+        ins.wf = !!S;
+        ins.x = (c) => {
+          W(c, d, adc(c, c.r[n], ~imm >>> 0, 1, !!S));
+        };
+        return ins;
+      case 14:
+        ins.mn = 'rsb' + s + '.w';
+        ins.ops = REG[d] + ', ' + REG[n] + ', ' + is;
+        ins.ri = [n];
+        ins.wi = [d];
+        ins.wf = !!S;
+        ins.x = (c) => {
+          W(c, d, adc(c, ~c.r[n] >>> 0, imm, 1, !!S));
+        };
+        return ins;
+    }
+    return undef(ins);
+  }
+
+  // ---- data processing, plain binary immediate
+  function dppb32(ins, hw1, hw2, a) {
+    const i = (hw1 >>> 10) & 1,
+      op = (hw1 >>> 4) & 31,
+      n = hw1 & 15;
+    const imm3 = (hw2 >>> 12) & 7,
+      d = (hw2 >>> 8) & 15,
+      imm8 = hw2 & 0xff,
+      imm2 = (hw2 >>> 6) & 3,
+      lo5 = hw2 & 31;
+    const imm12 = (i << 11) | (imm3 << 8) | imm8;
+    switch (op) {
+      case 0:
+      case 10: {
+        const sub = op === 10;
+        if (n === 15) {
+          const v = ((((a + 4) & ~3) >>> 0) + (sub ? -imm12 : imm12)) >>> 0;
+          ins.mn = 'adr.w';
+          ins.ops = REG[d] + ', ' + hx(v);
+          ins.wi = [d];
+          ins.x = (c) => {
+            c.r[d] = v;
+          };
+          return ins;
+        }
+        ins.mn = sub ? 'subw' : 'addw';
+        ins.ops = REG[d] + ', ' + REG[n] + ', #' + imm12;
+        ins.ri = [n];
+        ins.wi = [d];
+        ins.x = sub
+          ? (c) => {
+              W(c, d, c.r[n] - imm12);
+            }
+          : (c) => {
+              W(c, d, c.r[n] + imm12);
+            };
+        return ins;
+      }
+      case 4:
+      case 12: {
+        const imm16 = (n << 12) | (i << 11) | (imm3 << 8) | imm8;
+        if (op === 4) {
+          ins.mn = 'movw';
+          ins.ops = REG[d] + ', #' + (imm16 < 1000 ? imm16 : hx(imm16));
+          ins.wi = [d];
+          ins.x = (c) => {
+            c.r[d] = imm16;
+          };
+        } else {
+          ins.mn = 'movt';
+          ins.ops = REG[d] + ', #' + (imm16 < 1000 ? imm16 : hx(imm16));
+          ins.ri = [d];
+          ins.wi = [d];
+          ins.x = (c) => {
+            c.r[d] = ((c.r[d] & 0xffff) | (imm16 << 16)) >>> 0;
+          };
+        }
+        return ins;
+      }
+      case 16:
+      case 18:
+      case 24:
+      case 26: {
+        const uns = op >= 24,
+          shamt = (imm3 << 2) | imm2,
+          shT = op === 18 || op === 26 ? 2 : 0;
+        if ((op === 18 || op === 26) && shamt === 0) {
+          // SSAT16/USAT16
+          const sat = uns ? hw2 & 15 : (hw2 & 15) + 1;
+          ins.mn = uns ? 'usat16' : 'ssat16';
+          ins.ops = REG[d] + ', #' + sat + ', ' + REG[n];
+          ins.ri = [n];
+          ins.wi = [d];
+          ins.x = (c) => {
+            const v = c.r[n];
+            const lo = uns ? usat(c, S16(v), sat) : ssat(c, S16(v), sat);
+            const hi = uns ? usat(c, H16(v), sat) : ssat(c, H16(v), sat);
+            c.r[d] = ((lo & 0xffff) | (hi << 16)) >>> 0;
+          };
+          return ins;
+        }
+        const sat = uns ? lo5 : lo5 + 1;
+        ins.mn = uns ? 'usat' : 'ssat';
+        ins.ops = REG[d] + ', #' + sat + ', ' + REG[n] + (shamt ? (shT ? ', asr #' : ', lsl #') + shamt : '');
+        ins.ri = [n];
+        ins.wi = [d];
+        ins.x = (c) => {
+          const v = shiftC(c.r[n], shT, shT === 2 && shamt === 0 ? 32 : shamt, c.C) | 0;
+          c.r[d] = (uns ? usat(c, v, sat) : ssat(c, v, sat)) >>> 0;
+        };
+        return ins;
+      }
+      case 20:
+      case 28: {
+        const lsb = (imm3 << 2) | imm2,
+          w = lo5 + 1,
+          uns = op === 28;
+        ins.mn = uns ? 'ubfx' : 'sbfx';
+        ins.ops = REG[d] + ', ' + REG[n] + ', #' + lsb + ', #' + w;
+        ins.ri = [n];
+        ins.wi = [d];
+        ins.x = uns
+          ? (c) => {
+              c.r[d] = w === 32 ? c.r[n] : (c.r[n] >>> lsb) & (2 ** w - 1);
+            }
+          : (c) => {
+              c.r[d] = (((c.r[n] >>> lsb) << (32 - w)) >> (32 - w)) >>> 0;
+            };
+        return ins;
+      }
+      case 22: {
+        const lsb = (imm3 << 2) | imm2,
+          msb = lo5,
+          w = msb - lsb + 1;
+        const mask = (w >= 32 ? 0xffffffff : (2 ** w - 1) * 2 ** lsb) >>> 0;
+        if (n === 15) {
+          ins.mn = 'bfc';
+          ins.ops = REG[d] + ', #' + lsb + ', #' + w;
+          ins.ri = [d];
+          ins.wi = [d];
+          ins.x = (c) => {
+            c.r[d] = (c.r[d] & ~mask) >>> 0;
+          };
+        } else {
+          ins.mn = 'bfi';
+          ins.ops = REG[d] + ', ' + REG[n] + ', #' + lsb + ', #' + w;
+          ins.ri = [d, n];
+          ins.wi = [d];
+          ins.x = (c) => {
+            c.r[d] = ((c.r[d] & ~mask) | ((c.r[n] << lsb) & mask)) >>> 0;
+          };
+        }
+        return ins;
+      }
+    }
+    return undef(ins);
+  }
+
+  // ---- branches and misc control
+  function brmisc32(ins, hw1, hw2, a) {
+    const op1 = (hw2 >>> 12) & 7,
+      S = (hw1 >>> 10) & 1,
+      J1 = (hw2 >>> 13) & 1,
+      J2 = (hw2 >>> 11) & 1;
+    if ((op1 & 5) === 0) {
+      const op = (hw1 >>> 4) & 0x7f;
+      if (((hw1 >>> 7) & 7) !== 7) {
+        const cond = (hw1 >>> 6) & 15;
+        const off = sx((S << 20) | (J2 << 19) | (J1 << 18) | ((hw1 & 0x3f) << 12) | ((hw2 & 0x7ff) << 1), 21);
+        const tgt = (a + 4 + off) >>> 0;
+        ins.mn = 'b' + CC[cond] + '.w';
+        ins.ops = hx(tgt);
+        ins.cls = 'branch';
+        ins.br = 'b';
+        ins.cond = cond;
+        ins.target = tgt;
+        ins.rf = true;
+        ins.x = (c) => {
+          if (condOK(c, cond)) {
+            c.nextPC = tgt;
+            c.taken = true;
+          }
+        };
+        return ins;
+      }
+      if ((op & 0x7e) === 0x38) {
+        // MSR
+        const n = hw1 & 15,
+          sysm = hw2 & 0xff,
+          mask = (hw2 >>> 10) & 3;
+        ins.mn = 'msr';
+        ins.ops = sysName(sysm) + ', ' + REG[n];
+        ins.ri = [n];
+        ins.wf = sysm <= 3;
+        ins.x = (c) => {
+          const v = c.r[n];
+          if (sysm <= 3) {
+            if (mask & 2) {
+              c.N = v >>> 31;
+              c.Z = (v >>> 30) & 1;
+              c.C = (v >>> 29) & 1;
+              c.V = (v >>> 28) & 1;
+              c.Q = (v >>> 27) & 1;
+            }
+            if (mask & 1) c.GE = (v >>> 16) & 15;
+          } else c.msr(sysm, v);
+        };
+        return ins;
+      }
+      if (op === 0x3a) {
+        const h = hw2 & 0xff;
+        ins.mn = ['nop.w', 'yield.w', 'wfe.w', 'wfi.w', 'sev.w'][h] || 'nop.w';
+        ins.cls = 'nop';
+        ins.x =
+          h === 2 || h === 3
+            ? (c) => {
+                c.sleep = h;
+              }
+            : (c) => {};
+        return ins;
+      }
+      if (op === 0x3b) {
+        const o = (hw2 >>> 4) & 15;
+        ins.mn = { 2: 'clrex', 4: 'dsb', 5: 'dmb', 6: 'isb' }[o] || 'nop';
+        ins.ops = o >= 4 ? 'sy' : '';
+        ins.cls = 'alu';
+        ins.x = (c) => {};
+        return ins;
+      }
+      if ((op & 0x7e) === 0x3e) {
+        // MRS
+        const d = (hw2 >>> 8) & 15,
+          sysm = hw2 & 0xff;
+        ins.mn = 'mrs';
+        ins.ops = REG[d] + ', ' + sysName(sysm);
+        ins.wi = [d];
+        ins.rf = sysm <= 3;
+        ins.x = (c) => {
+          c.r[d] = sysm <= 7 ? ((sysm <= 3 ? c.apsr() : 0) | (sysm & 1 ? c.ipsr : 0)) >>> 0 : c.mrs(sysm);
+        };
+        return ins;
+      }
+      return undef(ins);
+    }
+    if ((op1 & 5) === 1 || (op1 & 5) === 5) {
+      const I1 = ~(J1 ^ S) & 1,
+        I2 = ~(J2 ^ S) & 1;
+      const off = sx((S << 24) | (I1 << 23) | (I2 << 22) | ((hw1 & 0x3ff) << 12) | ((hw2 & 0x7ff) << 1), 25);
+      const tgt = (a + 4 + off) >>> 0;
+      if ((op1 & 5) === 1) {
+        ins.mn = 'b.w';
+        ins.ops = hx(tgt);
+        ins.cls = 'branch';
+        ins.br = 'b';
+        ins.target = tgt;
+        ins.x = (c) => {
+          c.nextPC = tgt;
+          c.taken = true;
+        };
+      } else {
+        ins.mn = 'bl';
+        ins.ops = hx(tgt);
+        ins.cls = 'call';
+        ins.br = 'bl';
+        ins.target = tgt;
+        ins.wi = [14];
+        ins.x = (c) => {
+          c.r[14] = (a + 4) | 1;
+          c.nextPC = tgt;
+          c.taken = true;
+        };
+      }
+      return ins;
+    }
+    return undef(ins, 'udf');
+  }
+  function sysName(s) {
+    return (
+      {
+        0: 'apsr',
+        1: 'iapsr',
+        2: 'eapsr',
+        3: 'xpsr',
+        5: 'ipsr',
+        6: 'epsr',
+        7: 'iepsr',
+        8: 'msp',
+        9: 'psp',
+        16: 'primask',
+        17: 'basepri',
+        18: 'basepri_max',
+        19: 'faultmask',
+        20: 'control',
+      }[s] || 'sys' + s
+    );
+  }
+
+  // ---- load/store single (32-bit)
+  function ls32(ins, hw1, hw2, a) {
+    const Sg = (hw1 >>> 8) & 1,
+      A = (hw1 >>> 7) & 1,
+      size = (hw1 >>> 5) & 3,
+      L = (hw1 >>> 4) & 1,
+      n = hw1 & 15,
+      t = (hw2 >>> 12) & 15;
+    if (size === 3) return undef(ins);
+    if (Sg && !L) return undef(ins);
+    const kind = L
+      ? Sg
+        ? size === 0
+          ? 'sb'
+          : size === 1
+            ? 'sh'
+            : null
+        : size === 0
+          ? 'b'
+          : size === 1
+            ? 'h'
+            : 'w'
+      : size === 0
+        ? 'b'
+        : size === 1
+          ? 'h'
+          : 'w';
+    if (!kind) return undef(ins);
+    // preload hints (PLD/PLI): load byte/half to PC
+    if (L && t === 15 && kind !== 'w') {
+      ins.mn = Sg ? 'pli' : 'pld';
+      ins.ops = '[' + REG[n] + ']';
+      ins.cls = 'nop';
+      ins.x = (c) => {};
+      return ins;
+    }
+    const nm = (L ? 'ldr' : 'str') + (kind === 'w' ? '' : kind);
+    const ld = { w: LDw, h: LDh, b: LDb, sh: LDsh, sb: LDsb }[kind],
+      st = { w: STw, h: STh, b: STb }[kind];
+    ins.mem = kind;
+    ins.cls = L ? 'load' : 'store';
+    if (L && t === 15) {
+      ins.br = 'ldrpc';
+    }
+    if (n === 15) {
+      // literal
+      if (!L) return undef(ins);
+      const U = A,
+        imm = hw2 & 0xfff,
+        ad = ((((a + 4) & ~3) >>> 0) + (U ? imm : -imm)) >>> 0;
+      ins.mn = nm + '.w';
+      ins.ops = REG[t] + ', [pc, #' + (U ? '' : '-') + imm + ']';
+      ins.lit = ad;
+      ins.wi = [t];
+      ins.x = (c) => {
+        W(c, t, ld(c, ad));
+      };
+      return ins;
+    }
+    if (A) {
+      // imm12
+      const imm = hw2 & 0xfff;
+      ins.mn = nm + '.w';
+      ins.ops = REG[t] + ', [' + REG[n] + (imm ? ', #' + imm : '') + ']';
+      ins.ar = [n];
+      if (L) {
+        ins.ri = [n];
+        ins.wi = [t];
+        ins.x = (c) => {
+          W(c, t, ld(c, (c.r[n] + imm) >>> 0));
+        };
+      } else {
+        ins.ri = [t, n];
+        ins.x = (c) => {
+          st(c, (c.r[n] + imm) >>> 0, c.r[t]);
+        };
+      }
+      return ins;
+    }
+    if (hw2 & 0x800) {
+      // imm8 with P/U/W
+      const P = (hw2 >>> 10) & 1,
+        U = (hw2 >>> 9) & 1,
+        Wb = (hw2 >>> 8) & 1,
+        imm = hw2 & 0xff,
+        off = U ? imm : -imm;
+      const T = P && U && !Wb;
+      ins.mn = nm + (T ? 't' : '');
+      ins.ar = [n];
+      ins.wb = !!Wb;
+      ins.ops =
+        REG[t] +
+        ', [' +
+        REG[n] +
+        (P ? (imm || !U ? ', ' + simms(off) : '') + ']' + (Wb ? '!' : '') : '], ' + simms(off));
+      if (L) {
+        ins.ri = [n];
+        ins.wi = Wb ? [t, n] : [t];
+        ins.x = (c) => {
+          const b = c.r[n],
+            oa = (b + off) >>> 0;
+          const v = ld(c, P ? oa : b);
+          if (Wb) c.r[n] = oa;
+          W(c, t, v);
+        };
+      } else {
+        ins.ri = [t, n];
+        ins.wi = Wb ? [n] : E;
+        ins.x = (c) => {
+          const b = c.r[n],
+            oa = (b + off) >>> 0;
+          st(c, P ? oa : b, c.r[t]);
+          if (Wb) c.r[n] = oa;
+        };
+      }
+      return ins;
+    }
+    if (((hw2 >>> 6) & 63) === 0) {
+      // register offset
+      const m = hw2 & 15,
+        sh = (hw2 >>> 4) & 3;
+      ins.mn = nm + '.w';
+      ins.ops = REG[t] + ', [' + REG[n] + ', ' + REG[m] + (sh ? ', lsl #' + sh : '') + ']';
+      ins.ar = [n, m];
+      ins.regoff = true;
+      if (L) {
+        ins.ri = [n, m];
+        ins.wi = [t];
+        ins.x = (c) => {
+          W(c, t, ld(c, (c.r[n] + (c.r[m] << sh)) >>> 0));
+        };
+      } else {
+        ins.ri = [t, n, m];
+        ins.x = (c) => {
+          st(c, (c.r[n] + (c.r[m] << sh)) >>> 0, c.r[t]);
+        };
+      }
+      return ins;
+    }
+    return undef(ins);
+  }
+
+  // ---- data processing (register): shifts, extends, parallel, misc
+  function dpr32(ins, hw1, hw2) {
+    const op1 = (hw1 >>> 4) & 15,
+      n = hw1 & 15,
+      d = (hw2 >>> 8) & 15,
+      op2 = (hw2 >>> 4) & 15,
+      m = hw2 & 15;
+    if (((hw2 >>> 12) & 15) !== 15) return undef(ins);
+    if ((op1 & 8) === 0 && op2 === 0) {
+      // shift by register
+      const t = (op1 >>> 1) & 3,
+        S = op1 & 1;
+      ins.mn = SHN[t] + (S ? 's' : '') + '.w';
+      ins.ops = REG[d] + ', ' + REG[n] + ', ' + REG[m];
+      ins.ri = [n, m];
+      ins.wi = [d];
+      ins.wf = !!S;
+      ins.x = (c) => {
+        const r = shiftC(c.r[n], t, c.r[m] & 0xff, c.C);
+        W(c, d, r);
+        if (S) {
+          nz(c, r);
+          c.C = SC;
+        }
+      };
+      return ins;
+    }
+    if ((op1 & 8) === 0 && op2 & 8) {
+      // extend (+add)
+      const rot = (op2 & 3) * 8,
+        kind = op1 & 7;
+      if (kind > 5) return undef(ins);
+      const base = ['sxth', 'uxth', 'sxtb16', 'uxtb16', 'sxtb', 'uxtb'][kind];
+      const add = n !== 15;
+      ins.mn = add ? base.replace('xt', 'xta') : base + (kind === 2 || kind === 3 ? '' : '.w');
+      ins.ops = REG[d] + ', ' + (add ? REG[n] + ', ' : '') + REG[m] + (rot ? ', ror #' + rot : '');
+      ins.ri = add ? [n, m] : [m];
+      ins.wi = [d];
+      const ext = [(v) => S16(v), (v) => v & 0xffff, null, null, (v) => S8(v), (v) => v & 0xff][kind];
+      if (kind === 2 || kind === 3) {
+        const sg = kind === 2;
+        ins.x = (c) => {
+          const v = ror(c.r[m], rot);
+          const b0 = sg ? S8(v) : v & 0xff,
+            b2 = sg ? S8(v >>> 16) : (v >>> 16) & 0xff;
+          const rn = add ? c.r[n] : 0;
+          const lo = ((rn & 0xffff) + b0) & 0xffff,
+            hi = ((rn >>> 16) + b2) & 0xffff;
+          c.r[d] = (lo | (hi << 16)) >>> 0;
+        };
+      } else
+        ins.x = (c) => {
+          const v = ext(ror(c.r[m], rot));
+          c.r[d] = ((add ? c.r[n] : 0) + v) >>> 0;
+        };
+      return ins;
+    }
+    if (op1 & 8 && (op2 & 8) === 0) return par32(ins, hw1, hw2);
+    if ((op1 & 0xc) === 8 && (op2 & 0xc) === 8) {
+      const o1 = op1 & 3,
+        o2 = op2 & 3;
+      ins.ri = [n, m];
+      ins.wi = [d];
+      if (o1 === 0) {
+        const nm = ['qadd', 'qdadd', 'qsub', 'qdsub'][o2];
+        ins.mn = nm;
+        ins.ops = REG[d] + ', ' + REG[m] + ', ' + REG[n];
+        ins.x = (c) => {
+          let rn = c.r[n] | 0;
+          if (o2 & 1) rn = ssat(c, rn * 2, 32);
+          const r = o2 & 2 ? (c.r[m] | 0) - rn : (c.r[m] | 0) + rn;
+          c.r[d] = ssat(c, r, 32) >>> 0;
+        };
+        return ins;
+      }
+      if (o1 === 1) {
+        ins.mn = ['rev.w', 'rev16.w', 'rbit', 'revsh.w'][o2];
+        ins.ops = REG[d] + ', ' + REG[m];
+        ins.ri = [m];
+        ins.x = [
+          (c) => {
+            const v = c.r[m];
+            c.r[d] = (((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >>> 8) & 0xff00) | (v >>> 24)) >>> 0;
+          },
+          (c) => {
+            const v = c.r[m];
+            c.r[d] = (((v & 0x00ff00ff) << 8) | ((v >>> 8) & 0x00ff00ff)) >>> 0;
+          },
+          (c) => {
+            let v = c.r[m],
+              r = 0;
+            for (let i = 0; i < 32; i++) {
+              r = (r << 1) | (v & 1);
+              v >>>= 1;
+            }
+            c.r[d] = r >>> 0;
+          },
+          (c) => {
+            const v = c.r[m];
+            c.r[d] = ((S8(v) << 8) | ((v >>> 8) & 0xff)) >>> 0;
+          },
+        ][o2];
+        return ins;
+      }
+      if (o1 === 2 && o2 === 0) {
+        ins.mn = 'sel';
+        ins.ops = REG[d] + ', ' + REG[n] + ', ' + REG[m];
+        ins.rf = true;
+        ins.x = (c) => {
+          const a = c.r[n],
+            b = c.r[m];
+          let r = 0;
+          for (let i = 0; i < 4; i++) {
+            const sel = (c.GE >>> i) & 1;
+            r |= (((sel ? a : b) >>> (8 * i)) & 0xff) << (8 * i);
+          }
+          c.r[d] = r >>> 0;
+        };
+        return ins;
+      }
+      if (o1 === 3 && o2 === 0) {
+        ins.mn = 'clz';
+        ins.ops = REG[d] + ', ' + REG[m];
+        ins.ri = [m];
+        ins.x = (c) => {
+          c.r[d] = Math.clz32(c.r[m]);
+        };
+        return ins;
+      }
+    }
+    return undef(ins);
+  }
+
+  // parallel add/sub (signed/unsigned, plain/Q/H)
+  function par32(ins, hw1, hw2) {
+    const op1 = (hw1 >>> 4) & 7,
+      n = hw1 & 15,
+      d = (hw2 >>> 8) & 15,
+      U = (hw2 >>> 6) & 1,
+      mode = (hw2 >>> 4) & 3,
+      m = hw2 & 15;
+    const ops = { 1: 'add16', 2: 'asx', 6: 'sax', 5: 'sub16', 0: 'add8', 4: 'sub8' };
+    if (!(op1 in ops) || mode === 3) return undef(ins);
+    const pre = U ? 'u' : 's',
+      mpre = ['', 'q', 'h'][mode];
+    ins.mn = (mode === 0 ? pre : U ? 'u' + mpre : mpre === 'h' ? 'sh' : 'q') + ops[op1];
+    ins.ops = REG[d] + ', ' + REG[n] + ', ' + REG[m];
+    ins.ri = [n, m];
+    ins.wi = [d];
+    const is8 = op1 === 0 || op1 === 4;
+    const lanes = is8 ? 4 : 2,
+      bits = is8 ? 8 : 16,
+      mask = is8 ? 0xff : 0xffff;
+    const get = (v, i) => {
+      const x = (v >>> (bits * i)) & mask;
+      return U ? x : (x << (32 - bits)) >> (32 - bits);
+    };
+    ins.x = (c) => {
+      const a = c.r[n],
+        b = c.r[m];
+      let res = 0,
+        ge = 0;
+      for (let i = 0; i < lanes; i++) {
+        let r;
+        const x = get(a, i);
+        let y;
+        if (op1 === 2) {
+          y = get(b, 1 - i);
+          r = i === 0 ? x - y : x + y;
+        } // ASX: lo = a.lo - b.hi, hi = a.hi + b.lo
+        else if (op1 === 6) {
+          y = get(b, 1 - i);
+          r = i === 0 ? x + y : x - y;
+        } // SAX: lo = a.lo + b.hi, hi = a.hi - b.lo
+        else {
+          y = get(b, i);
+          r = op1 === 1 || op1 === 0 ? x + y : x - y;
+        }
+        let o;
+        if (mode === 1) o = U ? usatQ(r, bits) : ssatQ(r, bits);
+        else if (mode === 2) o = Math.floor(r / 2);
+        else {
+          o = r;
+          const isAdd = op1 === 1 || op1 === 0 || (op1 === 2 && i === 1) || (op1 === 6 && i === 0);
+          let g;
+          if (U) g = isAdd ? r >= 1 << bits : r >= 0;
+          else g = r >= 0;
+          if (g) ge |= is8 ? 1 << i : 3 << (2 * i);
+        }
+        res |= (o & mask) << (bits * i);
+      }
+      c.r[d] = res >>> 0;
+      if (mode === 0) c.GE = ge;
+    };
+    if (mode === 0) ins.wf = true;
+    return ins;
+  }
+
+  // ---- multiply, MAC, DSP multiply
+  function mul32(ins, hw1, hw2) {
+    const op1 = (hw1 >>> 4) & 7,
+      n = hw1 & 15,
+      ra = (hw2 >>> 12) & 15,
+      d = (hw2 >>> 8) & 15,
+      op2 = (hw2 >>> 4) & 3,
+      m = hw2 & 15;
+    ins.cls = 'mul';
+    ins.wi = [d];
+    const acc = ra !== 15;
+    ins.ri = acc ? [n, m, ra] : [n, m];
+    const R3 = REG[d] + ', ' + REG[n] + ', ' + REG[m],
+      R4 = R3 + ', ' + REG[ra];
+    switch (op1) {
+      case 0:
+        if (op2 === 0) {
+          if (acc) {
+            ins.mn = 'mla';
+            ins.ops = R4;
+            ins.x = (c) => {
+              c.r[d] = (Math.imul(c.r[n], c.r[m]) + c.r[ra]) >>> 0;
+            };
+          } else {
+            ins.mn = 'mul.w';
+            ins.ops = R3;
+            ins.x = (c) => {
+              c.r[d] = Math.imul(c.r[n], c.r[m]) >>> 0;
+            };
+          }
+          return ins;
+        }
+        if (op2 === 1) {
+          ins.mn = 'mls';
+          ins.ops = R4;
+          ins.ri = [n, m, ra];
+          ins.x = (c) => {
+            c.r[d] = (c.r[ra] - Math.imul(c.r[n], c.r[m])) >>> 0;
+          };
+          return ins;
+        }
+        break;
+      case 1: {
+        const nh = (op2 >>> 1) & 1,
+          mh = op2 & 1,
+          xy = (nh ? 't' : 'b') + (mh ? 't' : 'b');
+        const g = (v, h) => (h ? H16(v) : S16(v));
+        if (acc) {
+          ins.mn = 'smla' + xy;
+          ins.ops = R4;
+          ins.x = (c) => {
+            const r = g(c.r[n], nh) * g(c.r[m], mh) + (c.r[ra] | 0);
+            if (r > 2147483647 || r < -2147483648) c.Q = 1;
+            c.r[d] = r >>> 0;
+          };
+        } else {
+          ins.mn = 'smul' + xy;
+          ins.ops = R3;
+          ins.x = (c) => {
+            c.r[d] = (g(c.r[n], nh) * g(c.r[m], mh)) >>> 0;
+          };
+        }
+        return ins;
+      }
+      case 2:
+      case 4: {
+        if (op2 > 1) break;
+        const X = op2 & 1,
+          sub = op1 === 4;
+        ins.mn = (acc ? (sub ? 'smlsd' : 'smlad') : sub ? 'smusd' : 'smuad') + (X ? 'x' : '');
+        ins.ops = acc ? R4 : R3;
+        ins.cls = 'mac';
+        ins.x = (c) => {
+          const a = c.r[n],
+            b = X ? ror(c.r[m], 16) : c.r[m];
+          const p1 = S16(a) * S16(b),
+            p2 = H16(a) * H16(b);
+          const r = (sub ? p1 - p2 : p1 + p2) + (acc ? c.r[ra] | 0 : 0);
+          if (r > 2147483647 || r < -2147483648) c.Q = 1;
+          c.r[d] = r >>> 0;
+        };
+        return ins;
+      }
+      case 3: {
+        if (op2 > 1) break;
+        const mh = op2 & 1;
+        ins.mn = (acc ? 'smlaw' : 'smulw') + (mh ? 't' : 'b');
+        ins.ops = acc ? R4 : R3;
+        ins.x = (c) => {
+          const p = (c.r[n] | 0) * (mh ? H16(c.r[m]) : S16(c.r[m]));
+          let r = Math.floor(p / 65536);
+          if (acc) {
+            r += c.r[ra] | 0;
+            if (r > 2147483647 || r < -2147483648) c.Q = 1;
+          }
+          c.r[d] = r >>> 0;
+        };
+        return ins;
+      }
+      case 5:
+      case 6: {
+        if (op2 > 1) break;
+        const R = op2 & 1,
+          sub = op1 === 6;
+        ins.mn = (sub ? 'smmls' : acc ? 'smmla' : 'smmul') + (R ? 'r' : '');
+        ins.ops = acc || sub ? R4 : R3;
+        ins.x = (c) => {
+          smul64(c.r[n], c.r[m]);
+          let h = HI,
+            l = LO;
+          if (acc || sub) {
+            const ah = c.r[ra];
+            if (sub) {
+              const nl = (~l + 1) >>> 0;
+              const nh2 = (~h + (l === 0 ? 1 : 0)) >>> 0;
+              add64(ah, 0, nh2, nl);
+            } else add64(ah, 0, h, l);
+            h = HI;
+            l = LO;
+          }
+          if (R) {
+            add64(h, l, 0, 0x80000000);
+            h = HI;
+          }
+          c.r[d] = h >>> 0;
+        };
+        return ins;
+      }
+      case 7:
+        if (op2 === 0) {
+          ins.mn = acc ? 'usada8' : 'usad8';
+          ins.ops = acc ? R4 : R3;
+          ins.x = (c) => {
+            const a = c.r[n],
+              b = c.r[m];
+            let s = 0;
+            for (let i = 0; i < 4; i++) s += Math.abs(((a >>> (8 * i)) & 0xff) - ((b >>> (8 * i)) & 0xff));
+            c.r[d] = (s + (acc ? c.r[ra] : 0)) >>> 0;
+          };
+          return ins;
+        }
+    }
+    return undef(ins);
+  }
+
+  function lmul32(ins, hw1, hw2) {
+    const op1 = (hw1 >>> 4) & 7,
+      n = hw1 & 15,
+      lo = (hw2 >>> 12) & 15,
+      hi = (hw2 >>> 8) & 15,
+      op2 = (hw2 >>> 4) & 15,
+      m = hw2 & 15;
+    const R4 = REG[lo] + ', ' + REG[hi] + ', ' + REG[n] + ', ' + REG[m];
+    ins.cls = 'mul';
+    if (op1 === 1 && op2 === 15) {
+      ins.mn = 'sdiv';
+      ins.ops = REG[hi] + ', ' + REG[n] + ', ' + REG[m];
+      ins.cls = 'div';
+      ins.ri = [n, m];
+      ins.wi = [hi];
+      ins.x = (c) => {
+        const b = c.r[m] | 0;
+        c.r[hi] = b === 0 ? 0 : (((c.r[n] | 0) / b) | 0) >>> 0;
+        c.divA = c.r[n] | 0;
+        c.divB = b;
+      };
+      return ins;
+    }
+    if (op1 === 3 && op2 === 15) {
+      ins.mn = 'udiv';
+      ins.ops = REG[hi] + ', ' + REG[n] + ', ' + REG[m];
+      ins.cls = 'div';
+      ins.ri = [n, m];
+      ins.wi = [hi];
+      ins.x = (c) => {
+        const b = c.r[m];
+        c.r[hi] = b === 0 ? 0 : Math.floor(c.r[n] / b) >>> 0;
+        c.divA = c.r[n];
+        c.divB = b;
+      };
+      return ins;
+    }
+    ins.wi = [lo, hi];
+    if (op1 === 0 && op2 === 0) {
+      ins.mn = 'smull';
+      ins.ops = R4;
+      ins.ri = [n, m];
+      ins.x = (c) => {
+        smul64(c.r[n], c.r[m]);
+        c.r[lo] = LO;
+        c.r[hi] = HI;
+      };
+      return ins;
+    }
+    if (op1 === 2 && op2 === 0) {
+      ins.mn = 'umull';
+      ins.ops = R4;
+      ins.ri = [n, m];
+      ins.x = (c) => {
+        umul64(c.r[n], c.r[m]);
+        c.r[lo] = LO;
+        c.r[hi] = HI;
+      };
+      return ins;
+    }
+    ins.ri = [n, m, lo, hi];
+    if (op1 === 4 && op2 === 0) {
+      ins.mn = 'smlal';
+      ins.ops = R4;
+      ins.cls = 'mac';
+      ins.x = (c) => {
+        smul64(c.r[n], c.r[m]);
+        add64(c.r[hi], c.r[lo], HI, LO);
+        c.r[lo] = LO;
+        c.r[hi] = HI;
+      };
+      return ins;
+    }
+    if (op1 === 6 && op2 === 0) {
+      ins.mn = 'umlal';
+      ins.ops = R4;
+      ins.cls = 'mac';
+      ins.x = (c) => {
+        umul64(c.r[n], c.r[m]);
+        add64(c.r[hi], c.r[lo], HI, LO);
+        c.r[lo] = LO;
+        c.r[hi] = HI;
+      };
+      return ins;
+    }
+    if (op1 === 6 && op2 === 6) {
+      ins.mn = 'umaal';
+      ins.ops = R4;
+      ins.cls = 'mac';
+      ins.x = (c) => {
+        umul64(c.r[n], c.r[m]);
+        add64(HI, LO, 0, c.r[lo]);
+        add64(HI, LO, 0, c.r[hi]);
+        c.r[lo] = LO;
+        c.r[hi] = HI;
+      };
+      return ins;
+    }
+    if (op1 === 4 && (op2 & 0xc) === 8) {
+      const nh = (op2 >>> 1) & 1,
+        mh = op2 & 1;
+      ins.mn = 'smlal' + (nh ? 't' : 'b') + (mh ? 't' : 'b');
+      ins.ops = R4;
+      ins.cls = 'mac';
+      ins.x = (c) => {
+        const p = (nh ? H16(c.r[n]) : S16(c.r[n])) * (mh ? H16(c.r[m]) : S16(c.r[m]));
+        add64(c.r[hi], c.r[lo], p < 0 ? 0xffffffff : 0, p >>> 0);
+        c.r[lo] = LO;
+        c.r[hi] = HI;
+      };
+      return ins;
+    }
+    if ((op1 === 4 || op1 === 5) && (op2 & 0xe) === 0xc) {
+      const X = op2 & 1,
+        sub = op1 === 5;
+      ins.mn = (sub ? 'smlsld' : 'smlald') + (X ? 'x' : '');
+      ins.ops = R4;
+      ins.cls = 'mac';
+      ins.x = (c) => {
+        const a = c.r[n],
+          b = X ? ror(c.r[m], 16) : c.r[m];
+        const p = sub ? S16(a) * S16(b) - H16(a) * H16(b) : S16(a) * S16(b) + H16(a) * H16(b);
+        add64(c.r[hi], c.r[lo], p < 0 ? 0xffffffff : 0, p >>> 0);
+        c.r[lo] = LO;
+        c.r[hi] = HI;
+      };
+      return ins;
+    }
+    return undef(ins);
+  }
+
+  // ================================================================ FP (FPv4-SP / FPv5)
+  function cop32(ins, hw1, hw2, a) {
+    const cp = (hw2 >>> 9) & 7;
+    if (cp !== 5) return undef(ins, 'koprocesor');
+    if (hw1 >>> 12 === 0xf) return fpV8(ins, hw1, hw2);
+    const b118 = (hw1 >>> 8) & 15;
+    if (b118 === 0xe) {
+      if (hw2 & 0x10) return fpXfer32(ins, hw1, hw2);
+      return fpDP(ins, hw1, hw2);
+    }
+    if ((hw1 & 0x0fe0) === 0x0c40) return fpXfer64(ins, hw1, hw2);
+    if ((b118 & 0xe) === 0xc) return fpLS(ins, hw1, hw2, a);
+    return undef(ins);
+  }
+
+  function fpXfer64(ins, hw1, hw2) {
+    const toCore = (hw1 >>> 4) & 1,
+      t2 = hw1 & 15,
+      t = (hw2 >>> 12) & 15,
+      dbl = (hw2 >>> 8) & 1,
+      M = (hw2 >>> 5) & 1,
+      vm = hw2 & 15;
+    const s0 = dbl ? ((M << 4) | vm) * 2 : (vm << 1) | M;
+    const dn = dbl ? 'd' + ((M << 4) | vm) : sname(s0) + ', ' + sname(s0 + 1);
+    ins.mn = 'vmov';
+    ins.cls = 'fpxfer2';
+    if (toCore) {
+      ins.ops = REG[t] + ', ' + REG[t2] + ', ' + dn;
+      ins.rs = [s0, s0 + 1];
+      ins.wi = [t, t2];
+      ins.x = (c) => {
+        c.r[t] = c.s[s0];
+        c.r[t2] = c.s[s0 + 1];
+      };
+    } else {
+      ins.ops = dn + ', ' + REG[t] + ', ' + REG[t2];
+      ins.ri = [t, t2];
+      ins.ws = [s0, s0 + 1];
+      ins.x = (c) => {
+        c.s[s0] = c.r[t];
+        c.s[s0 + 1] = c.r[t2];
+      };
+    }
+    return ins;
+  }
+
+  function fpXfer32(ins, hw1, hw2) {
+    const A = (hw1 >>> 5) & 7,
+      L = (hw1 >>> 4) & 1,
+      vn = hw1 & 15,
+      t = (hw2 >>> 12) & 15,
+      C = (hw2 >>> 8) & 1,
+      N = (hw2 >>> 7) & 1;
+    if (!C && A === 0) {
+      const sn = (vn << 1) | N;
+      ins.mn = 'vmov';
+      ins.cls = 'fpxfer';
+      if (L) {
+        ins.ops = REG[t] + ', ' + sname(sn);
+        ins.rs = [sn];
+        ins.wi = [t];
+        ins.x = (c) => {
+          c.r[t] = c.s[sn];
+        };
+      } else {
+        ins.ops = sname(sn) + ', ' + REG[t];
+        ins.ri = [t];
+        ins.ws = [sn];
+        ins.x = (c) => {
+          c.s[sn] = c.r[t];
+        };
+      }
+      return ins;
+    }
+    if (!C && A === 7) {
+      if (L) {
+        ins.mn = 'vmrs';
+        ins.cls = 'fpflag';
+        if (t === 15) {
+          ins.ops = 'APSR_nzcv, fpscr';
+          ins.rfp = true;
+          ins.wf = true;
+          ins.x = (c) => {
+            const f = c.fpscr >>> 28;
+            c.N = (f >>> 3) & 1;
+            c.Z = (f >>> 2) & 1;
+            c.C = (f >>> 1) & 1;
+            c.V = f & 1;
+          };
+        } else {
+          ins.ops = REG[t] + ', fpscr';
+          ins.rfp = true;
+          ins.wi = [t];
+          ins.x = (c) => {
+            c.r[t] = c.fpscr >>> 0;
+          };
+        }
+      } else {
+        ins.mn = 'vmsr';
+        ins.ops = 'fpscr, ' + REG[t];
+        ins.cls = 'fpflag';
+        ins.ri = [t];
+        ins.wfp = true;
+        ins.x = (c) => {
+          c.fpscr = c.r[t] >>> 0;
+        };
+      }
+      return ins;
+    }
+    if (C && (A & 6) === 0) {
+      // VMOV.32 Dd[x], Rt
+      const D = N,
+        dd = (D << 4) | vn,
+        x = A & 1,
+        si = dd * 2 + x;
+      ins.mn = 'vmov.32';
+      ins.cls = 'fpxfer';
+      if (L) {
+        ins.ops = REG[t] + ', ' + dname(dd) + '[' + x + ']';
+        ins.rs = [si];
+        ins.wi = [t];
+        ins.x = (c) => {
+          c.r[t] = c.s[si];
+        };
+      } else {
+        ins.ops = dname(dd) + '[' + x + '], ' + REG[t];
+        ins.ri = [t];
+        ins.ws = [si];
+        ins.x = (c) => {
+          c.s[si] = c.r[t];
+        };
+      }
+      return ins;
+    }
+    return undef(ins);
+  }
+
+  function fpLS(ins, hw1, hw2, a) {
+    const P = (hw1 >>> 8) & 1,
+      U = (hw1 >>> 7) & 1,
+      D = (hw1 >>> 6) & 1,
+      Wb = (hw1 >>> 5) & 1,
+      L = (hw1 >>> 4) & 1,
+      n = hw1 & 15;
+    const vd = (hw2 >>> 12) & 15,
+      sz = (hw2 >>> 8) & 1,
+      imm8 = hw2 & 0xff;
+    const first = sz ? ((D << 4) | vd) * 2 : (vd << 1) | D;
+    if (P && !Wb) {
+      // VLDR/VSTR
+      const imm = imm8 << 2,
+        off = U ? imm : -imm;
+      const rn = sz ? dname((D << 4) | vd) : sname(first);
+      ins.mn = L ? 'vldr' : 'vstr';
+      ins.ops = rn + ', [' + REG[n] + (imm ? ', ' + simms(off) : '') + ']';
+      ins.cls = L ? (sz ? 'fploadd' : 'fpload') : sz ? 'fpstored' : 'fpstore';
+      ins.mem = 'w';
+      ins.dp = !!sz;
+      const regs = sz ? [first, first + 1] : [first];
+      if (n === 15) {
+        const ad = ((((a + 4) & ~3) >>> 0) + off) >>> 0;
+        ins.lit = ad;
+        if (!L) return undef(ins);
+        ins.ws = regs;
+        ins.x = (c) => {
+          c.ea = ad;
+          c.s[first] = c.mem.r32(ad);
+          if (sz) c.s[first + 1] = c.mem.r32((ad + 4) >>> 0);
+        };
+        return ins;
+      }
+      ins.ar = [n];
+      if (L) {
+        ins.ri = [n];
+        ins.ws = regs;
+        ins.x = (c) => {
+          const ad = (c.r[n] + off) >>> 0;
+          c.ea = ad;
+          c.s[first] = c.mem.r32(ad);
+          if (sz) c.s[first + 1] = c.mem.r32((ad + 4) >>> 0);
+        };
+      } else {
+        ins.ri = [n];
+        ins.rs = regs;
+        ins.x = (c) => {
+          const ad = (c.r[n] + off) >>> 0;
+          c.ea = ad;
+          c.mem.w32(ad, c.s[first]);
+          if (sz) c.mem.w32((ad + 4) >>> 0, c.s[first + 1]);
+        };
+      }
+      return ins;
+    }
+    if ((!P && U) || (P && !U && Wb)) {
+      // VLDM/VSTM (incl. VPUSH/VPOP)
+      const words = imm8 & ~(sz ? 1 : 0),
+        cnt = sz ? imm8 >>> 1 : imm8,
+        ia = !P;
+      const regs = [];
+      for (let i = 0; i < words; i++) regs.push(first + i);
+      const lst = sz
+        ? '{' + dname(first / 2) + (cnt > 1 ? '-' + dname(first / 2 + cnt - 1) : '') + '}'
+        : '{' + sname(first) + (cnt > 1 ? '-' + sname(first + cnt - 1) : '') + '}';
+      if (n === 13 && Wb && ((ia && L) || (!ia && !L))) {
+        ins.mn = L ? 'vpop' : 'vpush';
+        ins.ops = lst;
+      } else {
+        ins.mn = (L ? 'vldm' : 'vstm') + (ia ? 'ia' : 'db');
+        ins.ops = REG[n] + (Wb ? '!' : '') + ', ' + lst;
+      }
+      ins.cls = L ? 'fploadm' : 'fpstorem';
+      ins.n = words;
+      ins.ar = [n];
+      ins.wb = !!Wb;
+      ins.ri = [n];
+      ins.wi = Wb ? [n] : E;
+      if (L) ins.ws = regs;
+      else ins.rs = regs;
+      ins.x = (c) => {
+        let ad = ia ? c.r[n] : (c.r[n] - 4 * words) >>> 0;
+        const start = ad;
+        c.ea = ad;
+        for (let i = 0; i < words; i++) {
+          if (L) c.s[first + i] = c.mem.r32(ad);
+          else c.mem.w32(ad, c.s[first + i]);
+          ad = (ad + 4) >>> 0;
+        }
+        if (Wb) c.r[n] = ia ? ad : start;
+      };
+      return ins;
+    }
+    return undef(ins);
+  }
+
+  function fpDP(ins, hw1, hw2) {
+    const T = (hw1 >>> 7) & 1,
+      D = (hw1 >>> 6) & 1,
+      o45 = (hw1 >>> 4) & 3,
+      vn = hw1 & 15;
+    const vd = (hw2 >>> 12) & 15,
+      sz = (hw2 >>> 8) & 1,
+      N = (hw2 >>> 7) & 1,
+      op = (hw2 >>> 6) & 1,
+      M = (hw2 >>> 5) & 1,
+      vm = hw2 & 15;
+    const opc1 = (T << 2) | o45;
+    const dd = sz ? (D << 4) | vd : (vd << 1) | D,
+      dn = sz ? (N << 4) | vn : (vn << 1) | N,
+      dm = sz ? (M << 4) | vm : (vm << 1) | M;
+    const nmR = sz ? dname : sname,
+      ty = sz ? '.f64' : '.f32';
+    const sreg = (i) => (sz ? [2 * i, 2 * i + 1] : [i]);
+    ins.dp = !!sz;
+    const set3 = (mn, cls) => {
+      ins.mn = mn + ty;
+      ins.ops = nmR(dd) + ', ' + nmR(dn) + ', ' + nmR(dm);
+      ins.cls = cls;
+      ins.rs = sreg(dn).concat(sreg(dm));
+      ins.ws = sreg(dd);
+    };
+    if (opc1 !== 7) {
+      let fn = null;
+      switch (opc1) {
+        case 0:
+          set3(op ? 'vmls' : 'vmla', 'fpmac');
+          ins.acc = sz ? 2 * dd : dd;
+          ins.rs = ins.rs.concat(sreg(dd));
+          fn = op
+            ? (x, y, z) => z - (sz ? x * y : Math.fround(x * y))
+            : (x, y, z) => z + (sz ? x * y : Math.fround(x * y));
+          break;
+        case 1:
+          set3(op ? 'vnmla' : 'vnmls', 'fpmac');
+          ins.acc = sz ? 2 * dd : dd;
+          ins.rs = ins.rs.concat(sreg(dd));
+          fn = op
+            ? (x, y, z) => -z - (sz ? x * y : Math.fround(x * y))
+            : (x, y, z) => -z + (sz ? x * y : Math.fround(x * y));
+          break;
+        case 2:
+          set3(op ? 'vnmul' : 'vmul', 'fpmul');
+          fn = op ? (x, y) => -(sz ? x * y : Math.fround(x * y)) : (x, y) => x * y;
+          break;
+        case 3:
+          set3(op ? 'vsub' : 'vadd', 'fpadd');
+          fn = op ? (x, y) => x - y : (x, y) => x + y;
+          break;
+        case 4:
+          if (op) return undef(ins);
+          set3('vdiv', 'fpdiv');
+          fn = (x, y) => x / y;
+          break;
+        case 5:
+          set3(op ? 'vfnma' : 'vfnms', 'fpmac');
+          ins.acc = sz ? 2 * dd : dd;
+          ins.rs = ins.rs.concat(sreg(dd));
+          fn = op ? (x, y, z) => -z - x * y : (x, y, z) => -z + x * y;
+          break;
+        case 6:
+          set3(op ? 'vfms' : 'vfma', 'fpmac');
+          ins.acc = sz ? 2 * dd : dd;
+          ins.rs = ins.rs.concat(sreg(dd));
+          fn = op ? (x, y, z) => z - x * y : (x, y, z) => z + x * y;
+          break;
+      }
+      if (opc1 === 6 || opc1 === 5) ins.fused = true;
+      if (sz)
+        ins.x = (c) => {
+          c.d[dd] = fn(c.d[dn], c.d[dm], c.d[dd]);
+        };
+      else
+        ins.x = (c) => {
+          c.f[dd] = fn(c.f[dn], c.f[dm], c.f[dd]);
+        };
+      return ins;
+    }
+    // opc1 == 7: other
+    const opc2 = vn,
+      opc3 = (N << 1) | op;
+    if ((opc3 & 1) === 0) {
+      // VMOV immediate
+      const i8 = (vn << 4) | vm;
+      ins.mn = 'vmov' + ty;
+      ins.cls = 'fpmov';
+      ins.ws = sreg(dd);
+      if (sz) {
+        const [lo, hi] = vfpImm64(i8);
+        FPU32[0] = lo;
+        FPU32[1] = hi;
+        ins.ops = nmR(dd) + ', #' + FPD[0];
+        ins.x = (c) => {
+          c.s[2 * dd] = lo;
+          c.s[2 * dd + 1] = hi;
+        };
+      } else {
+        const b = vfpImm32(i8);
+        ins.ops = nmR(dd) + ', #' + bitsf32(b);
+        ins.x = (c) => {
+          c.s[dd] = b;
+        };
+      }
+      return ins;
+    }
+    const un = (mn, cls, f) => {
+      ins.mn = mn + ty;
+      ins.ops = nmR(dd) + ', ' + nmR(dm);
+      ins.cls = cls;
+      ins.rs = sreg(dm);
+      ins.ws = sreg(dd);
+      ins.x = sz
+        ? (c) => {
+            c.d[dd] = f(c.d[dm]);
+          }
+        : (c) => {
+            c.f[dd] = f(c.f[dm]);
+          };
+      return ins;
+    };
+    switch (opc2) {
+      case 0:
+        if (opc3 === 1) {
+          ins.mn = 'vmov' + ty;
+          ins.ops = nmR(dd) + ', ' + nmR(dm);
+          ins.cls = 'fpmov';
+          ins.rs = sreg(dm);
+          ins.ws = sreg(dd);
+          ins.x = sz
+            ? (c) => {
+                c.s[2 * dd] = c.s[2 * dm];
+                c.s[2 * dd + 1] = c.s[2 * dm + 1];
+              }
+            : (c) => {
+                c.s[dd] = c.s[dm];
+              };
+          return ins;
+        }
+        return un('vabs', 'fparith', Math.abs);
+      case 1:
+        if (opc3 === 1) return un('vneg', 'fparith', (v) => -v);
+        return un('vsqrt', 'fpdiv', Math.sqrt);
+      case 4:
+      case 5: {
+        const E2 = (opc3 >>> 1) & 1,
+          zero = opc2 === 5;
+        ins.mn = (E2 ? 'vcmpe' : 'vcmp') + ty;
+        ins.ops = nmR(dd) + ', ' + (zero ? '#0.0' : nmR(dm));
+        ins.cls = 'fpcmp';
+        ins.wfp = true;
+        ins.rs = zero ? sreg(dd) : sreg(dd).concat(sreg(dm));
+        ins.x = sz
+          ? (c) => {
+              const f = fcmpFlags(c.d[dd], zero ? 0 : c.d[dm]);
+              c.fpscr = ((c.fpscr & 0x0fffffff) | (f << 28)) >>> 0;
+            }
+          : (c) => {
+              const f = fcmpFlags(c.f[dd], zero ? 0 : c.f[dm]);
+              c.fpscr = ((c.fpscr & 0x0fffffff) | (f << 28)) >>> 0;
+            };
+        return ins;
+      }
+      case 6:
+        return un(opc3 & 2 ? 'vrintz' : 'vrintr', 'fpcvt', opc3 & 2 ? Math.trunc : rintEven);
+      case 7:
+        if (opc3 === 1) return un('vrintx', 'fpcvt', rintEven);
+        if (opc3 === 3) {
+          // VCVT f64<->f32
+          if (sz) {
+            const sd = (vd << 1) | D;
+            ins.mn = 'vcvt.f32.f64';
+            ins.ops = sname(sd) + ', ' + dname(dm);
+            ins.cls = 'fpcvt';
+            ins.rs = [2 * dm, 2 * dm + 1];
+            ins.ws = [sd];
+            ins.x = (c) => {
+              c.f[sd] = c.d[dm];
+            };
+          } else {
+            const ddd = (D << 4) | vd;
+            ins.mn = 'vcvt.f64.f32';
+            ins.ops = dname(ddd) + ', ' + sname(dm);
+            ins.cls = 'fpcvt';
+            ins.rs = [dm];
+            ins.ws = [2 * ddd, 2 * ddd + 1];
+            ins.x = (c) => {
+              c.d[ddd] = c.f[dm];
+            };
+          }
+          ins.dp = true;
+          return ins;
+        }
+        break;
+      case 8: {
+        // int -> float
+        const sgn = (opc3 >>> 1) & 1,
+          sm = (vm << 1) | M;
+        ins.mn = 'vcvt' + ty + (sgn ? '.s32' : '.u32');
+        ins.ops = nmR(dd) + ', ' + sname(sm);
+        ins.cls = 'fpcvt';
+        ins.rs = [sm];
+        ins.ws = sreg(dd);
+        ins.x = sz
+          ? (c) => {
+              c.d[dd] = sgn ? c.s[sm] | 0 : c.s[sm];
+            }
+          : (c) => {
+              c.f[dd] = sgn ? c.s[sm] | 0 : c.s[sm];
+            };
+        return ins;
+      }
+      case 12:
+      case 13: {
+        // float -> int
+        const sgn = opc2 & 1,
+          rz = (opc3 >>> 1) & 1,
+          sdd = (vd << 1) | D;
+        ins.mn = (rz ? 'vcvt' : 'vcvtr') + (sgn ? '.s32' : '.u32') + ty;
+        ins.ops = sname(sdd) + ', ' + nmR(dm);
+        ins.cls = 'fpcvt';
+        ins.rs = sreg(dm);
+        ins.ws = [sdd];
+        ins.x = sz
+          ? (c) => {
+              c.s[sdd] = f2int(c.d[dm], !sgn, rz, (c.fpscr >>> 22) & 3);
+            }
+          : (c) => {
+              c.s[sdd] = f2int(c.f[dm], !sgn, rz, (c.fpscr >>> 22) & 3);
+            };
+        return ins;
+      }
+      case 10:
+      case 11:
+      case 14:
+      case 15: {
+        // fixed-point
+        const toFixed = (opc2 >>> 2) & 1,
+          U = opc2 & 1,
+          sx32 = (opc3 >>> 1) & 1,
+          imm = (vm << 1) | M,
+          size = sx32 ? 32 : 16,
+          fb = size - imm;
+        ins.mn = 'vcvt' + (toFixed ? (U ? '.u' : '.s') + size + ty : ty + (U ? '.u' : '.s') + size);
+        ins.ops = nmR(dd) + ', ' + nmR(dd) + ', #' + fb;
+        ins.cls = 'fpcvt';
+        ins.rs = sreg(dd);
+        ins.ws = sreg(dd);
+        const scale = 2 ** fb;
+        if (sz) return undef(ins, 'vcvt fixed f64');
+        ins.x = (c) => {
+          if (toFixed) {
+            let v = Math.trunc(c.f[dd] * scale);
+            const mx = U ? 2 ** size - 1 : 2 ** (size - 1) - 1,
+              mn = U ? 0 : -(2 ** (size - 1));
+            if (Number.isNaN(v)) v = 0;
+            v = Math.max(mn, Math.min(mx, v));
+            c.s[dd] = v >>> 0;
+          } else {
+            let raw = c.s[dd];
+            if (size === 16) raw = U ? raw & 0xffff : S16(raw);
+            else raw = U ? raw >>> 0 : raw | 0;
+            c.f[dd] = raw / scale;
+          }
+        };
+        return ins;
+      }
+    }
+    return undef(ins, 'FP');
+  }
+
+  // ---- FPv5 (ARMv8-M / Cortex-M7, M33): VSEL, VMAXNM/VMINNM, VRINTA/N/P/M, VCVTA/N/P/M
+  function rintEven(x) {
+    if (!isFinite(x)) return x;
+    const f = Math.floor(x),
+      d = x - f;
+    if (d > 0.5) return f + 1;
+    if (d < 0.5) return f === 0 && x < 0 ? -0 : f;
+    return f % 2 === 0 ? f : f + 1;
+  }
+  function rintAway(x) {
+    if (!isFinite(x)) return x;
+    const r = Math.sign(x) * Math.round(Math.abs(x));
+    return r === 0 && x < 0 ? -0 : r;
+  }
+  const RINT = [rintAway, rintEven, Math.ceil, Math.floor];
+  function maxnm(a, b) {
+    if (Number.isNaN(a)) return b;
+    if (Number.isNaN(b)) return a;
+    return a === 0 && b === 0 ? (Object.is(a, -0) && Object.is(b, -0) ? -0 : 0) : Math.max(a, b);
+  }
+  function minnm(a, b) {
+    if (Number.isNaN(a)) return b;
+    if (Number.isNaN(b)) return a;
+    return a === 0 && b === 0 ? (Object.is(a, 0) && Object.is(b, 0) ? 0 : -0) : Math.min(a, b);
+  }
+  function fpV8(ins, hw1, hw2) {
+    if ((hw1 & 0xff00) !== 0xfe00 || ((hw2 >>> 9) & 7) !== 5 || hw2 & 0x10) return undef(ins, 'FP v8');
+    const D = (hw1 >>> 6) & 1,
+      vn = hw1 & 15,
+      vd = (hw2 >>> 12) & 15,
+      sz = (hw2 >>> 8) & 1,
+      N = (hw2 >>> 7) & 1,
+      op = (hw2 >>> 6) & 1,
+      M = (hw2 >>> 5) & 1,
+      vm = hw2 & 15;
+    const dd = sz ? (D << 4) | vd : (vd << 1) | D,
+      dn = sz ? (N << 4) | vn : (vn << 1) | N,
+      dm = sz ? (M << 4) | vm : (vm << 1) | M;
+    const nmR = sz ? dname : sname,
+      ty = sz ? '.f64' : '.f32',
+      sreg = (i) => (sz ? [2 * i, 2 * i + 1] : [i]);
+    ins.dp = !!sz;
+    if (!(hw1 & 0x80)) {
+      // VSEL
+      const cc = (hw1 >>> 4) & 3,
+        cname = ['eq', 'vs', 'ge', 'gt'][cc];
+      ins.mn = 'vsel' + cname + ty;
+      ins.ops = nmR(dd) + ', ' + nmR(dn) + ', ' + nmR(dm);
+      ins.cls = 'fpmov';
+      ins.rf = true;
+      ins.rs = sreg(dn).concat(sreg(dm));
+      ins.ws = sreg(dd);
+      const test = [(c) => c.Z === 1, (c) => c.V === 1, (c) => c.N === c.V, (c) => c.Z === 0 && c.N === c.V][cc];
+      ins.x = sz
+        ? (c) => {
+            c.d[dd] = test(c) ? c.d[dn] : c.d[dm];
+          }
+        : (c) => {
+            c.s[dd] = test(c) ? c.s[dn] : c.s[dm];
+          };
+      return ins;
+    }
+    const o45 = (hw1 >>> 4) & 3;
+    if (o45 === 0) {
+      // VMAXNM / VMINNM
+      ins.mn = (op ? 'vminnm' : 'vmaxnm') + ty;
+      ins.ops = nmR(dd) + ', ' + nmR(dn) + ', ' + nmR(dm);
+      ins.cls = 'fparith';
+      ins.rs = sreg(dn).concat(sreg(dm));
+      ins.ws = sreg(dd);
+      const f = op ? minnm : maxnm;
+      ins.x = sz
+        ? (c) => {
+            c.d[dd] = f(c.d[dn], c.d[dm]);
+          }
+        : (c) => {
+            c.f[dd] = f(c.f[dn], c.f[dm]);
+          };
+      return ins;
+    }
+    if (o45 === 3 && hw2 & 0x40) {
+      const rm = hw1 & 3,
+        suf = 'anpm'[rm];
+      if ((vn & 0xc) === 0x8) {
+        // VRINT{A,N,P,M}
+        ins.mn = 'vrint' + suf + ty;
+        ins.ops = nmR(dd) + ', ' + nmR(dm);
+        ins.cls = 'fpcvt';
+        ins.rs = sreg(dm);
+        ins.ws = sreg(dd);
+        const f = RINT[rm];
+        ins.x = sz
+          ? (c) => {
+              c.d[dd] = f(c.d[dm]);
+            }
+          : (c) => {
+              c.f[dd] = f(c.f[dm]);
+            };
+        return ins;
+      }
+      if ((vn & 0xc) === 0xc) {
+        // VCVT{A,N,P,M} -> int (Sd)
+        const sgn = N,
+          sdd = (vd << 1) | D,
+          f = RINT[rm];
+        ins.mn = 'vcvt' + suf + (sgn ? '.s32' : '.u32') + ty;
+        ins.ops = sname(sdd) + ', ' + nmR(dm);
+        ins.cls = 'fpcvt';
+        ins.rs = sreg(dm);
+        ins.ws = [sdd];
+        const cv = (v) => {
+          if (Number.isNaN(v)) return 0;
+          v = f(v);
+          if (sgn) return Math.max(-2147483648, Math.min(2147483647, v)) >>> 0;
+          return Math.max(0, Math.min(4294967295, v)) >>> 0;
+        };
+        ins.x = sz
+          ? (c) => {
+              c.s[sdd] = cv(c.d[dm]);
+            }
+          : (c) => {
+              c.s[sdd] = cv(c.f[dm]);
+            };
+        return ins;
+      }
+    }
+    return undef(ins, 'FP v8');
+  }
+
+  // Dodatkowe adnotacje dla modeli czasowych (M3 long-mul, M7 pary, MLA)
+  const SHIFT_RE = /^(lsl|lsr|asr|ror|rrx)/,
+    LONG_RE = /^(smull|umull|smlal|umlal|umaal|smlsld|smlald)/;
+  function annotate(ins) {
+    if (ins._ann) return ins;
+    ins._ann = true;
+    const mn = ins.mn;
+    ins.fp = ins.cls.charCodeAt(0) === 102 && ins.cls.charCodeAt(1) === 112;
+    ins.shift = SHIFT_RE.test(mn) || /, (lsl|lsr|asr|ror) #/.test(ins.ops) || /, rrx$/.test(ins.ops);
+    ins.long = LONG_RE.test(mn);
+    ins.mla = /^(mla|mls|smla[bt]|smlaw|smlad|smlsd|smmla|smmls)/.test(mn);
+    if (ins.mla && ins.ri.length >= 3) ins.iacc = ins.ri[ins.ri.length - 1];
+    // VMLA/VFMA: the accumulator registers are appended last to rs (multiplicands come first)
+    ins.accFrom = ins.cls === 'fpmac' ? ins.rs.length - (ins.dp ? 2 : 1) : -1;
+    // 64-bit accumulate (UMLAL, SMLAL, SMLALD, SMLSLD, UMAAL): RdLo/RdHi are read as accumulators
+    if (ins.long && /^(umlal|smlal|smlsld|umaal)/.test(mn)) ins.iaccs = ins.wi.slice();
+    // register that goes through the barrel shifter (standalone shift: first source, shifted operand: last)
+    ins.shr = -1;
+    if (ins.shift && ins.cls === 'alu' && ins.ri.length)
+      ins.shr = SHIFT_RE.test(mn) ? ins.ri[0] : ins.ri[ins.ri.length - 1];
+    return ins;
+  }
+
+  // ================================================================ Memory
+  class MemFault extends Error {}
+  class Memory {
+    constructor() {
+      this.regions = [];
+      this.last = null;
+      this.periph = 0;
+      this.periphLog = new Map();
+      this.sysRead = null;
+      this.sysWrite = null;
+    }
+    add(base, size, name, ro) {
+      const buf = new ArrayBuffer(size);
+      const r = {
+        base: base >>> 0,
+        size,
+        end: (base + size) >>> 0,
+        name,
+        ro: !!ro,
+        u8: new Uint8Array(buf),
+        dv: new DataView(buf),
+      };
+      this.regions.push(r);
+      this.last = r;
+      return r;
+    }
+    find(a) {
+      const l = this.last;
+      if (l && a >= l.base && a < l.end) return l;
+      for (const r of this.regions)
+        if (a >= r.base && a < r.end) {
+          this.last = r;
+          return r;
+        }
+      return null;
+    }
+    isCode(a) {
+      const r = this.find(a);
+      return !!r && r.name === 'flash';
+    }
+    region(a) {
+      const r = this.find(a >>> 0);
+      return r
+        ? r.name
+        : a >>> 0 >= 0xe0000000
+          ? 'sys'
+          : a >>> 0 >= 0x40000000 && a >>> 0 < 0x60000000
+            ? 'periph'
+            : '?';
+    }
+    bad(a, w, size) {
+      a >>>= 0;
+      if (a >= 0xe0000000) {
+        if (w) {
+          if (this.sysWrite) this.sysWrite(a, w.v, size);
+          return 0;
+        }
+        return this.sysRead ? this.sysRead(a, size) >>> 0 : 0;
+      }
+      if (a >= 0x40000000 && a < 0x60000000) {
+        this.periph++;
+        const k = (a & ~0xff) >>> 0;
+        this.periphLog.set(k, (this.periphLog.get(k) || 0) + 1);
+        return 0;
+      }
+      throw new MemFault((w ? 'Zapis' : 'Odczyt') + ' spoza mapy pamięci @' + hx(a));
+    }
+    r32(a) {
+      a >>>= 0;
+      const r = this.find(a);
+      if (r && a + 4 <= r.end) return r.dv.getUint32(a - r.base, true);
+      return this.slow(a, 4);
+    }
+    r16(a) {
+      a >>>= 0;
+      const r = this.find(a);
+      if (r && a + 2 <= r.end) return r.dv.getUint16(a - r.base, true);
+      return this.slow(a, 2);
+    }
+    r8(a) {
+      a >>>= 0;
+      const r = this.find(a);
+      if (r) return r.u8[a - r.base];
+      return this.bad(a, null, 1);
+    }
+    slow(a, n) {
+      const r = this.find(a);
+      if (!r) return this.bad(a, null, n);
+      let v = 0;
+      for (let i = n - 1; i >= 0; i--) v = v * 256 + this.r8(a + i);
+      return v >>> 0;
+    }
+    w32(a, v) {
+      a >>>= 0;
+      const r = this.find(a);
+      if (r && a + 4 <= r.end) {
+        if (r.ro) this.roFault(a);
+        r.dv.setUint32(a - r.base, v >>> 0, true);
+        return;
+      }
+      this.wslow(a, v, 4);
+    }
+    w16(a, v) {
+      a >>>= 0;
+      const r = this.find(a);
+      if (r && a + 2 <= r.end) {
+        if (r.ro) this.roFault(a);
+        r.dv.setUint16(a - r.base, v & 0xffff, true);
+        return;
+      }
+      this.wslow(a, v, 2);
+    }
+    w8(a, v) {
+      a >>>= 0;
+      const r = this.find(a);
+      if (r) {
+        if (r.ro) this.roFault(a);
+        r.u8[a - r.base] = v & 0xff;
+        return;
+      }
+      this.bad(a, { v }, 1);
+    }
+    wslow(a, v, n) {
+      const r = this.find(a);
+      if (!r) {
+        this.bad(a, { v }, n);
+        return;
+      }
+      for (let i = 0; i < n; i++) this.w8(a + i, (v >>> (8 * i)) & 0xff);
+    }
+    roFault(a) {
+      throw new MemFault('Zapis do pamięci tylko do odczytu (flash) @' + hx(a));
+    }
+    load(addr, bytes) {
+      // used by ELF loader; bypasses ro
+      for (let i = 0; i < bytes.length; i++) {
+        const a = (addr + i) >>> 0;
+        const r = this.find(a);
+        if (!r) throw new MemFault('Segment ELF poza mapą pamięci @' + hx(a));
+        r.u8[a - r.base] = bytes[i];
+      }
+    }
+    cstr(a, max = 256) {
+      const b = [];
+      for (let i = 0; i < max; i++) {
+        const ch = this.r8(a + i);
+        if (!ch) break;
+        b.push(ch);
+      }
+      return new TextDecoder().decode(new Uint8Array(b));
+    }
+  }
+
+  // ================================================================ CPU
+  class CPU {
+    constructor(mem) {
+      this.mem = mem;
+      this.r = new Uint32Array(16);
+      const fb = new ArrayBuffer(32 * 4);
+      this.s = new Uint32Array(fb);
+      this.f = new Float32Array(fb);
+      this.d = new Float64Array(fb);
+      this.N = 0;
+      this.Z = 0;
+      this.C = 0;
+      this.V = 0;
+      this.Q = 0;
+      this.GE = 0;
+      this.fpscr = 0;
+      this.primask = 0;
+      this.faultmask = 0;
+      this.basepri = 0;
+      this.control = 0;
+      this.ipsr = 0;
+      this.psp = 0;
+      this.sys = {};
+      this.exc = null;
+      this.sleep = 0;
+      this.strict = false;
+      this.fpca = 0;
+      this.it = 0;
+      this.inIT = false;
+      this.itNew = -1;
+      this.pc = 0;
+      this.nextPC = 0;
+      this.taken = false;
+      this.ea = 0;
+      this.halted = null;
+      this.icount = 0;
+      this.cache = new Map();
+      this.onBkpt = null;
+      this.timer = null;
+      this.divA = 0;
+      this.divB = 1;
+    }
+    apsr() {
+      return (
+        ((this.N << 31) | (this.Z << 30) | (this.C << 29) | (this.V << 28) | (this.Q << 27) | (this.GE << 16)) >>> 0
+      );
+    }
+    fault(msg) {
+      this.halted = { kind: 'fault', msg, pc: this.pc };
+    }
+    alignFault(a, n) {
+      throw new MemFault(
+        'UsageFault: niewyrównany dostęp ' +
+          n +
+          '-bajtowy @' +
+          hx(a) +
+          ' (ARMv6-M nie obsługuje niewyrównanych dostępów)',
+      );
+    }
+    msr(sysm, v) {
+      v >>>= 0;
+      switch (sysm) {
+        case 8:
+          this.r[13] = v & ~3;
+          break;
+        case 9:
+          this.psp = v & ~3;
+          break;
+        case 16:
+          this.primask = v & 1;
+          break;
+        case 17:
+          this.basepri = v & 0xff;
+          break;
+        case 18:
+          if (v & 0xff && (!this.basepri || (v & 0xff) < this.basepri)) this.basepri = v & 0xff;
+          break;
+        case 19:
+          this.faultmask = v & 1;
+          break;
+        case 20:
+          this.control = (this.control & 4) | (v & 3) | (v & 4);
+          this.fpca = (v >>> 2) & 1;
+          break;
+        default:
+          this.sys[sysm] = v;
+      }
+      if (this.exc) this.exc.dirty = true;
+    }
+    mrs(sysm) {
+      switch (sysm) {
+        case 8:
+          return this.r[13];
+        case 9:
+          return this.psp;
+        case 16:
+          return this.primask;
+        case 17:
+        case 18:
+          return this.basepri;
+        case 19:
+          return this.faultmask;
+        case 20:
+          return ((this.control & 3) | (this.fpca << 2)) >>> 0;
+        default:
+          return (this.sys[sysm] || 0) >>> 0;
+      }
+    }
+    bkpt(imm) {
+      if (this.onBkpt) this.onBkpt(imm, this);
+      else this.halted = { kind: 'bkpt', imm, pc: this.pc };
+    }
+    decodeAt(a, inIT) {
+      let ins = this.cache.get(a);
+      if (ins) return ins;
+      const hw = this.mem.r16(a);
+      if (hw >>> 11 >= 0x1d) ins = d32(hw, this.mem.r16(a + 2), a, inIT);
+      else ins = d16(hw, a, inIT);
+      annotate(ins);
+      this.cache.set(a, ins);
+      return ins;
+    }
+    step() {
+      const a = this.pc;
+      const inIT = (this.it & 0xf) !== 0;
+      const ins = this.decodeAt(a, inIT);
+      this.inIT = inIT;
+      this.r[15] = (a + 4) >>> 0;
+      this.nextPC = (a + ins.size) >>> 0;
+      this.taken = false;
+      let pass = true;
+      if (inIT) pass = condOK(this, this.it >>> 4);
+      if (pass) ins.x(this);
+      if (ins.isIT) {
+        if (pass) this.it = this.itNew;
+      } else if (inIT) this.it = (this.it & 7) === 0 ? 0 : (this.it & 0xe0) | ((this.it << 1) & 0x1f);
+      if (this.timer) this.timer.account(ins, pass, this);
+      this.icount++;
+      this.pc = this.nextPC;
+      if (pass && ins.fp && !this.fpca) {
+        this.fpca = 1;
+        if (this.exc) this.exc.fpUse(this);
+      }
+      if (this.pc >= 0xffffff00 && this.ipsr && this.exc) this.exc.ret(this);
+      return ins;
+    }
+    run(maxIns) {
+      const lim = this.icount + maxIns;
+      try {
+        const ex = this.exc;
+        while (!this.halted && this.icount < lim) {
+          if (ex && (ex.dirty || this.timer.now() >= ex.next)) ex.poll(this);
+          if (this.pc === MAGIC_RET) {
+            this.halted = { kind: 'return' };
+            break;
+          }
+          this.step();
+          if (this.sleep) {
+            if (ex) ex.wait(this);
+            else this.sleep = 0;
+          }
+        }
+      } catch (e) {
+        if (e instanceof MemFault) this.halted = { kind: 'fault', msg: e.message, pc: this.pc };
+        else throw e;
+      }
+      if (!this.halted)
+        this.halted = {
+          kind: 'limit',
+          msg:
+            'Przekroczono limit symulacji (' +
+            maxIns / 1e6 +
+            ' mln instrukcji): program jest bardzo długi albo się zapętlił. Zmniejsz N albo uprość benchmark.',
+        };
+      return this.halted;
+    }
+  }
+
+  // Linear-sweep disassembly honoring IT blocks; ranges = [[start,end],...] of code ($t)
+  function disasm(mem, start, end, cache) {
+    const out = [];
+    let a = start >>> 0,
+      it = 0;
+    while (a < end) {
+      const hw = mem.r16(a);
+      const is32 = hw >>> 11 >= 0x1d;
+      if (is32 && a + 2 >= end) break;
+      const inIT = (it & 0xf) !== 0;
+      let ins = cache ? cache.get(a) : null;
+      if (!ins) {
+        ins = annotate(is32 ? d32(hw, mem.r16(a + 2), a, inIT) : d16(hw, a, inIT));
+        if (cache) cache.set(a, ins);
+      }
+      ins.itc = inIT ? it >>> 4 : -1;
+      out.push(ins);
+      if (ins.isIT) it = ins.raw & 0xff;
+      else if (inIT) it = (it & 7) === 0 ? 0 : (it & 0xe0) | ((it << 1) & 0x1f);
+      a = (a + ins.size) >>> 0;
+    }
+    return out;
+  }
+  function insText(ins) {
+    let mn = ins.mn;
+    if (ins.itc !== undefined && ins.itc >= 0 && !ins.isIT && ins.cond < 0) {
+      // conditional in IT: insert condition before width suffix
+      const c = CC[ins.itc];
+      const dot = mn.indexOf('.');
+      mn = dot >= 0 ? mn.slice(0, dot) + c + mn.slice(dot) : mn + c;
+    }
+    return mn + (ins.ops ? ' ' + ins.ops : '');
+  }
+
+  CL.Thumb = { CPU, Memory, MemFault, disasm, insText, REG, CC, hx, MAGIC_RET, f32bits, bitsf32, d16, d32, annotate };
+})(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

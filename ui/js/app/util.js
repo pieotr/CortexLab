@@ -1,0 +1,210 @@
+/* CortexLab — narzędzia UI */
+(function (CL) {
+  'use strict';
+  const U = {};
+  U.$ = (s, r) => (r || document).querySelector(s);
+  U.$$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  U.esc = (s) =>
+    String(s == null ? '' : s).replace(
+      /[&<>"']/g,
+      (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+    );
+  U.h = (tag, attrs, html) => {
+    const e = document.createElement(tag);
+    if (attrs)
+      for (const k in attrs) {
+        if (k === 'class') e.className = attrs[k];
+        else if (k.startsWith('on')) e.addEventListener(k.slice(2), attrs[k]);
+        else e.setAttribute(k, attrs[k]);
+      }
+    if (html != null) e.innerHTML = html;
+    return e;
+  };
+  U.fmt = (n, d) => {
+    if (n == null || Number.isNaN(n)) return '–';
+    d = d == null ? 0 : d;
+    return Number(n).toLocaleString('pl-PL', { minimumFractionDigits: d, maximumFractionDigits: d });
+  };
+  U.fmtB = (n) => (n == null ? '–' : n >= 10240 ? U.fmt(n / 1024, 1) + ' KiB' : U.fmt(n) + ' B');
+  U.fmtCyc = (n) =>
+    n == null ? '–' : n >= 1e6 ? U.fmt(n / 1e6, 2) + ' M' : n >= 1e4 ? U.fmt(n / 1e3, 1) + ' k' : U.fmt(n);
+  U.fmtUs = (cyc, mhz) => {
+    if (cyc == null) return '–';
+    const us = cyc / mhz;
+    return us >= 1000 ? U.fmt(us / 1000, 2) + ' ms' : U.fmt(us, us < 10 ? 2 : 1) + ' µs';
+  };
+  U.pct = (a, b) => (b ? U.fmt((100 * a) / b, 1) + '%' : '–');
+  U.hash = (s) => {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h.toString(16);
+  };
+  U.sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  U.store = {
+    get(k, d) {
+      try {
+        const v = localStorage.getItem('cortexlab:' + k);
+        return v ? JSON.parse(v) : d;
+      } catch (e) {
+        return d;
+      }
+    },
+    set(k, v) {
+      try {
+        localStorage.setItem('cortexlab:' + k, JSON.stringify(v));
+      } catch (e) {
+        /* storage unavailable */
+      }
+    },
+  };
+  U.b64ToBytes = (b64) => {
+    const bin = atob(b64);
+    const u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return u;
+  };
+  let toastT = null;
+  U.toast = (msg, kind) => {
+    const t = U.$('#toast');
+    if (!t) return;
+    t.textContent = msg;
+    t.className = 'toast show ' + (kind || '');
+    clearTimeout(toastT);
+    toastT = setTimeout(
+      () => {
+        t.className = 'toast';
+      },
+      kind === 'err' ? 7000 : 3500,
+    );
+  };
+  // shared tooltip for [data-tip] elements
+  U.initTips = () => {
+    const tip = U.$('#tip');
+    document.addEventListener('mousemove', (e) => {
+      const el = e.target.closest && e.target.closest('[data-tip]');
+      if (!el) {
+        tip.style.display = 'none';
+        return;
+      }
+      tip.innerHTML = el.getAttribute('data-tip');
+      tip.style.display = 'block';
+      const w = tip.offsetWidth,
+        h = tip.offsetHeight;
+      let x = e.clientX + 14,
+        y = e.clientY + 14;
+      if (x + w > window.innerWidth - 8) x = e.clientX - w - 14;
+      if (y + h > window.innerHeight - 8) y = e.clientY - h - 14;
+      tip.style.left = Math.max(4, x) + 'px';
+      tip.style.top = Math.max(4, y) + 'px';
+    });
+    document.addEventListener('mouseleave', () => {
+      tip.style.display = 'none';
+    });
+  };
+  // observe size and redraw (charts drawn at real pixel size)
+  U.mount = (el, draw) => {
+    if (!el) return;
+    if (el._ro) el._ro.disconnect();
+    let last = '';
+    const run = () => {
+      const W = el.clientWidth,
+        H = el.clientHeight;
+      const k = W + 'x' + H;
+      if (k === last || W === 0) return;
+      last = k;
+      try {
+        draw(W, H);
+      } catch (e) {
+        console.error(e);
+        el.textContent = 'Błąd wykresu: ' + e.message;
+      }
+    };
+    const ro = new ResizeObserver(run);
+    ro.observe(el);
+    el._ro = ro;
+    run();
+  };
+  // simple line diff (LCS) -> [{t:'=',a},{t:'-',a},{t:'+',b}]
+  U.diffLines = (a, b) => {
+    const A = a.split('\n'),
+      B = b.split('\n'),
+      n = A.length,
+      m = B.length;
+    if (n * m > 4e6)
+      return [
+        { t: '-', s: a },
+        { t: '+', s: b },
+      ];
+    const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i--)
+      for (let j = m - 1; j >= 0; j--)
+        L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    const out = [];
+    let i = 0,
+      j = 0;
+    while (i < n && j < m) {
+      if (A[i] === B[j]) {
+        out.push({ t: '=', s: A[i], ln: i + 1 });
+        i++;
+        j++;
+      } else if (L[i + 1][j] >= L[i][j + 1]) {
+        out.push({ t: '-', s: A[i], ln: i + 1 });
+        i++;
+      } else {
+        out.push({ t: '+', s: B[j] });
+        j++;
+      }
+    }
+    while (i < n) out.push({ t: '-', s: A[i], ln: ++i });
+    while (j < m) out.push({ t: '+', s: B[j++] });
+    return out;
+  };
+  U.diffHtml = (a, b, ctx) => {
+    ctx = ctx == null ? 3 : ctx;
+    const d = U.diffLines(a, b);
+    const keep = new Array(d.length).fill(false);
+    d.forEach((x, i) => {
+      if (x.t !== '=') for (let k = Math.max(0, i - ctx); k <= Math.min(d.length - 1, i + ctx); k++) keep[k] = true;
+    });
+    let html = '',
+      skipped = false;
+    d.forEach((x, i) => {
+      if (!keep[i]) {
+        if (!skipped) {
+          html += '<div class="dl skip">⋯</div>';
+          skipped = true;
+        }
+        return;
+      }
+      skipped = false;
+      html += `<div class="dl ${x.t === '+' ? 'add' : x.t === '-' ? 'del' : ''}"><span class="dm">${x.t === '=' ? ' ' : x.t}</span>${U.esc(x.s) || ' '}</div>`;
+    });
+    return html;
+  };
+  // dialogi w stronie (prompt/confirm są blokowane w ramkach sandbox)
+  U.dialog = (title, opts) =>
+    new Promise((res) => {
+      opts = opts || {};
+      const m = document.getElementById('modal');
+      m.innerHTML = `<div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgT"><h2 id="dlgT">${U.esc(title)}</h2>${opts.text ? `<p class="muted">${U.esc(opts.text)}</p>` : ''}${opts.input != null ? `<input id="dlgIn" value="${U.esc(opts.input)}" style="width:100%" aria-label="${U.esc(title)}">` : ''}<div class="row end"><button class="btn" id="dlgNo">Anuluj</button><button class="btn pri" id="dlgOk">${U.esc(opts.ok || 'OK')}</button></div></div>`;
+      m.classList.add('show');
+      const inp = document.getElementById('dlgIn');
+      const done = (v) => {
+        m.classList.remove('show');
+        res(v);
+      };
+      document.getElementById('dlgOk').onclick = () => done(inp ? inp.value.trim() : true);
+      document.getElementById('dlgNo').onclick = () => done(inp ? null : false);
+      if (inp) {
+        inp.focus();
+        inp.select();
+        inp.onkeydown = (e) => {
+          if (e.key === 'Enter') done(inp.value.trim());
+        };
+      } else document.getElementById('dlgOk').focus();
+    });
+  CL.U = U;
+})(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm install --no-audit --no-fund
+      - run: npm run lint
+      - run: pipx run ruff check .
+      - run: pipx run ruff format --check cortexlab tools tests
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install toolchains (GCC from Ubuntu, clang/LLVM for lessons and demo builds)
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi clang lld llvm
+      - name: Python unit tests
+        run: python -m unittest discover -s tests/python -t . -v
+      - name: Lesson binaries are up to date
+        run: node tools/build_lessons.js && git diff --exit-code ui/js/app/lessons_data.js
+      - name: JavaScript tests (timing model, content, emulator, decoder)
+        run: node --test tests/js/*.test.js
+      - name: Firmware suite with GCC
+        run: python tests/firmware/run.py --toolchain gcc
+      - name: Firmware suite with clang
+        run: python tests/firmware/run.py --toolchain clang --cores m0,m4,m7
+
+  standalone:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/build_standalone.py dist/cortexlab.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cortexlab-standalone
+          path: dist/cortexlab.html
