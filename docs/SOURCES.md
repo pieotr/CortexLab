@@ -15,6 +15,8 @@ wartości.
 | Cortex-M4 Technical Reference Manual (DDI 0439) z erratą 01 | MUL/MLA 1 cykl (errata poprawia tabelę), długie mnożenia 1, B 1+P, TBB/TBH 2+P, POP z PC 1+N+P, P = 1…3; nakładanie sąsiednich LDR (N odczytów = N+1 cykli), STR z przesunięciem stałym 1 cykl, LDRD/LDM bez nakładania; FPU: VADD/VMUL 1 cykl (+1 gdy wynik użyty od razu), VMLA/VFMA 3, VDIV/VSQRT 14, instrukcje całkowite wykonują się w cieniu VDIV |
 | Blog Arm „A Beginner's Guide on Interrupt Latency” (2016) | opóźnienie wejścia w przerwanie: M0 16, M0+ 15, M3 12, M4 12 cykli (pamięć bez wait-state'ów); tail-chaining ok. 6 cykli |
 | White paper Arm „Cortex-M for Beginners” (2017), tabela 8 | M7: typowo 12, najgorzej 14 cykli; M33: 12; M23: 15; DSP i FPU w M33 opcjonalne; M0+ ma jednocyklowy port I/O |
+| Arm Cortex-M55 Software Optimization Guide (tabele latencji i wydawania instrukcji, rozdz. 3) | M55: klasy slotów i pary instrukcji 16-bitowych, kary skoków (B, BL, BX, CBZ, LE, WLS), latencje ALU/MUL/LDR/CSEL, LDM ⌊(N+1)/2⌋, wzór czasu dzielenia, FPU F16/F32/F64, takty Helium i reguły nakładania instrukcji wektorowych, gather, konflikty banków TCM |
+| Arm v8-M Architecture Reference Manual (DDI 0553), pseudokod MVE | semantyka instrukcji Helium: predykacja bajtowa, VPT, LETP, StandardFPSCRValue (FZ i DN dla float32) |
 | Odpowiedzi Arm na forum community.arm.com | M7: brak publicznej tabeli czasów instrukcji; poprawnie przewidziany skok zajmuje 1 cykl i może iść w parze z inną instrukcją |
 
 ## Modele potoku w GCC
@@ -47,6 +49,8 @@ w cache, pomiar SysTickiem, średnia z 1000 przebiegów):
 | Testy LLVM `test/CodeGen/ARM/fusedMAC.ll` | clang dla M4 i M33 nie łączy `a*b+c` w VFMA (zostawia VMUL+VADD), dla M7 łączy |
 | Informacje o wydaniu clang 19 | `-Ofast` oznaczone jako przestarzałe, zalecane `-O3 -ffast-math` |
 | Kod CMSIS-DSP (`third_party/CMSIS-DSP`) | opisy funkcji: pojedynczy akumulator w `arm_dot_prod_f32`, `arm_rms_f32`, `arm_mat_mult_f32`; 8 akumulatorów w `arm_fir_f32`; tablica 512 punktów w `arm_sin_f32`; SSAT/PKHBT w `arm_scale_q15`, QADD16 w `arm_add_q15`; `ARM_DSP_CONFIG_TABLES` nieobsługiwane; sprawdzanie wymiarów macierzy tylko z `ARM_MATH_MATRIX_CHECK` |
+| QEMU `target/arm/tcg/mve_helper.c` i `translate-mve.c` | odniesienie przy niejasnościach pseudokodu MVE: VRMLALDAVH zaokrągla w każdym takcie, VMOV dwóch rejestrów do dwóch linii (Rt do niższej linii), VMAXA/VMINA, kolejność obrotów VCMUL/VCMLA |
+| CMSIS-DSP, wersja Helium `arm_fir_f32` | bufor stanu musi mieć `numTaps + 2·blockSize − 1` elementów (skalarnie `numTaps + blockSize − 1`) |
 | Dokumentacja STMicroelectronics | 5 wait-state'ów flash przy 168 MHz (STM32F4, 2,7–3,6 V); GPIO na porcie IOPORT w STM32G0 i STM32L0; rozmiary cache M7 (STM32F74x/75x 4+4 KB, F76x/77x i H74x/75x 16+16 KB, H72x/73x 32+32 KB) |
 
 ## Pomiary w CortexLab
@@ -67,5 +71,6 @@ ARM nie podaje tych wartości jedną liczbą; są edytowalne w Ustawieniach i oz
 - kara za błędnie przewidziany skok na M7 (7 cykli) i pierwszy skok przy zimnym BTAC;
 - P = 2 dla M3/M4 (dokumentacja podaje zakres 1…3);
 - wszystkie czasy M33 (przyjęte jak M4) i czasy M7 niezmierzone w źródłach powyżej (np. VABS, VCVT, VSEL);
+- M55: kara za skok przez zapis PC (LDR PC, POP {PC}, TBB: 3 cykle), zegar 800 MHz (STM32N6);
 - czas dzielenia na M3/M4 w zakresie 2–12 cykli zależny od liczby bitów argumentów;
 - model pamięci: wait-state'y, rozmiar ART, kara za chybienie cache.

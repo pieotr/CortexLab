@@ -1,0 +1,153 @@
+'use strict';
+// Projects kept between launches, one project per browser tab, examples that do not wipe the user's code,
+// project export/import and importing .c/.h files.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { CL, load } = require('./helpers.js');
+
+/** Storage z interfejsem localStorage/sessionStorage, w pamięci. */
+function memStorage() {
+  const m = new Map();
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => m.set(k, String(v)),
+    removeItem: (k) => m.delete(k),
+    clear: () => m.clear(),
+    get length() {
+      return m.size;
+    },
+  };
+}
+const local = memStorage();
+let session = memStorage();
+const def = (name, get) => Object.defineProperty(globalThis, name, { configurable: true, get });
+def('localStorage', () => local);
+def('sessionStorage', () => session);
+def('BroadcastChannel', () => undefined);
+
+load([
+  'app/util.js',
+  'app/cparse.js',
+  'app/harness.js',
+  'app/examples.js',
+  'app/runner.js',
+  'app/main.js',
+  'app/projects.js',
+]);
+const { U, S, App: A, Projects: P, Examples: EX } = CL;
+U.toast = () => {};
+A.render = () => {};
+let answer = null;
+U.choose = async () => answer;
+U.dialog = async () => true;
+
+/** Nowa karta przeglądarki: własny sessionStorage, ten sam localStorage. Zwraca id otwartego projektu. */
+function newTab() {
+  session = memStorage();
+  const id = P.init();
+  if (id) A.applyState(P.load(id));
+  else {
+    A.loadExample('dot');
+    A.persist();
+  }
+  return P.current();
+}
+const file = (name, text) => ({ name, size: text.length, text: async () => text });
+
+test('the old single saved state becomes the first project', () => {
+  local.clear();
+  A.loadExample('fir');
+  S.variants[0].files[0].code += '\n/* moja zmiana */\n';
+  local.setItem('cortexlab:state', JSON.stringify(A.snapshot()));
+  const id = newTab();
+  assert.ok(id);
+  assert.equal(P.list().length, 1);
+  assert.equal(P.name(), EX.byId('fir').title);
+  assert.match(S.variants[0].files[0].code, /moja zmiana/);
+  assert.equal(local.getItem('cortexlab:state'), null, 'old key migrated');
+});
+
+test('choosing an example does not wipe a changed project', async () => {
+  local.clear();
+  newTab();
+  S.variants[0].files[0].code = 'float mine(float x) { return x; }\n';
+  A.persist();
+  const mine = P.current();
+  answer = 'new';
+  assert.equal(await P.replaceCode('FIR', () => A.loadExample('fir', true)), true);
+  assert.notEqual(P.current(), mine, 'example opened as a new project');
+  assert.equal(S.exId, 'fir');
+  assert.match(JSON.parse(local.getItem('cortexlab:project:' + mine)).variants[0].files[0].code, /mine/);
+  // niezmieniony przykład zastępujemy bez pytania, a projekt bierze nazwę nowego przykładu
+  answer = null;
+  const id = P.current();
+  assert.equal(await P.replaceCode(EX.byId('q15').title, () => A.loadExample('q15', true)), true);
+  assert.equal(P.current(), id);
+  assert.equal(P.name(), EX.byId('q15').title);
+  // anulowanie zostawia zmieniony kod
+  S.tests += '\n// zmiana\n';
+  assert.equal(await P.replaceCode('dot', () => A.loadExample('dot', true)), false);
+  assert.match(S.tests, /zmiana/);
+});
+
+test('two tabs work on different projects without overwriting each other', () => {
+  local.clear();
+  const a = newTab();
+  S.variants[0].files[0].code = '/* karta A */\n' + S.variants[0].files[0].code;
+  A.persist();
+  const tabA = session;
+  const b = newTab();
+  assert.equal(b, a, 'a new tab opens the last used project');
+  P.create('Drugi', () => A.loadEmpty());
+  const second = P.current();
+  S.variants[0].files[0].code = '/* karta B */\n';
+  A.persist();
+  session = tabA; // powrót do karty A: jej sessionStorage pamięta projekt A
+  assert.equal(P.init(), a);
+  A.applyState(P.load(a));
+  assert.match(S.variants[0].files[0].code, /karta A/);
+  assert.match(P.load(second).variants[0].files[0].code, /karta B/);
+});
+
+test('project export and import round trip', () => {
+  local.clear();
+  newTab();
+  S.variants[0].name = 'Eksport';
+  const f = P.exportJson();
+  assert.match(f.name, /\.cortexlab\.json$/);
+  const before = P.list().length;
+  P.importJson(f.text);
+  assert.equal(P.list().length, before + 1);
+  assert.equal(S.variants[0].name, 'Eksport');
+  assert.notEqual(P.name(), JSON.parse(f.text).name, 'imported copy gets a unique name');
+  assert.throws(() => P.importJson('{"a":1}'), /projektu CortexLab/);
+});
+
+test('importing .c/.h files replaces the empty template and picks the function to measure', async () => {
+  local.clear();
+  newTab();
+  P.create('Import', () => A.loadEmpty());
+  await P.importFiles([
+    file(
+      'filtr.c',
+      '#include "filtr.h"\nvoid filtr(const float *x, float *y, int n)\n{\n  for (int i = 0; i < n; i++) y[i] = 0.5f * x[i];\n}\n',
+    ),
+    file('filtr.h', 'void filtr(const float *x, float *y, int n);\n'),
+    file('notatki.txt', 'nie kod'),
+  ]);
+  assert.deepEqual(
+    S.variants[0].files.map((f) => f.name),
+    ['filtr.c', 'filtr.h'],
+  );
+  assert.equal(S.tests, '', 'template test removed');
+  assert.equal(S.bench.calls[0].func, 'filtr');
+  // drugi wariant: import tylko do niego zostawia wariant A bez zmian
+  S.variants.push({ id: 'B', name: 'Szybki', files: JSON.parse(JSON.stringify(S.variants[0].files)) });
+  S.av = 1;
+  answer = 'one';
+  await P.importFiles([
+    file('filtr.c', 'void filtr(const float *x, float *y, int n) { (void)x; (void)y; (void)n; }\n'),
+  ]);
+  assert.match(S.variants[0].files[0].code, /0\.5f/);
+  assert.match(S.variants[1].files[0].code, /\(void\)x/);
+});

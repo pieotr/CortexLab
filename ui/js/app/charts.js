@@ -1,4 +1,4 @@
-/* CortexLab — wykresy: punktowy czas×rozmiar (SVG, rysowany w rzeczywistych pikselach) i paski (HTML) */
+/* CortexLab — wykresy: punktowy czas×rozmiar i liniowy wartości (SVG, rysowane w rzeczywistych pikselach) oraz paski (HTML) */
 (function (CL) {
   'use strict';
   const U = CL.U;
@@ -188,6 +188,86 @@
       U.$$('.br', el).forEach((d) => d.addEventListener('click', () => o.onPick(d.getAttribute('data-key'))));
   }
 
+  /** Wykres liniowy wartości po indeksie. series: [{label, color, values, dash}]; o: {yLabel, xLabel, fmt, zero}.
+   *  Najechanie pokazuje pionowy kursor i wartości wszystkich serii w tym punkcie. */
+  function line(el, series, o) {
+    o = o || {};
+    const fmt = o.fmt || ((v) => U.fmt(v, 4));
+    U.mount(el, (W, H) => {
+      const n = Math.max(0, ...series.map((s) => s.values.length));
+      if (!n) {
+        el.innerHTML = '<div class="empty">Brak wartości.</div>';
+        return;
+      }
+      const m = { l: 70, r: 16, t: 22, b: 36 };
+      const all = series.flatMap((s) => s.values.filter(Number.isFinite));
+      let y0 = Math.min(...all, o.zero ? 0 : Infinity),
+        y1 = Math.max(...all, o.zero ? 0 : -Infinity);
+      if (!Number.isFinite(y0)) y0 = y1 = 0;
+      const pad = (y1 - y0) * 0.08 || Math.abs(y1) * 0.1 || 1;
+      y0 -= pad;
+      y1 += pad;
+      const sx = (i) => m.l + ((W - m.l - m.r) * i) / Math.max(1, n - 1);
+      const sy = (v) => m.t + (H - m.t - m.b) * (1 - (v - y0) / (y1 - y0));
+      let s = `<svg width="${W}" height="${H}" role="img" aria-label="${U.esc(o.aria || 'Wykres wartości')}">`;
+      for (const v of niceTicks(y0, y1, Math.max(4, Math.floor(H / 45)))) {
+        const y = sy(v);
+        s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}"/><text class="tick" x="${m.l - 8}" y="${y + 4}" text-anchor="end">${U.esc(fmt(v))}</text>`;
+      }
+      if (o.zero && y0 < 0 && y1 > 0)
+        s += `<line class="zero" x1="${m.l}" x2="${W - m.r}" y1="${sy(0)}" y2="${sy(0)}"/>`;
+      niceTicks(0, n - 1, Math.max(2, Math.floor(W / 90)))
+        .filter((v) => Number.isInteger(v))
+        .forEach((v) => {
+          s += `<text class="tick" x="${sx(v)}" y="${H - m.b + 18}" text-anchor="middle">${v}</text>`;
+        });
+      s += `<text class="axis" x="${W - m.r}" y="${H - 4}" text-anchor="end">${U.esc(o.xLabel || 'indeks')} →</text>`;
+      if (o.yLabel)
+        s += `<text class="axis" x="${m.l - 62}" y="${m.t - 8}" text-anchor="start">↑ ${U.esc(o.yLabel)}</text>`;
+      // linie: przy wielu punktach min/max na piksel, żeby nie gubić szpilek
+      const step = Math.max(1, Math.floor(n / (W - m.l - m.r)));
+      for (const sr of series) {
+        let d = '';
+        const v = sr.values;
+        for (let i = 0; i < v.length; i += step) {
+          let lo = v[i],
+            hi = v[i];
+          for (let k = i + 1; k < Math.min(v.length, i + step); k++) {
+            if (v[k] < lo) lo = v[k];
+            if (v[k] > hi) hi = v[k];
+          }
+          if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue;
+          d += `${d ? 'L' : 'M'}${sx(i).toFixed(1)},${sy(lo).toFixed(1)}`;
+          if (hi !== lo) d += `L${sx(i).toFixed(1)},${sy(hi).toFixed(1)}`;
+        }
+        s += `<path class="ln${sr.dash ? ' dash' : ''}" d="${d}" style="stroke:${sr.color}"/>`;
+        if (n <= 48)
+          v.forEach((x, i) => {
+            if (Number.isFinite(x))
+              s += `<circle class="mk" cx="${sx(i)}" cy="${sy(x)}" r="4" style="fill:${sr.color}"/>`;
+          });
+      }
+      // kursor: pasy po kilka indeksów, każdy z podpowiedzią
+      const cols = Math.min(n, Math.floor((W - m.l - m.r) / 3) || 1);
+      const per = n / cols;
+      for (let c = 0; c < cols; c++) {
+        const i = Math.min(n - 1, Math.round(c * per));
+        const x0 = c === 0 ? m.l : (sx(Math.round((c - 0.5) * per)) + sx(i)) / 2;
+        const x1 = c === cols - 1 ? W - m.r : (sx(i) + sx(Math.min(n - 1, Math.round((c + 1) * per)))) / 2;
+        const tip =
+          `<b>[${i}]</b>` +
+          series
+            .map(
+              (sr) =>
+                `<br><i class="sw" style="background:${sr.color}"></i>${U.esc(sr.label)}: ${sr.values[i] != null ? U.esc(o.tipFmt ? o.tipFmt(sr.values[i]) : String(sr.values[i])) : '—'}`,
+            )
+            .join('');
+        s += `<g class="xh" data-tip="${U.esc(tip)}"><rect x="${x0}" y="${m.t}" width="${Math.max(1, x1 - x0)}" height="${H - m.t - m.b}"/><line x1="${sx(i)}" x2="${sx(i)}" y1="${m.t}" y2="${H - m.b}"/></g>`;
+      }
+      el.innerHTML = s + '</svg>';
+    });
+  }
+
   function legend(items) {
     return (
       '<div class="legend">' +
@@ -196,5 +276,5 @@
     );
   }
 
-  CL.Charts = { scatter, bars, legend, SERIES, niceTicks };
+  CL.Charts = { scatter, bars, line, legend, SERIES, niceTicks };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

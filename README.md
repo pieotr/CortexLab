@@ -7,8 +7,8 @@ przerwań i wyniki testów jednostkowych. Do tego zawiera lekcje, opis instrukcj
 i autooptymalizator.
 
 > *English summary:* CortexLab is a local web app for Cortex-M performance work. It builds C code with
-> arm-none-eabi-gcc or clang for many option sets and cores (M0, M0+, M3, M4F, M33, M7), runs every build in a
-> Thumb-2 emulator with per-core timing models, and compares cycles, code size, pipeline stalls, interrupt cost and
+> arm-none-eabi-gcc or clang for many option sets and cores (M0, M0+, M3, M4F, M33, M7, M55 with Helium), runs every
+> build in a Thumb-2/MVE emulator with per-core timing models, and compares cycles, code size, pipeline stalls, interrupt cost and
 > unit-test results. The user interface and documentation are in Polish.
 
 ![Porównanie konfiguracji](docs/img/porownanie.png)
@@ -17,16 +17,26 @@ i autooptymalizator.
 
 - **Porównanie konfiguracji**: `-O0…-Ofast`, `-flto`, soft-float i hard-float, własne flagi; czas × rozmiar
   z frontem Pareto, ranking, rozmiary sekcji i funkcji, przestoje według przyczyny.
-- **Wiele rdzeni naraz**: Cortex-M0, M0+, M3, M4F, M33, M7; każdy wariant kodu może mieć własny rdzeń.
-- **Model potoku**: diagram F/D/E z przyczyną każdego przestoju, dual-issue i predykcja skoków na M7,
+- **Wiele rdzeni naraz**: Cortex-M0, M0+, M3, M4F, M33, M7 i M55 (Helium/MVE, FP16, pętle LE/LETP, np. STM32N6);
+  każdy wariant kodu może mieć własny rdzeń.
+- **Model potoku**: diagram F/D/E z przyczyną każdego przestoju, dual-issue i predykcja skoków na M7, pary 16-bit
+  i nakładanie taktów Helium na M55,
   tryby „bez potoku / zimny / rozgrzany / ideał”, wykorzystanie potoku i CPI.
 - **Przerwania**: symulowane źródła IRQ, priorytety i wywłaszczanie, tail-chaining, leniwe odkładanie FPU,
   opóźnienie obsługi, czas ISR, obciążenie CPU i oś czasu.
-- **Testy jednostkowe** (`TEST`, `EXPECT_*`) uruchamiane dla każdego buildu, porównanie wyjść bit w bit lub w ULP.
+- **Zgodność wyjść bez pisania testów**: wyniki każdego buildu i wariantu są porównywane z referencją. Liczby
+  całkowite muszą się zgadzać bit w bit, float może różnić się o zaokrąglenia (VFMA, kolejność dodawania, soft-float).
+  Podgląd wartości z wykresem różnic, tekst z `printf` i pliki z `fopen` też są porównywane.
+- **Testy jednostkowe** (`TEST`, `EXPECT_*`) uruchamiane dla każdego buildu.
+- **Projekty** zapamiętywane w przeglądarce, osobny projekt w każdej karcie, eksport i import do pliku `.json`,
+  import plików `.c`/`.h` (także przeciągnięciem i całym folderem).
 - **CMSIS-DSP 1.18.0** w zestawie: kompilowane są tylko potrzebne pliki biblioteki, tymi samymi flagami co Twój kod.
 - **Sugestie i autooptymalizator**: transformacje źródła (akumulatory, rozwijanie, SMLAD, odwrotność zamiast
   dzielenia, `restrict`, `volatile`), przeszukiwanie flag i zamiany pętli na CMSIS-DSP, każdy kandydat sprawdzany testami.
 - **Import projektów**: CMake (`compile_commands.json`), STM32CubeIDE i Makefile z STM32CubeMX.
+- **Analiza ELF**: podział funkcji na Twój kod, HAL/CMSIS, RTOS, CMSIS-DSP i biblioteki; ranking rozmiaru i cykli;
+  kod C z bajtami i cyklami każdej linii; gorące pętle; sugestie z analizy kodu maszynowego (programowy double,
+  dzielenie i wywołania w pętli, `-O0`, printf z float, tablice bez `const`). Działa też offline, bez helpera.
 - **Nauka i dokumentacja**: lekcje wspólne i dla poszczególnych rdzeni (asembler z kosztem każdej linii
   i odpowiednikiem w C), opis 92 grup instrukcji Thumb/Thumb-2/DSP/FPU, katalog ponad 600 funkcji CMSIS-DSP.
 
@@ -50,16 +60,17 @@ i autooptymalizator.
    rdzeniach (z LTO, soft-float i `-Ofast`).
 
 Bez helpera (sam plik HTML, np. z GitHub Pages albo `dist/cortexlab.html`) działają lekcje, opis instrukcji,
-katalog CMSIS-DSP, analiza plików ELF i gotowe wyniki przykładów. Kompilacja własnego kodu wymaga uruchomionej
+katalog CMSIS-DSP, analiza plików ELF (z kodem C, jeśli wskażesz źródła) i gotowe wyniki przykładów. Kompilacja własnego kodu wymaga uruchomionej
 aplikacji, bo strona w przeglądarce nie może wywołać kompilatora.
 
 ## Dokładność
 
-- **Wyniki obliczeń** pochodzą z wykonania prawdziwego kodu maszynowego. Emulator jest sprawdzany bit w bit
-  z tym samym kodem skompilowanym na komputer, na wszystkich rdzeniach i poziomach optymalizacji.
+- **Wyniki obliczeń** pochodzą z wykonania prawdziwego kodu maszynowego ARM w emulatorze; aplikacja niczego nie
+  kompiluje na PC. Sam emulator jest sprawdzany w repozytorium bit w bit z tym samym kodem skompilowanym na komputer,
+  na wszystkich rdzeniach i poziomach optymalizacji (`tests/firmware`).
 - **Cykle pochodzą z modeli.** Dla M0, M0+, M3 i M4 z tabel w dokumentacji technicznej ARM (TRM) i modeli potoku
-  w GCC. ARM nie publikuje czasów instrukcji dla M33 (model używa wartości M4) ani pełnych tabel dla M7 (model
-  oparty na niezależnych pomiarach i modelu GCC). Przy każdym parametrze modelu w Ustawieniach widać źródło
+  w GCC. Dla M55 z Software Optimization Guide Arm. ARM nie publikuje czasów instrukcji dla M33 (model używa
+  wartości M4) ani pełnych tabel dla M7 (model oparty na niezależnych pomiarach i modelu GCC). Przy każdym parametrze modelu w Ustawieniach widać źródło
   jego wartości: TRM, publikacja ARM, model GCC, pomiary albo założenie.
 - Trend i różnice między wariantami są wiarygodne; bezwzględne liczby cykli sprawdzaj na płytce licznikiem
   `DWT->CYCCNT`. Pełna lista źródeł i ograniczeń: [docs/SOURCES.md](docs/SOURCES.md) i

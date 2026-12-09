@@ -1,0 +1,849 @@
+/* CortexLab — zakładka ELF: skład kodu (Twój kod, HAL, biblioteki), ranking rozmiaru i cykli, gorące linie C i pętle,
+   sugestie z analizy kodu maszynowego, widok funkcji w C z kosztem każdej linii. */
+(function (CL) {
+  'use strict';
+  const U = CL.U,
+    S = CL.S,
+    R = CL.Runner,
+    Ch = CL.Charts,
+    P = CL.Pipeline,
+    A = CL.App,
+    V = CL.Views,
+    EA = CL.ElfAn;
+  const { M, esc } = CL.ViewsHelpers;
+  const SER = Ch.SERIES;
+  const SRC_EXT = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|inc|s|S|asm)$/;
+  const MAX_SRC = 2 * 1024 * 1024;
+
+  S.elfSrc = S.elfSrc || new Map();
+  S.elfOpt = S.elfOpt || { iters: 16, hide: [], mode: 'c', core: '', overrides: {}, fnCat: '', fnQ: '' };
+  const TOP = 15;
+  const tried = new Set();
+
+  // =================================================================== dane
+  function entryCore(e) {
+    return S.elfOpt.core || e.coreId || EA.coreIdFor(e.elf, S.coreId);
+  }
+  function analysisOf(e) {
+    const core = A.coreFor(entryCore(e));
+    const key = [core.id, JSON.stringify(core), S.elfOpt.iters, JSON.stringify(S.elfOpt.overrides), e.run ? 1 : 0].join(
+      '|',
+    );
+    if (e._A && e._key === key) return e._A;
+    e._A = EA.analyze(e.elf, {
+      core,
+      iters: S.elfOpt.iters,
+      stats: e.run ? e.run.stats : null,
+      overrides: S.elfOpt.overrides,
+    });
+    e._key = key;
+    return e._A;
+  }
+  const costOf = (Aa, x) => (Aa.dynamic ? x.dyn : x.est);
+  const catOf = (id) => EA.CAT[id] || EA.CAT.unk;
+  const catTag = (id) => `<span class="ctag" style="--cc:${catOf(id).color}">${esc(catOf(id).label)}</span>`;
+  const short = (p) => (p ? EA.normPath(p).split('/').slice(-2).join('/') : '');
+  const fmtK = (v) => U.fmtCyc(Math.round(v));
+
+  function srcText(e, path) {
+    if (!path) return null;
+    const own = e.src ? EA.findSource(e.src, path) : null;
+    if (own) return own.text;
+    const g = EA.findSource(S.elfSrc, path);
+    return g ? g.text : null;
+  }
+  /** Reads a missing source through the local helper (absolute DWARF paths of builds made on this computer). */
+  async function fetchSrc(path, done) {
+    if (!path || tried.has(path) || !R.helper.online || !/^(\/|[A-Za-z]:)/.test(path)) return;
+    tried.add(path);
+    try {
+      const r = await R.api('/api/fs/read', { path });
+      S.elfSrc.set(EA.normPath(path), r.text);
+      done();
+    } catch (err) {
+      /* file not on this computer */
+    }
+  }
+  async function addSources(files) {
+    let n = 0;
+    for (const f of files) {
+      if (!SRC_EXT.test(f.name) || f.size > MAX_SRC) continue;
+      S.elfSrc.set(EA.normPath(f.webkitRelativePath || f.name), await f.text());
+      n++;
+    }
+    return n;
+  }
+
+  // =================================================================== widok
+  V.elf = (el) => {
+    const E = S.elfs;
+    const ei = Math.min(S.ea || 0, Math.max(0, E.length - 1));
+    S.ea = ei;
+    el.innerHTML = `<section class="band">
+    <div class="head2"><div><h1>Analiza ELF: kod, rozmiar i cykle</h1><p class="lede">Przeciągnij pliki .elf (np. Debug i Release z CubeIDE) razem ze źródłami albo wskaż folder projektu. Rozdzielę funkcje na Twój kod, HAL i biblioteki, pokażę, co zajmuje najwięcej miejsca i cykli, które linie C kosztują najwięcej, i co można poprawić. Build z zakładki Porównanie otworzysz tu przyciskiem „ELF”: wtedy cykle pochodzą z emulatora, a nie z szacunku.</p></div></div>
+    <div class="row elfin"><label class="drop grow" id="drop"><input type="file" id="elfIn" multiple><b>Upuść pliki .elf i źródła .c/.h</b> albo kliknij, żeby wybrać</label>
+      <div class="srcbox"><label class="btn" for="srcDir">Wskaż folder ze źródłami</label><input type="file" id="srcDir" webkitdirectory multiple hidden>
+      <small class="muted">${S.elfSrc.size ? `${S.elfSrc.size} plików źródłowych` : 'Źródła są potrzebne tylko do widoku C'}${R.helper.online ? '. Helper doczyta pliki z dysku sam.' : '.'}</small></div></div>
+    ${E.length ? filesPanel(E, ei) : ''}
+    <div id="elfMain"></div>
+    ${E.length > 1 ? `<div class="panel"><h2>Funkcje: różnice rozmiaru między plikami</h2><p class="sub">Najpierw funkcje, które zmieniły się najbardziej.</p><div class="scroll tall" id="elfF"></div></div>` : ''}
+  </section>`;
+    bindInput(el);
+    if (!E.length) return;
+    bindFiles(el, E);
+    if (E.length > 1) diffTable(U.$('#elfF', el), E);
+    renderMain(U.$('#elfMain', el), E[ei]);
+  };
+
+  function filesPanel(E, ei) {
+    return `<div class="panel"><h2>Pliki</h2><div class="scroll"><table class="tbl"><thead><tr><th>plik</th><th>rdzeń</th><th class="n">.text</th><th class="n">.rodata</th><th class="n">.data</th><th class="n">.bss</th><th class="n">flash</th><th class="n">RAM</th><th>cykle</th><th></th></tr></thead><tbody>${E.map(
+      (e, i) =>
+        `<tr class="${i === ei ? 'sel' : ''}" data-row="${i}"><td><i class="sw" style="background:${SER[i % 8]}"></i>${esc(e.name)}</td><td>${coreCell(e)}</td><td class="n">${U.fmt(e.size.cat.text)}</td><td class="n">${U.fmt(e.size.cat.rodata)}</td><td class="n">${U.fmt(e.size.cat.data)}</td><td class="n">${U.fmt(e.size.cat.bss)}</td><td class="n">${U.fmtB(e.size.flash)}</td><td class="n">${U.fmtB(e.size.ram)}</td><td>${e.run ? '<span class="tag" style="--tc:var(--good)">z emulatora</span>' : '<span class="muted">szacunek</span>'}</td><td>${e.harness && !e.run ? `<button class="lnk" data-prof="${i}">profiluj</button> ` : ''}${e.harness ? `<button class="lnk" data-runelf="${i}">do porównania</button> ` : ''}<button class="lnk" data-rm="${i}">usuń</button></td></tr>`,
+    ).join('')}</tbody></table></div><div id="elfBars"></div></div>`;
+  }
+
+  function coreCell(e) {
+    const d = EA.detectCore(e.elf, S.coreId);
+    const M = CL.Timing.CORES[d.model];
+    return `${esc(d.name || '?')}${d.exact === false && M ? ` <span class="tag" style="--tc:var(--warn)" data-tip="${esc(`Brak modelu ${d.name}: liczę na ${M.name}`)}">≈ ${esc(M.short)}</span>` : ''}${e.elf.attrs.vfpArgs === 1 ? ' <span class="muted">hard-float</span>' : ''}`;
+  }
+
+  function bindInput(el) {
+    const add = async (files) => {
+      let nSrc = 0;
+      for (const f of files) {
+        if (SRC_EXT.test(f.name)) {
+          nSrc += await addSources([f]);
+          continue;
+        }
+        try {
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          const elf = CL.ELF.parseELF(bytes);
+          S.elfs.push({
+            name: f.name,
+            bytes,
+            elf,
+            size: CL.ELF.sizeStats(elf),
+            harness: elf.symbols.some((s) => s.name === 'cl_run_tests' || s.name === 'cl_exit'),
+          });
+          S.ea = S.elfs.length - 1;
+          S.eaFn = null;
+        } catch (err) {
+          U.toast(f.name + ': ' + err.message, 'err');
+        }
+      }
+      if (nSrc) U.toast(`Dodano ${nSrc} ${nSrc === 1 ? 'plik źródłowy' : 'plików źródłowych'}`, 'ok');
+      A.render();
+    };
+    const drop = U.$('#drop', el);
+    drop.addEventListener('dragover', (ev) => {
+      ev.preventDefault();
+      drop.classList.add('over');
+    });
+    drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+    drop.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      drop.classList.remove('over');
+      add([...ev.dataTransfer.files]);
+    });
+    U.$('#elfIn', el).onchange = (ev) => add([...ev.target.files]);
+    U.$('#srcDir', el).onchange = async (ev) => {
+      const n = await addSources([...ev.target.files]);
+      U.toast(n ? `Wczytano ${n} plików źródłowych` : 'W folderze nie ma plików .c/.h', n ? 'ok' : 'err');
+      A.render();
+    };
+  }
+
+  function bindFiles(el, E) {
+    U.$$('tr[data-row]', el).forEach(
+      (tr) =>
+        (tr.onclick = (ev) => {
+          if (ev.target.closest('button')) return;
+          S.ea = +tr.dataset.row;
+          S.eaFn = null;
+          A.render();
+        }),
+    );
+    U.$$('[data-rm]', el).forEach(
+      (b) =>
+        (b.onclick = () => {
+          S.elfs.splice(+b.dataset.rm, 1);
+          S.ea = 0;
+          S.eaFn = null;
+          A.render();
+        }),
+    );
+    U.$$('[data-prof]', el).forEach(
+      (b) =>
+        (b.onclick = () => {
+          const e = E[+b.dataset.prof];
+          try {
+            const run = CL.Machine.run(e.elf, { core: A.coreFor(entryCore(e)), maxIns: 40e6 });
+            if (!run.ok) U.toast('Program nie zakończył się poprawnie: ' + (run.halted.msg || run.halted.kind), 'err');
+            e.run = run;
+          } catch (err) {
+            U.toast(err.message, 'err');
+          }
+          A.render();
+        }),
+    );
+    U.$$('[data-runelf]', el).forEach(
+      (b) =>
+        (b.onclick = async () => {
+          const e = E[+b.dataset.runelf];
+          const cfg = { id: U.hash(e.name).slice(0, 6), label: e.name, opt: '?', lto: false, fpu: 'hard', on: true };
+          const prevV = S.variants;
+          S.variants = [{ id: 'E', name: 'ELF', files: [] }];
+          await A.analyzeBuilds(
+            {
+              builds: [{ variant: 'E', config: cfg.id, ok: true, bytes: e.bytes }],
+              toolchain: { banner: 'ELF z dysku' },
+            },
+            [{ id: 'E' }],
+            [cfg],
+            'elf',
+            false,
+          );
+          S.variants = prevV;
+          A.setTab('porownanie');
+        }),
+    );
+    Ch.bars(
+      U.$('#elfBars', el),
+      E.map((e, i) => ({
+        label: e.name,
+        segs: [
+          { v: e.size.cat.text, color: 'var(--s1)', tip: '.text ' + U.fmtB(e.size.cat.text) },
+          { v: e.size.cat.rodata, color: 'var(--s3)', tip: '.rodata ' + U.fmtB(e.size.cat.rodata) },
+          { v: e.size.cat.data, color: 'var(--s4)', tip: '.data ' + U.fmtB(e.size.cat.data) },
+        ],
+        val: U.fmtB(e.size.flash),
+        sel: i === S.ea,
+      })),
+    );
+  }
+
+  function diffTable(host, E) {
+    const names = new Map();
+    E.forEach((e, i) => {
+      const Aa = analysisOf(e);
+      for (const f of Aa.fns) {
+        const r = names.get(f.name) || { cat: f.cat };
+        r[i] = f.size;
+        names.set(f.name, r);
+      }
+    });
+    const rows = [...names.entries()]
+      .map(([n, r]) => ({ n, r, d: Math.max(...E.map((_, i) => r[i] || 0)) - Math.min(...E.map((_, i) => r[i] || 0)) }))
+      .sort((a, b) => b.d - a.d || a.n.localeCompare(b.n))
+      .slice(0, 200);
+    host.innerHTML = `<table class="tbl"><thead><tr><th>funkcja</th><th>kategoria</th>${E.map((e, i) => `<th class="n"><i class="sw" style="background:${SER[i % 8]}"></i>${i + 1}</th>`).join('')}</tr></thead><tbody>${rows.map((x) => `<tr><td><code>${esc(x.n)}</code></td><td>${catTag(x.r.cat)}</td>${E.map((_, i) => `<td class="n">${x.r[i] != null ? U.fmt(x.r[i]) : '<span class="muted">—</span>'}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+  }
+
+  // =================================================================== analiza wybranego pliku
+  function renderMain(host, e) {
+    let Aa;
+    try {
+      Aa = analysisOf(e);
+    } catch (err) {
+      host.innerHTML = `<div class="callout bad">Analiza nie powiodła się: ${esc(err.message)}</div>`;
+      return;
+    }
+    const hide = new Set(S.elfOpt.hide);
+    const vis = Aa.fns.filter((f) => !hide.has(f.cat));
+    const det = EA.detectCore(e.elf, S.coreId);
+    const auto = e.coreId || det.model;
+    const coreOpts = CL.Timing.CORE_ORDER.map(
+      (id) =>
+        `<option value="${id}"${S.elfOpt.core === id ? ' selected' : ''}>${esc(CL.Timing.CORES[id].name)}</option>`,
+    ).join('');
+    const user = Aa.cats.user;
+    const nSug = Aa.suggestions.length;
+    const cyc = Aa.dynamic
+      ? `<div class="kpi"><span>Cykle (emulator)</span><b>${fmtK(Aa.totDyn)}</b><small>cały przebieg: benchmarki, testy i start</small></div>`
+      : `<div class="kpi"><span>Cykle</span><b>szacunek</b><small>bez uruchamiania: każda funkcja wywołana raz, pętla ${S.elfOpt.iters} iteracji</small></div>`;
+    host.innerHTML = `<div class="panel">
+      <div class="row between"><h2>${esc(e.name)}</h2>
+      <div class="row"><label class="fld">Model rdzenia <select id="eaCore"><option value="">auto: ${esc(CL.Timing.CORES[auto].name)}</option>${coreOpts}</select></label>
+      ${Aa.dynamic ? '' : `<label class="fld" data-tip="Szacunek statyczny: ile razy zakładam, że wykonuje się każda pętla (pętla w pętli: kwadrat).">Pętle <select id="eaIt">${[4, 16, 64, 256].map((n) => `<option${n === S.elfOpt.iters ? ' selected' : ''}>${n}</option>`).join('')}</select></label>`}</div></div>
+      ${coreNote(e, det, Aa)}
+      <div class="kpis">
+        <div class="kpi"><span>Twój kod</span><b>${U.fmtB(user.size)}</b><small>${U.pct(user.size, Aa.text)} kodu funkcji · ${user.n} funkcji</small></div>
+        <div class="kpi"><span>Flash / RAM</span><b>${U.fmtB(e.size.flash)}</b><small>RAM ${U.fmtB(e.size.ram)} · kod funkcji ${U.fmtB(Aa.text)}</small></div>
+        ${cyc}
+        <div class="kpi${nSug ? '' : ''}"><span>Sugestie</span><b>${nSug}</b><small>${nSug ? Aa.suggestions.filter((s) => s.impact === 'duży').length + ' o dużym wpływie' : 'nic do poprawy w regułach'}</small></div>
+      </div>
+      ${linesNote(Aa)}
+      <h3 class="mt">Skład kodu</h3><p class="sub">Kategorię wyznacza ścieżka źródła z informacji debug, a bez niej nazwa funkcji. Kliknij kategorię, żeby ukryć ją w rankingach. Kategorię pliku zmienisz w szczegółach funkcji.</p>
+      ${composition(Aa, hide)}
+    </div>
+    <div class="grid2">
+      <div class="panel"><h2>Największe funkcje</h2><p class="sub">Bajty kodu. Kolor to kategoria.</p><div id="eaBig"></div><div class="more" id="eaBigMore"></div></div>
+      <div class="panel"><h2>${Aa.dynamic ? 'Najwięcej cykli' : 'Najdroższe funkcje (szacunek)'}</h2><p class="sub">${Aa.dynamic ? 'Cykle własne funkcji w całym przebiegu w emulatorze.' : `Cykle jednego wywołania; pętle po ${S.elfOpt.iters} iteracji. Ranking orientacyjny: bez uruchomienia nie wiadomo, jak często funkcja jest wywoływana.`}</p>${Aa.dynamic ? '' : `<label class="ck"><input type="checkbox" id="eaAll"${S.elfOpt.staticAll ? ' checked' : ''}> także biblioteki, HAL i RTOS (tu i w gorących miejscach)</label>`}<div id="eaCyc"></div><div class="more" id="eaCycMore"></div></div>
+    </div>
+    <div class="panel"><h2>Gorące miejsca</h2><p class="sub">${Aa.dynamic ? 'Linie C: cykle własne linii. Pętle: razem z funkcjami, które wywołują (np. programowym double).' : 'Linie C i pętle o największym szacowanym koszcie. Pętle zagnieżdżone ważą więcej.'} Kliknij, żeby zobaczyć kod.</p>
+      <div class="grid2 flat"><div><h3>Linie C</h3><div id="eaLines"></div></div><div><h3>Pętle</h3><div id="eaLoops"></div></div></div></div>
+    <div class="panel"><h2>Sugestie optymalizacji</h2><p class="sub">Reguły czytają kod maszynowy: pętle, wywołania, dzielenia, operacje na stosie, przestoje w modelu potoku i opcje kompilacji zapisane w ELF. ${Aa.dynamic ? 'Wpływ liczony z udziału w cyklach przebiegu.' : 'Bez profilu wpływ jest oceniany po rodzaju problemu.'}</p><div id="eaSug"></div></div>
+    <div class="panel" id="eaFnPanel"></div>`;
+    U.$('#eaCore', host).onchange = (ev) => {
+      S.elfOpt.core = ev.target.value;
+      A.render();
+    };
+    if (U.$('#eaAll', host))
+      U.$('#eaAll', host).onchange = (ev) => {
+        S.elfOpt.staticAll = ev.target.checked;
+        A.render();
+      };
+    if (U.$('#eaIt', host))
+      U.$('#eaIt', host).onchange = (ev) => {
+        S.elfOpt.iters = +ev.target.value;
+        A.render();
+      };
+    U.$$('[data-hidecat]', host).forEach(
+      (b) =>
+        (b.onclick = () => {
+          const id = b.dataset.hidecat;
+          S.elfOpt.hide = hide.has(id) ? S.elfOpt.hide.filter((x) => x !== id) : S.elfOpt.hide.concat(id);
+          A.render();
+        }),
+    );
+    const pick = (name, line) => {
+      S.eaFn = name;
+      S.eaLine = line || 0;
+      renderFn(U.$('#eaFnPanel', host), e, Aa);
+      U.$('#eaFnPanel', host).scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+    const bigAll = vis.slice().sort((a, b) => b.size - a.size);
+    const big = bigAll.slice(0, TOP);
+    const tot = Aa.dynamic ? Aa.totDyn : 0;
+    const hotAll = vis
+      .filter(ranked(Aa))
+      .filter((f) => costOf(Aa, f) > 0)
+      .sort((a, b) => costOf(Aa, b) - costOf(Aa, a));
+    const barRow = (f, v, val, unit) => ({
+      key: f.name,
+      label: f.name,
+      sub: short(f.path || f.objFile),
+      segs: [
+        {
+          v,
+          color: catOf(f.cat).color,
+          tip: `<b>${esc(f.name)}</b><br>${esc(catOf(f.cat).label)}<br>${U.fmt(v)} ${unit}${unit === 'cykli' && tot ? ' (' + U.pct(f.dyn, tot) + ')' : ''}`,
+        },
+      ],
+      val,
+      sel: f.name === S.eaFn,
+    });
+    /** Top 15 with a button under the list that shows all (in a scrolled box) and folds them back. */
+    const ranking = (id, flag, all, row) => {
+      const box = U.$('#' + id, host),
+        more = U.$('#' + id + 'More', host);
+      const draw = () => {
+        const open = !!S.elfOpt[flag];
+        const rows = open ? all : all.slice(0, TOP);
+        box.classList.toggle('barsall', open && all.length > TOP);
+        Ch.bars(box, rows.map(row), { onPick: (k) => pick(k) });
+        if (!rows.length) box.innerHTML = '<p class="muted">Brak danych.</p>';
+        more.innerHTML =
+          all.length > TOP
+            ? `<button class="lnk">${open ? `Zwiń do ${TOP}` : `Pokaż wszystkie (${U.fmt(all.length)})`}</button>`
+            : '';
+        const b = U.$('button', more);
+        if (b)
+          b.onclick = () => {
+            S.elfOpt[flag] = !open;
+            draw();
+            if (open) box.scrollIntoView({ block: 'nearest' });
+          };
+      };
+      draw();
+    };
+    ranking('eaBig', 'bigAll', bigAll, (f) => barRow(f, f.size, U.fmtB(f.size), 'B'));
+    ranking('eaCyc', 'cycAll', hotAll, (f) => barRow(f, costOf(Aa, f), tot ? U.pct(f.dyn, tot) : fmtK(f.est), 'cykli'));
+    hotSpots(host, Aa, hide, pick);
+    sugList(U.$('#eaSug', host), Aa, pick);
+    if (!S.eaFn || !Aa.fns.some((f) => f.name === S.eaFn)) {
+      const first =
+        Aa.fns.filter((f) => f.cat === 'user').sort((a, b) => costOf(Aa, b) - costOf(Aa, a))[0] || big[0] || Aa.fns[0];
+      S.eaFn = first ? first.name : null;
+      S.eaLine = 0;
+    }
+    renderFn(U.$('#eaFnPanel', host), e, Aa);
+  }
+
+  /** One bar per measure (size, cycles): category segments with a 2px gap; the legend doubles as the filter. */
+  function composition(Aa, hide) {
+    const bar = (field, total, title) => {
+      if (!total) return '';
+      const segs = EA.CATS.filter((c) => Aa.cats[c.id][field] > 0)
+        .map((c) => {
+          const v = Aa.cats[c.id][field];
+          return `<i style="flex:${v} 1 0;background:${c.color}" data-tip="<b>${esc(c.label)}</b><br>${field === 'size' ? U.fmtB(v) : U.fmt(v) + ' cykli'} · ${U.pct(v, total)}"></i>`;
+        })
+        .join('');
+      return `<div class="comp"><span class="cl">${title}</span><div class="cb">${segs}</div></div>`;
+    };
+    const rows = EA.CATS.filter((c) => Aa.cats[c.id].n)
+      .map((c) => {
+        const x = Aa.cats[c.id];
+        return `<button class="catchip${hide.has(c.id) ? ' off' : ''}" data-hidecat="${c.id}" aria-pressed="${!hide.has(c.id)}"><i style="background:${c.color}"></i><b>${esc(c.label)}</b><span>${U.fmtB(x.size)} · ${U.pct(x.size, Aa.text)}${Aa.dynamic ? ' · cykle ' + U.pct(x.dyn, Aa.totDyn) : ''} · ${x.n} f.</span></button>`;
+      })
+      .join('');
+    return `${bar('size', Aa.text, 'rozmiar')}${Aa.dynamic ? bar('dyn', Aa.totDyn, 'cykle') : ''}<div class="catchips">${rows}</div>`;
+  }
+
+  /** Without a profile, cycle rankings show only the user's code unless asked: a static estimate of library code
+   *  (e.g. printf internals with nested loops) says nothing about whether it ever runs. */
+  function ranked(Aa) {
+    return (f) => Aa.dynamic || S.elfOpt.staticAll || f.cat === 'user' || f.cat === 'unk';
+  }
+
+  /** Which CPU the ELF was built for and which timing model stands in for it; a core without its own model says so. */
+  function coreNote(e, det, Aa) {
+    const used = Aa.core;
+    const feats = det.feats.length ? ` (${det.feats.map(esc).join(', ')})` : '';
+    const head = det.name ? `Rdzeń z ELF: <b>${esc(det.name)}</b>${feats}.` : esc(det.why) + '.';
+    const lim = det.limits.slice();
+    const U2 = Aa.unsup;
+    const names = (fs) =>
+      fs
+        .slice(0, 3)
+        .map((f) => `<code>${esc(f.name)}</code>`)
+        .join(', ') + (fs.length > 3 ? ' i inne' : '');
+    if (U2.vec)
+      lim.push(
+        `${U.fmt(U2.vec)} instrukcji Helium (MVE) w ${U2.fns.filter((f) => f.vec).length} funkcjach (${names(U2.fns.filter((f) => f.vec))}) liczę po 1 cyklu`,
+      );
+    if (U2.unknown)
+      lim.push(
+        `${U.fmt(U2.unknown)} instrukcji, których dekoder nie zna (${names(U2.fns.filter((f) => f.unknown))}), liczę po 1 cyklu`,
+      );
+    const limTxt = lim.length ? ` Przybliżenia: ${lim.join('; ')}.` : '';
+    if (S.elfOpt.core)
+      return `<p class="sub">${head} Model cykli wybrany ręcznie: <b>${esc(used.name)}</b>.${limTxt}</p>`;
+    if (e.coreId || det.exact)
+      return `<p class="sub">${head} Model cykli: <b>${esc(used.name)}</b>, dokładnie ten rdzeń.${limTxt}</p>`;
+    if (det.exact === null)
+      return `<div class="callout warn">${head} Liczę na modelu <b>${esc(used.name)}</b>: jeśli firmware jest na inny rdzeń, wybierz go w polu „Model rdzenia”.${limTxt}</div>`;
+    return `<div class="callout warn"><b>Rdzeń ${esc(det.name)} nie ma jeszcze własnego modelu w CortexLab.</b> ${head} Cykle liczę na najbliższym modelu: <b>${esc(used.name)}</b>${det.why ? ` (${esc(det.why)})` : ''}.${limTxt} Kolejne rdzenie będą dodawane; do tego czasu traktuj cykle jako przybliżenie, a rozmiary i kategorie jako dokładne.</div>`;
+  }
+
+  /** How to get line info into the ELF: -g changes neither the machine code nor the size of the firmware image. */
+  function gHelp() {
+    return `Dodaj <code>-g</code>: nie zmienia kodu maszynowego ani rozmiaru firmware (.bin/.hex), dopisuje tylko sekcje <code>.debug_*</code> do pliku .elf. CubeIDE: Properties → C/C++ Build → Settings → MCU/MPU GCC Compiler → Debugging → Debug level <code>-g3</code>. CMake z CubeMX: w <code>gcc-arm-none-eabi.cmake</code> zmień <code>set(CMAKE_C_FLAGS_RELEASE "-Os -g0")</code> na <code>"-Os -g3"</code>.`;
+  }
+  function noLines(Aa) {
+    const mine = Aa.fns.filter((f) => f.cat === 'user');
+    const bare = mine.filter((f) => !f.dbg);
+    const files = uniq(bare.map((f) => f.objFile).filter(Boolean));
+    return { mine, bare, files, none: !Aa.lines.length };
+  }
+  function linesNote(Aa) {
+    const n = noLines(Aa);
+    if (!n.mine.length || n.bare.length * 2 < n.mine.length) return '';
+    const list = n.files.length
+      ? ` (${n.files
+          .slice(0, 6)
+          .map((f) => `<code>${esc(f)}</code>`)
+          .join(', ')}${n.files.length > 6 ? ` i ${n.files.length - 6} innych` : ''})`
+      : '';
+    return `<div class="callout warn"><b>${n.none ? 'ELF nie ma informacji o liniach C.' : `Twój kod nie ma informacji o liniach C: ${n.bare.length} z ${n.mine.length} funkcji${list}.`}</b> ${n.none ? '' : 'Linie mają tylko biblioteki dołączone z toolchaina. '}Bez nich nie pokażę kodu C, gorących linii ani numerów linii w sugestiach: zostaje asembler, rozmiary i szacunek cykli funkcji. ${gHelp()}</div>`;
+  }
+
+  function hotSpots(host, Aa, hide, pick) {
+    const lines = Aa.lines
+      .filter((l) => [...l.fns].some((f) => !hide.has(f.cat) && ranked(Aa)(f)))
+      .map((l) => ({ l, c: Aa.dynamic ? l.dyn : l.est }))
+      .filter((x) => x.c > 0)
+      .sort((a, b) => b.c - a.c)
+      .slice(0, 12);
+    const tot = Aa.dynamic ? Aa.totDyn : lines.reduce((a, x) => a + x.c, 0) || 1;
+    const maxL = Math.max(1, ...lines.map((x) => x.c));
+    const e = S.elfs[S.ea];
+    U.$('#eaLines', host).innerHTML = lines.length
+      ? `<div class="hotl">${lines
+          .map(({ l, c }) => {
+            const f = [...l.fns][0];
+            const txt = (srcText(e, l.path) || '').split('\n')[l.line - 1];
+            const whys = Object.entries(l.why).sort((a, b) => b[1] - a[1]);
+            return `<button class="hl" data-fn="${esc(f.name)}" data-line="${l.line}" data-tip="${esc(`<b>${esc(l.path)}:${l.line}</b><br>${U.fmt(c)} cykli · ${l.bytes} B kodu${whys.length ? '<br>przestoje: ' + whys.map(([k, v]) => esc(P.REASON_PL[k] || k) + ' ' + U.fmt(v)).join(', ') : ''}`)}"><span class="hp">${EA.baseFile(l.path)}:${l.line}</span><span class="hcode">${txt ? CL.highlightC(txt.trim()) : `<span class="muted">${esc(f.name)}</span>`}</span><span class="hbar"><i style="width:${((100 * c) / maxL).toFixed(1)}%;background:${catOf(f.cat).color}"></i></span><span class="hv">${Aa.dynamic ? U.pct(c, tot) : fmtK(c)}</span></button>`;
+          })
+          .join('')}</div>`
+      : noLines(Aa).none
+        ? '<div class="callout warn">ELF nie ma informacji o liniach C (zbudowany bez <code>-g</code>).</div>'
+        : `<div class="callout warn">${Aa.dynamic || S.elfOpt.staticAll ? 'Funkcje z tej listy nie mają informacji o liniach C.' : 'Twój kod nie ma informacji o liniach C (zbudowany bez <code>-g</code>). Linie mają tylko biblioteki: zaznacz „także biblioteki…” wyżej, żeby je zobaczyć.'}</div>`;
+    const loops = Aa.loops
+      .filter((L) => !hide.has(L.fn.cat) && ranked(Aa)(L.fn) && L.ins.length > 1)
+      .map((L) => ({ L, c: Aa.dynamic ? L.incl : L.est }))
+      .filter((x) => x.c > 0)
+      .sort((a, b) => b.c - a.c)
+      .slice(0, 10);
+    U.$('#eaLoops', host).innerHTML = loops.length
+      ? `<div class="hotl">${loops
+          .map(({ L, c }) => {
+            const rs = Object.entries((Aa.dynamic && L.why) || L.reasons || {}).sort((a, b) => b[1] - a[1]);
+            return `<button class="hl" data-fn="${esc(L.fn.name)}" data-line="${L.line ? L.line.line : 0}" data-tip="${esc(`<b>${esc(L.fn.name)}</b> @0x${(L.addr >>> 0).toString(16)}<br>${L.ins.length} instrukcji${L.perIter ? ', ' + U.fmt(L.perIter, 1) + ' cykli/iterację (model)' : ''}${L.iters ? '<br>' + U.fmt(L.iters) + ' iteracji w przebiegu' : ''}${Aa.dynamic && L.incl > L.dyn + 0.5 ? '<br>z wywołanymi funkcjami: ' + U.fmt(L.incl) + ' cykli' : ''}`)}"><span class="hp">↺ ${esc(L.line ? EA.baseFile(L.line.file) + ':' + L.line.line : '0x' + (L.addr >>> 0).toString(16))}</span><span class="hcode"><code>${esc(L.fn.name)}</code> ${L.perIter ? `<small>${U.fmt(L.perIter, 1)} cyk./iter.</small>` : ''} ${rs
+              .slice(0, 2)
+              .map(
+                ([k]) =>
+                  `<span class="tag" style="--tc:${P.REASON_COL[k] || 'var(--s7)'}">${esc(P.REASON_PL[k] || k)}</span>`,
+              )
+              .join(
+                ' ',
+              )}</span><span class="hbar"><i style="width:${((100 * c) / Math.max(1, loops[0].c)).toFixed(1)}%;background:${catOf(L.fn.cat).color}"></i></span><span class="hv">${Aa.dynamic ? U.pct(c, Aa.totDyn) : fmtK(c)}</span></button>`;
+          })
+          .join('')}</div>`
+      : '<p class="muted">Nie znalazłem pętli.</p>';
+    U.$$('.hl[data-fn]', host).forEach((b) => (b.onclick = () => pick(b.dataset.fn, +b.dataset.line)));
+  }
+
+  function sugList(host, Aa, pick) {
+    const L = Aa.suggestions;
+    if (!L.length) {
+      host.innerHTML = '<p class="muted">Reguły nie znalazły nic do poprawy.</p>';
+      return;
+    }
+    const cls = { duży: 'sg-hi', średni: 'sg-mid' };
+    const e = S.elfs[S.ea];
+    host.innerHTML = L.map((s, i) => {
+      const txt = s.path && s.line ? (srcText(e, s.path) || '').split('\n')[s.line - 1] : '';
+      return `<article class="sg ${cls[s.impact] || ''}"><header><span class="imp">wpływ: ${esc(s.impact)} · ${esc(s.kind)}</span><h3>${esc(s.title)}</h3>${s.fn ? `<button class="lnk loc" data-sg="${i}">${esc(s.path ? EA.baseFile(s.path) + ':' + s.line : s.fn)}</button>` : ''}</header><div class="why">${s.why}</div>${txt ? `<pre class="sgsrc">${CL.highlightC(txt.trim())}</pre>` : ''}</article>`;
+    }).join('');
+    U.$$('[data-sg]', host).forEach(
+      (b) =>
+        (b.onclick = () => {
+          const s = L[+b.dataset.sg];
+          pick(s.fn, s.line);
+        }),
+    );
+  }
+
+  // =================================================================== funkcja: C, C + asm, asm
+  function renderFn(host, e, Aa) {
+    const f = Aa.fns.find((x) => x.name === S.eaFn);
+    if (!f) {
+      host.innerHTML = '<p class="muted">Wybierz funkcję.</p>';
+      return;
+    }
+    const stats = e.run ? e.run.stats : null;
+    const mode = S.elfOpt.mode;
+    const byLine = new Map(); // path:line → {path, line, ins:[], cost, bytes, why}
+    let fileBytes = new Map();
+    f.list.forEach((ins, i) => {
+      const lf = CL.ELF.lineFor(e.elf, ins.addr);
+      const path = lf ? EA.normPath(lf.file) : '';
+      const k = path + ':' + (lf ? lf.line : 0);
+      let r = byLine.get(k);
+      if (!r) byLine.set(k, (r = { path, line: lf ? lf.line : 0, ins: [], cost: 0, bytes: 0, why: {}, n: 0 }));
+      const st = stats ? stats.get(ins.addr) : null;
+      r.ins.push({ ins, i, st });
+      r.cost += Aa.dynamic ? (st ? st.cyc : 0) : f.w[i];
+      r.bytes += ins.size;
+      if (st) {
+        r.n = Math.max(r.n, st.n);
+        for (const w in st.why) r.why[w] = (r.why[w] || 0) + st.why[w];
+        if (st.br) r.why.branch = (r.why.branch || 0) + st.br;
+      }
+      if (path) fileBytes.set(path, (fileBytes.get(path) || 0) + ins.size);
+    });
+    fileBytes = [...fileBytes.entries()].sort((a, b) => b[1] - a[1]);
+    const main = fileBytes.length ? fileBytes[0][0] : '';
+    const text = srcText(e, main);
+    if (!text && main) fetchSrc(main, () => renderFn(host, e, Aa));
+    const fnCost = costOf(Aa, f);
+    const maxC = Math.max(1, ...[...byLine.values()].map((r) => r.cost));
+    const loopAt = new Set(f.loops.map((L) => L.addr));
+    const fcat = Aa.cats[S.elfOpt.fnCat] && Aa.cats[S.elfOpt.fnCat].n ? S.elfOpt.fnCat : '';
+    const catF = `<option value="">wszystkie (${U.fmt(Aa.fns.length)})</option>${EA.CATS.filter((c) => Aa.cats[c.id].n)
+      .map(
+        (c) =>
+          `<option value="${c.id}"${c.id === fcat ? ' selected' : ''}>${esc(c.label)} (${U.fmt(Aa.cats[c.id].n)})</option>`,
+      )
+      .join('')}`;
+    const catSel = EA.CATS.map(
+      (c) => `<option value="${c.id}"${c.id === f.cat ? ' selected' : ''}>${esc(c.label)}</option>`,
+    ).join('');
+    const scope = f.path ? 'plik ' + EA.baseFile(f.path) : f.objFile ? 'plik ' + f.objFile : 'funkcję';
+    const tot = Aa.dynamic ? Aa.totDyn : 0;
+    const lineless = !byLine.size || [...byLine.values()].every((r) => !r.path);
+    host.innerHTML = `<div class="row between"><h2>Funkcja <code>${esc(f.name)}</code></h2>
+      <div class="row fnpick"><label class="fld">Kategoria <select id="fnCatF">${catF}</select></label>
+      <label class="fld">Szukaj <input id="fnQ" type="search" placeholder="nazwa funkcji" autocomplete="off" value="${esc(S.elfOpt.fnQ || '')}"></label>
+      <label class="fld">Funkcja <select id="fnSel"></select></label>
+      <div class="seg" role="group" aria-label="Widok">${[
+        ['c', 'C'],
+        ['mix', 'C + asm'],
+        ['asm', 'asm'],
+      ]
+        .map(
+          ([k, l]) =>
+            `<button class="${mode === k ? 'on' : ''}" data-mode="${k}" aria-pressed="${mode === k}">${l}</button>`,
+        )
+        .join('')}</div></div></div>
+      <div class="fnmeta">${catTag(f.cat)} <span class="muted" data-tip="${esc(f.why)}">dlaczego?</span>
+        <details class="catfix"><summary>zmień</summary><label class="fld inl">Przenieś ${esc(scope)} do <select id="fnCat">${catSel}</select></label></details>
+        <span>${f.path ? `<code>${esc(short(f.path))}:${f.line}</code>` : f.objFile ? `<code>${esc(f.objFile)}</code>${f.objGuess ? ' <span class="muted" data-tip="Funkcja globalna bez informacji debug: plik ustalony z położenia w pamięci (linker układa funkcje plikami).">(z położenia)</span>' : ''}` : '<span class="muted">bez informacji debug</span>'}</span>
+        <span>${U.fmt(f.size)} B · ${f.nIns} instrukcji</span>
+        <span>${Aa.dynamic ? `${U.fmt(f.dyn)} cykli${tot ? ' (' + U.pct(f.dyn, tot) + ')' : ''}` : `szacunek ${fmtK(f.est)} cykli na wywołanie`}</span>
+        ${f.opt ? `<span class="tag"${f.opt === 'O0' ? ' style="--tc:var(--bad)"' : ''}>-${esc(f.opt)}</span>` : ''}${f.comp ? `<span class="muted">${esc(f.comp)}</span>` : ''}
+        ${f.vec ? `<span class="tag" style="--tc:var(--warn)" data-tip="Instrukcje wektorowe Helium (MVE): model rdzenia ich nie zna i liczy po 1 cyklu.">Helium: ${f.vec} instr. poza modelem</span>` : ''}${f.unknown ? `<span class="tag" style="--tc:var(--warn)" data-tip="Instrukcje, których dekoder nie zna: w asemblerze jako .inst, w szacunku po 1 cyklu.">${f.unknown} nieznanych instr.</span>` : ''}</div>
+      ${
+        f.calls.length
+          ? `<p class="sub">Wywołuje: ${uniq(f.calls.map((c) => c.name).filter(Boolean))
+              .slice(0, 12)
+              .map((n) => `<button class="lnk" data-go-fn="${esc(n)}">${esc(n)}</button>`)
+              .join(', ')}</p>`
+          : ''
+      }
+      ${lineless && mode !== 'asm' ? `<div class="callout warn nolines"><b>Brak kodu C dla <code>${esc(f.name)}</code>:</b> ${noLines(Aa).none ? 'ELF nie ma informacji o liniach' : `${f.objFile ? `plik <code>${esc(f.objFile)}</code> skompilowano` : 'tę funkcję skompilowano'} bez informacji o liniach`} (<code>-g</code>), więc nie wiadomo, z której linii pochodzi każda instrukcja. Poniżej asembler z kosztem instrukcji. ${gHelp()}</div>` : ''}
+      ${!lineless && !text && main && mode !== 'asm' ? `<div class="callout">Brak źródła <code>${esc(main)}</code>. ${R.helper.online ? 'Helper nie znalazł tego pliku na dysku. ' : ''}Wskaż folder ze źródłami albo upuść plik .c, żeby zobaczyć kod C. Poniżej linie z numerami i asemblerem.</div>` : ''}
+      <div class="scroll tall" id="fnBody">${
+        mode === 'asm' || lineless
+          ? asmRows(
+              f.list.map((ins, i) => ({ ins, i, st: stats ? stats.get(ins.addr) : null })),
+              f,
+              Aa,
+              loopAt,
+            )
+          : cRows(e, f, Aa, byLine, main, text, maxC, fnCost, loopAt, mode === 'mix' || !text)
+      }</div>
+      ${loopsHtml(f, Aa)}`;
+    // function list: category filter and name search; the current function stays listed even when filtered out
+    const sel = U.$('#fnSel', host),
+      qIn = U.$('#fnQ', host);
+    const matching = () => {
+      const q = (S.elfOpt.fnQ || '').trim().toLowerCase();
+      return Aa.fns
+        .filter((x) => (!fcat || x.cat === fcat) && (!q || x.name.toLowerCase().includes(q)))
+        .sort((a, b) => a.name.localeCompare(b.name));
+    };
+    const fill = () => {
+      const L = matching();
+      const shown = L.slice(0, 2000);
+      const opt = (x) =>
+        `<option value="${esc(x.name)}"${x === f ? ' selected' : ''}>${esc(x.name)} · ${U.fmtB(x.size)}</option>`;
+      sel.innerHTML =
+        (shown.includes(f)
+          ? ''
+          : opt(f) + `<option disabled>── ${L.length ? `pasuje: ${U.fmt(L.length)}` : 'brak wyników'} ──</option>`) +
+        shown.map(opt).join('') +
+        (L.length > shown.length
+          ? `<option disabled>… i ${U.fmt(L.length - shown.length)} więcej: zawęź wyszukiwanie</option>`
+          : '');
+    };
+    fill();
+    const open = (name) => {
+      S.eaFn = name;
+      S.eaLine = 0;
+      renderFn(host, e, Aa);
+    };
+    sel.onchange = (ev) => open(ev.target.value);
+    U.$('#fnCatF', host).onchange = (ev) => {
+      S.elfOpt.fnCat = ev.target.value;
+      const L = matching();
+      // switching category opens its most expensive function, unless the current one belongs to it
+      if (L.length && !L.includes(f))
+        open(L.slice().sort((a, b) => costOf(Aa, b) - costOf(Aa, a) || b.size - a.size)[0].name);
+      else fill();
+    };
+    qIn.oninput = () => {
+      S.elfOpt.fnQ = qIn.value;
+      fill();
+    };
+    qIn.onkeydown = (ev) => {
+      if (ev.key !== 'Enter') return;
+      const L = matching();
+      if (!L.length) return;
+      const exact = L.find((x) => x.name.toLowerCase() === qIn.value.trim().toLowerCase());
+      open((exact || L[0]).name);
+      const again = U.$('#fnQ', host);
+      if (again) {
+        again.focus();
+        again.setSelectionRange(again.value.length, again.value.length);
+      }
+    };
+    U.$$('[data-mode]', host).forEach(
+      (b) =>
+        (b.onclick = () => {
+          S.elfOpt.mode = b.dataset.mode;
+          renderFn(host, e, Aa);
+        }),
+    );
+    U.$$('[data-go-fn]', host).forEach(
+      (b) =>
+        (b.onclick = () => {
+          if (!Aa.fns.some((x) => x.name === b.dataset.goFn)) return;
+          S.eaFn = b.dataset.goFn;
+          S.eaLine = 0;
+          renderFn(host, e, Aa);
+        }),
+    );
+    U.$('#fnCat', host).onchange = (ev) => {
+      S.elfOpt.overrides = Object.assign({}, S.elfOpt.overrides, { [f.key]: ev.target.value });
+      A.render();
+    };
+    U.$$('.srow[data-toggle]', host).forEach(
+      (r) =>
+        (r.onclick = () => {
+          const nx = r.nextElementSibling;
+          if (nx && nx.classList.contains('sasm')) nx.hidden = !nx.hidden;
+        }),
+    );
+    f.loops.forEach((L, i) => {
+      const d = U.$('#lpd' + i, host);
+      if (d)
+        d.parentElement.addEventListener(
+          'toggle',
+          () => {
+            if (d.dataset.done) return;
+            d.dataset.done = 1;
+            const r = CL.Timing.staticLoop(L.ins, Aa.core, 4);
+            P.diagram(d, r.trace, { rows: 40, elf: e.elf });
+          },
+          { once: true },
+        );
+    });
+    if (S.eaLine) {
+      const row = U.$(`.srow[data-line="${S.eaLine}"]`, host);
+      if (row) {
+        row.classList.add('focus');
+        const box = U.$('#fnBody', host);
+        box.scrollTop = Math.max(0, row.offsetTop - box.offsetTop - 60);
+      }
+    }
+  }
+
+  function costCell(c, maxC, fnCost, Aa, why) {
+    const whys = Object.entries(why || {}).sort((a, b) => b[1] - a[1]);
+    const col = whys.length ? P.REASON_COL[whys[0][0]] || 'var(--s8)' : 'var(--dusk)';
+    return `<span class="sb"><i style="width:${((100 * c) / maxC).toFixed(1)}%;background:${c ? 'var(--rose)' : 'transparent'}"></i>${
+      whys.length
+        ? `<i class="hs" style="width:${(
+            (100 *
+              Math.min(
+                c,
+                whys.reduce((a, x) => a + x[1], 0),
+              )) /
+            maxC
+          ).toFixed(1)}%;background:${col}"></i>`
+        : ''
+    }</span><span class="sc">${c ? (Aa.dynamic ? U.fmt(c) : fmtK(c)) : ''}</span><span class="sp">${c && fnCost ? U.pct(c, fnCost) : ''}</span>`;
+  }
+
+  function cRows(e, f, Aa, byLine, main, text, maxC, fnCost, loopAt, withAsm) {
+    const src = text ? text.split('\n') : null;
+    const mine = [...byLine.values()].filter((r) => r.path === main && r.line > 0);
+    const other = [...byLine.values()].filter((r) => r.path !== main || !r.line);
+    let html = `<div class="srcv"><div class="srow head"><span class="sn">linia</span><span class="st">kod</span><span class="sbt">bajty</span><span class="sb">${Aa.dynamic ? 'cykle' : 'szacunek'}</span><span class="sc"></span><span class="sp">%</span></div>`;
+    if (mine.length) {
+      const lines = mine.map((r) => r.line);
+      let lo = Math.min(...lines),
+        hi = Math.max(...lines);
+      // include the signature above the first line with code
+      if (src) {
+        for (let k = lo - 1, g = 0; k >= 1 && g < 6; k--, g++) {
+          if (/^\s*($|}|\/\/|\/\*|\*|#)/.test(src[k - 1])) break;
+          lo = k;
+        }
+        while (hi < src.length && hi - Math.max(...lines) < 2 && /^\s*}\s*$/.test(src[hi] || '')) hi++;
+      }
+      const byNo = new Map(mine.map((r) => [r.line, r]));
+      const dense = hi - lo > 400 || !src;
+      for (let ln = lo; ln <= hi; ln++) {
+        const r = byNo.get(ln);
+        if (dense && !r) continue;
+        html += srcRow(ln, src ? src[ln - 1] || '' : '', r, maxC, fnCost, Aa, loopAt, withAsm, f);
+      }
+    }
+    if (other.length) {
+      html += `<div class="srow sep"><span class="sn"></span><span class="st">Kod wstawiony z innych plików (inline) albo bez numeru linii</span></div>`;
+      for (const r of other.sort((a, b) => b.cost - a.cost)) {
+        const t = srcText(e, r.path);
+        const line = t && r.line ? t.split('\n')[r.line - 1] || '' : '';
+        html += srcRow(
+          r.line,
+          line,
+          r,
+          maxC,
+          fnCost,
+          Aa,
+          loopAt,
+          withAsm,
+          f,
+          r.path ? EA.baseFile(r.path) + ':' + r.line : '?',
+        );
+      }
+    }
+    return html + '</div>';
+  }
+
+  function srcRow(ln, code, r, maxC, fnCost, Aa, loopAt, withAsm, f, label) {
+    const has = r && r.ins.length;
+    const loop = has && r.ins.some((x) => loopAt.has(x.ins.addr));
+    const asm = has ? asmRows(r.ins, f, Aa, loopAt, true) : '';
+    return `<div class="srow${has ? '' : ' cold'}${loop ? ' loop' : ''}"${has ? ` data-toggle="1" title="Kliknij, żeby ${withAsm ? 'zwinąć' : 'rozwinąć'} asembler"` : ''} data-line="${ln}"><span class="sn">${esc(label || String(ln))}</span><span class="st">${code ? CL.highlightC(code) : ''}</span><span class="sbt">${has ? r.bytes : ''}</span>${has ? costCell(r.cost, maxC, fnCost, Aa, r.why) : '<span class="sb"></span><span class="sc"></span><span class="sp"></span>'}</div>${has ? `<div class="sasm"${withAsm ? '' : ' hidden'}>${asm}</div>` : ''}`;
+  }
+
+  function asmRows(items, f, Aa, loopAt, nested) {
+    const max = Math.max(1, ...items.map((x) => (Aa.dynamic ? (x.st ? x.st.cyc : 0) : f.w[x.i])));
+    return `<div class="heat${nested ? ' nested' : ''}">${items
+      .map(({ ins, i, st }) => {
+        const c = Aa.dynamic ? (st ? st.cyc : 0) : f.w[i];
+        const whys = st ? Object.entries(st.why).sort((a, b) => b[1] - a[1]) : [];
+        const tip = `<b>${esc(CL.Thumb.insText(ins))}</b><br>${Aa.dynamic ? `wykonań: ${U.fmt(st ? st.n : 0)}, cykli: ${U.fmt(c)}${whys.length ? '<br>przestoje: ' + whys.map(([k, v]) => esc(P.REASON_PL[k] || k) + ' ' + U.fmt(v)).join(', ') : ''}` : `${U.fmt(f.cost[i], 1)} cykli na wykonanie, waga w szacunku ${fmtK(c)}`}`;
+        const call = (ins.br === 'bl' || ins.br === 'b') && ins.target >= 0 && Aa.byAddr.get(ins.target);
+        return `<div class="hrow${Aa.dynamic && !(st && st.n) ? ' cold' : ''}${loopAt.has(ins.addr) ? ' loop' : ''}" data-tip="${esc(tip)}"><span class="ha">${(ins.addr >>> 0).toString(16)}</span><span class="hi">${esc(CL.Thumb.insText(ins))}${call ? ` <span class="muted">→ ${esc(call.name)}</span>` : ''}</span><span class="hn">${Aa.dynamic && st && st.n ? U.fmt(st.n) + '×' : ''}</span><span class="hb"><i style="width:${((100 * c) / max).toFixed(1)}%"></i>${whys.length ? `<i class="hs" style="width:${((100 * (st.stall + st.br)) / max).toFixed(1)}%;background:${P.REASON_COL[whys[0][0]] || 'var(--s8)'}"></i>` : ''}</span><span class="hc">${c ? (Aa.dynamic ? U.fmt(c) : U.fmt(c, c < 10 ? 1 : 0)) : ''}</span></div>`;
+      })
+      .join('')}</div>`;
+  }
+
+  function loopsHtml(f, Aa) {
+    if (!f.loops.length) return '';
+    return `<h3 class="mt">Pętle w funkcji (${f.loops.length})</h3><p class="sub">Model potoku dla 4 kolejnych iteracji: skok wstecz wykonany, pozostałe skoki nie. Rozwiń, żeby zobaczyć diagram.</p>${f.loops
+      .map((L, i) => {
+        const rs = Object.entries(L.reasons || {});
+        return `<details class="loopres"><summary><b>Pętla @0x${(L.addr >>> 0).toString(16)}</b>${L.line ? ` · ${esc(EA.baseFile(L.line.file))}:${L.line.line}` : ''}: ${L.ins.length} instr.${L.perIter ? `, <b>${U.fmt(L.perIter, 1)} cykli/iterację</b>` : ''}${L.iters ? `, ${U.fmt(L.iters)} iteracji w przebiegu` : ''}${L.depth > 1 ? `, zagnieżdżenie ${L.depth}` : ''} ${rs
+          .map(
+            ([k, v]) =>
+              `<span class="tag" style="--tc:${P.REASON_COL[k] || 'var(--s7)'}">${esc(P.REASON_PL[k] || k)} ${U.fmt(v / 4, 1)}/iter</span>`,
+          )
+          .join(' ')}</summary><div class="scroll" id="lpd${i}"></div></details>`;
+      })
+      .join('')}`;
+  }
+
+  function uniq(a) {
+    return [...new Set(a)];
+  }
+
+  // =================================================================== z zakładki Porównanie
+  /** Opens a build from the comparison in the ELF tab, with the emulator profile and the variant's sources. */
+  A.openElf = (key) => {
+    const m = M(key);
+    if (!m || !m.b.bytes) return;
+    const name = `${m.v.id} · ${m.c.label}`;
+    let i = S.elfs.findIndex((e) => e.fromKey === key && e.stamp === S.results.stamp);
+    if (i < 0) {
+      const src = new Map();
+      for (const f of m.v.files || []) src.set(f.name, f.code);
+      if (S.results.tests) src.set('testy.c', S.results.tests);
+      const elf = m.b.elf || CL.ELF.parseELF(m.b.bytes);
+      S.elfs.push({
+        name,
+        bytes: m.b.bytes,
+        elf,
+        size: m.b.size || CL.ELF.sizeStats(elf),
+        harness: true,
+        run: m.run,
+        coreId: m.core.id,
+        src,
+        fromKey: key,
+        stamp: S.results.stamp,
+      });
+      i = S.elfs.length - 1;
+    }
+    S.ea = i;
+    S.eaFn = null;
+    A.setTab('elf');
+  };
+})(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

@@ -101,11 +101,13 @@
     })();
     const funcs = scan.flatMap((x) => x.s.funcs.filter((fn) => !fn.isStatic && fn.name !== 'main'));
     const call = (S.bench.calls || [])[0] || null;
+    const pristine = A.isPristine();
     el.innerHTML = `
   <section class="band ws">
+    ${CL.Projects ? CL.Projects.barHtml() : ''}
     <div class="ws-head">
-      <div><h1>${esc(ex && S.variants.length && sameAsExample() ? ex.title : 'Twój kod')}</h1>
-      <p class="lede">${esc(ex && sameAsExample() ? ex.blurb : 'Wklej funkcję albo kilka, dodaj warianty i uruchom porównanie konfiguracji kompilatora.')}</p></div>
+      <div><h1>${esc(ex && pristine ? ex.title : CL.Projects ? CL.Projects.name() : 'Twój kod')}</h1>
+      <p class="lede">${ex && pristine ? esc(ex.blurb) : `${ex ? `Na bazie przykładu „${esc(ex.title)}”. ` : ''}Wklej funkcję albo kilka, zaimportuj pliki .c/.h (przycisk „importuj” albo przeciągnij je na edytor), dodaj warianty i uruchom porównanie konfiguracji kompilatora.`}</p></div>
       <label class="fld expick">Przykład <select id="exSel">${EX.list.map((e) => `<option value="${e.id}"${e.id === S.exId ? ' selected' : ''}>${esc(e.title)}</option>`).join('')}<option value="__empty">Pusty — wklej własny kod</option></select></label>
     </div>
     <div class="ws-grid">
@@ -114,7 +116,8 @@
           <button class="vt add" id="addVar" title="Nowy wariant (kopia aktywnego)">+ wariant</button>
           <label class="vcore" data-tip="Domyślnie wariant kompiluje się dla rdzeni z zaznaczonych konfiguracji. Możesz go przypiąć do jednego rdzenia, np. A na M4F, a B na M0 z tymi samymi flagami.">Rdzeń wariantu ${esc(vv.id)} <select id="vCore"><option value="">wg konfiguracji</option>${CL.Timing.CORE_ORDER.map((id) => `<option value="${id}"${vv.core === id ? ' selected' : ''}>${esc(CL.Timing.CORES[id].name)}</option>`).join('')}</select></label></div>
         <div class="ftabs">${vv.files.map((f, i) => `<button class="ft${S.fileMode === 'code' && i === S.af ? ' on' : ''}" data-f="${i}">${esc(f.name)}${vv.files.length > 1 ? `<span class="x" data-fdel="${i}" aria-label="Usuń plik">×</span>` : ''}</button>`).join('')}
-          <button class="ft add" id="addFile">+ plik</button><span class="sp"></span>
+          <button class="ft add" id="addFile">+ plik</button><button class="ft add" id="impFile" data-tip="Pliki .c/.h z dysku. Możesz je też przeciągnąć na edytor.">importuj</button><button class="ft add" id="impDirB" data-tip="Wszystkie pliki .c/.h z folderu (bez Debug/, Release/, build/)">folder</button><span class="sp"></span>
+          <input type="file" id="impIn" multiple accept=".c,.h,.cpp,.cc,.hpp,.hh,.inc,.json" hidden><input type="file" id="impDir" webkitdirectory multiple hidden>
           <button class="ft${S.fileMode === 'tests' ? ' on' : ''}" data-mode="tests">testy.c</button>
           <button class="ft${S.fileMode === 'harness' ? ' on' : ''}" data-mode="harness">harness</button></div>
         <div id="ed"></div>
@@ -127,7 +130,8 @@
           <label class="fld sm">N <input id="nIn" type="number" min="1" max="65536" value="${S.bench.N}"></label>
           <label class="fld sm" data-tip="1 = jeden pomiar. Więcej: pierwszy przebieg mierzy zimny potok i cache, kolejne rozgrzane. Dane wejściowe są przywracane przed każdym przebiegiem.">Powtórzenia <input id="repIn" type="number" min="1" max="20" value="${S.bench.reps || 1}"></label></div>
           <div id="params">${paramsHtml(call)}</div>
-          <p class="note">Dane wejściowe są generowane deterministycznie i takie same dla każdego wariantu i konfiguracji. Wyjścia (zwracana wartość i bufory out) są porównywane w zakładce Testy.</p>
+          ${call ? `<label class="ck opq" data-tip="Domyślnie harness woła funkcję ze stałymi (np. n = ${S.bench.N}) i osobnymi tablicami globalnymi. Z -flto kompilator wstawia wtedy funkcję do main i optymalizuje ją pod te stałe, czego w prawdziwym programie zwykle nie zrobi. Zaznaczone: argumenty przechodzą przez zmienne volatile, jak wywołanie z innego modułu w czasie działania."><input type="checkbox" id="opqIn"${S.bench.opaque ? ' checked' : ''}> argumenty nieznane kompilatorowi (jak wywołanie z innego modułu)</label>` : ''}
+          <p class="note">Dane wejściowe są generowane deterministycznie i takie same dla każdego wariantu i konfiguracji. Wyjścia (zwracana wartość i bufory out) są porównywane między wszystkimi buildami w zakładce Wyjścia, także bez testów.</p>
         </div>
         <div class="panel">
           <h3>Rdzenie</h3>
@@ -175,31 +179,41 @@
     renderEdFoot(vv);
     A.renderRunbar();
     // events
-    U.$('#exSel', el).onchange = (e) => {
+    U.$('#exSel', el).onchange = async (e) => {
       const id = e.target.value;
-      if (id === '__empty') {
-        S.variants = [
-          {
-            id: 'A',
-            name: 'Mój kod',
-            files: [
-              {
-                name: 'kod.c',
-                code: '#include <stdint.h>\n\n/* Wklej tutaj swoją funkcję */\nfloat suma(const float *x, int n)\n{\n    float s = 0.0f;\n    for (int i = 0; i < n; i++) s += x[i];\n    return s;\n}\n',
-              },
-            ],
-          },
-        ];
-        S.tests = 'TEST(przyklad)\n{\n    float x[3] = { 1, 2, 3 };\n    EXPECT_NEAR(suma(x, 3), 6.0f, 1e-6f);\n}\n';
-        S.exId = '__empty';
-        S.bench = { N: 256, seed: 1, calls: [] };
-        S.av = 0;
-        S.af = 0;
-        autoBench();
-      } else A.loadExample(id, true);
-      A.persist();
+      const title = id === '__empty' ? 'Pusty projekt' : EX.byId(id).title;
+      const load = () => (id === '__empty' ? A.loadEmpty() : A.loadExample(id, true));
+      // zmieniony kod nie znika: przykład otwiera się wtedy domyślnie w nowym projekcie
+      if (!(await CL.Projects.replaceCode(title, load))) {
+        e.target.value = S.exId;
+        return;
+      }
       A.render();
       if (CL.DEMO && CL.DEMO.examples[id]) A.runAll({ demo: !R.helper.online });
+    };
+    if (CL.Projects) CL.Projects.bindBar(el);
+    const impIn = U.$('#impIn', el),
+      impDir = U.$('#impDir', el);
+    U.$('#impFile', el).onclick = () => impIn.click();
+    U.$('#impDirB', el).onclick = () => impDir.click();
+    impIn.onchange = impDir.onchange = (e) => {
+      const fs = e.target.files;
+      if (fs && fs.length) CL.Projects.importFiles([...fs]);
+      e.target.value = '';
+    };
+    const pane = U.$('.edpane', el);
+    pane.ondragover = (e) => {
+      if (![...(e.dataTransfer.types || [])].includes('Files')) return;
+      e.preventDefault();
+      pane.classList.add('drop');
+    };
+    pane.ondragleave = (e) => {
+      if (!pane.contains(e.relatedTarget)) pane.classList.remove('drop');
+    };
+    pane.ondrop = (e) => {
+      e.preventDefault();
+      pane.classList.remove('drop');
+      if (e.dataTransfer.files.length) CL.Projects.importFiles([...e.dataTransfer.files]);
     };
     U.$$('.vt[data-v]', el).forEach(
       (b) =>
@@ -308,6 +322,13 @@
         A.render();
       }
     };
+    if (U.$('#opqIn', el))
+      U.$('#opqIn', el).onchange = (e) => {
+        if (e.target.checked) S.bench.opaque = true;
+        else delete S.bench.opaque;
+        save();
+        A.render();
+      };
     U.$('#nIn', el).onchange = (e) => {
       S.bench.N = Math.max(1, Math.min(65536, +e.target.value || 256));
       save();
@@ -396,24 +417,10 @@
         }),
     );
   };
-  function sameAsExample() {
-    return !!EX.byId(S.exId);
-  }
   function nextVarId() {
     const used = new Set(S.variants.map((v) => v.id));
     for (const c of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') if (!used.has(c)) return c;
     return 'V' + S.variants.length;
-  }
-  function autoBench() {
-    const vv = S.variants[0];
-    for (const f of vv.files) {
-      const s = CL.C.scanTop(f.code);
-      const fn = s.funcs.find((x) => !x.isStatic && x.name !== 'main');
-      if (fn) {
-        S.bench.calls = [H.guessSpec(fn)];
-        return;
-      }
-    }
   }
   function paramsHtml(call) {
     if (!call)
@@ -511,6 +518,7 @@
     return `<div class="panel mini"><h3>Ostatni wynik ${S.results.demo ? '<span class="tag">demo</span>' : ''}</h3>
     <p class="big">${esc(M(best[0]).label)}<br><b>${U.fmt(M(best[0]).cyc)}</b> cykli <span class="muted">· ${U.fmtUs(M(best[0]).cyc, M(best[0]).mhz)} @ ${M(best[0]).mhz} MHz</span></p>
     <p class="muted">${U.fmt(slow.cyc / M(best[0]).cyc, 1)}× szybciej niż najwolniejszy (${esc(slow.label)})</p>
+    ${outLine()}
     <div class="bars mini">${top
       .map((k) => {
         const m = M(k);
@@ -518,6 +526,14 @@
       })
       .join('')}</div>
     <button class="lnk" data-go="porownanie">Pełne porównanie: czas, rozmiar, przestoje →</button></div>`;
+  }
+
+  function outLine() {
+    const c = CL.Outputs && CL.Outputs.summary();
+    if (!c) return '';
+    const h = CL.Outputs.headline(c, keysOk().length);
+    const ico = h.level === 2 ? '✗' : h.level === 1 ? '!' : '✓';
+    return `<p class="outline l${h.level}"><b aria-hidden="true">${ico}</b> Wyjścia: ${esc(h.text.charAt(0).toLowerCase() + h.text.slice(1))}. <button class="lnk" data-go="wyjscia">Wyjścia →</button></p>`;
   }
 
   // tryby potoku: bez potoku / zimny / rozgrzany / ideał
@@ -546,14 +562,16 @@
           p.ideal,
           sel.core.dual
             ? 'pełne parowanie dual-issue, zero przestojów i kar za skoki'
-            : 'każda instrukcja w swoim minimalnym czasie, zero przestojów i kar za skoki',
+            : sel.core.m55
+              ? 'pary instrukcji 16-bitowych i nakładanie taktów Helium, zero przestojów i kar za skoki'
+              : 'każda instrukcja w swoim minimalnym czasie, zero przestojów i kar za skoki',
         ],
       ];
     const mx = Math.max(...bars.map((x) => x[1] || 0)) || 1;
     const rows = ms.filter((m) => m.bench && m.bench.pipe).slice(0, 40);
     return `<div class="grid2"><div class="panel"><h2>Tryby potoku: ${esc(sel.label)}</h2><p class="sub">Ten sam kod liczony czterema sposobami. Różnica między „bez potoku” a „rozgrzanym” to zysk z potoku; między „rozgrzanym” a „ideałem” to zapas do odzyskania (przestoje, skoki, pamięć).</p>
     <div class="bars">${bars.map(([l, v, d], i) => `<div class="br" title="${esc(d)}"><div class="bl">${esc(l)}</div><div class="bt"><i style="width:${v != null ? ((100 * v) / mx).toFixed(1) : 0}%;background:${['var(--s8)', 'var(--s2)', 'var(--s3)', 'var(--s7)'][i]}"></i></div><div class="bv">${v != null ? U.fmtCyc(v) : '—'}</div></div>`).join('')}</div>
-    <div class="kpis sm"><div class="kpi"><span>Wykorzystanie potoku</span><b>${U.fmt(100 * p.util, 0)}%</b><small>ideał / rzeczywistość</small></div><div class="kpi"><span>CPI</span><b>${U.fmt(p.cpi, 2)}</b><small>cykli na instrukcję${sel.core.dual ? ' (M7: &lt;1 = dual-issue)' : ''}</small></div><div class="kpi"><span>Zysk z potoku</span><b>×${U.fmt(p.speedup, 2)}</b><small>bez potoku / z potokiem</small></div></div></div>
+    <div class="kpis sm"><div class="kpi"><span>Wykorzystanie potoku</span><b>${U.fmt(100 * p.util, 0)}%</b><small>ideał / rzeczywistość</small></div><div class="kpi"><span>CPI</span><b>${U.fmt(p.cpi, 2)}</b><small>cykli na instrukcję${sel.core.dual ? ' (M7: &lt;1 = dual-issue)' : sel.core.m55 ? ' (M55: &lt;1 = pary 16-bit)' : ''}</small></div><div class="kpi"><span>Zysk z potoku</span><b>×${U.fmt(p.speedup, 2)}</b><small>bez potoku / z potokiem</small></div></div></div>
     <div class="panel"><h2>Tryby potoku we wszystkich buildach</h2><div class="scroll"><table class="tbl"><thead><tr><th>build</th><th class="n">bez potoku</th><th class="n">zimny</th><th class="n">rozgrzany</th><th class="n">ideał</th><th class="n">wykorzyst.</th><th class="n">CPI</th></tr></thead><tbody>
     ${rows
       .map((m) => {
@@ -570,6 +588,42 @@
     const mx = Math.max(...best.map((m) => m.cyc / m.mhz));
     return `<div class="panel"><h2>Porównanie rdzeni (najlepszy build każdego rdzenia)</h2><p class="sub">Czas w µs przy typowym taktowaniu rodziny STM32 (zmienisz je w Ustawieniach). Cykle mówią o architekturze, µs o tym, co dostaniesz na płytce.</p>
     <div class="bars">${best.map((m) => `<div class="br" data-pick="${esc(m.key)}"><div class="bl">${esc(m.core.short)} · ${esc(m.c.label.replace(m.core.short + ' ', ''))}</div><div class="bt"><i style="width:${((100 * (m.cyc / m.mhz)) / mx).toFixed(1)}%;background:${SER[CL.Timing.CORE_ORDER.indexOf(m.core.id) % 8]}"></i></div><div class="bv">${U.fmtUs(m.cyc, m.mhz)} <small class="muted">${U.fmtCyc(m.cyc)} cyk.</small></div></div>`).join('')}</div></div>`;
+  }
+
+  /** -flto mocno zmienia czas: wyjaśnij, skąd to się bierze w harnessie (stałe argumenty po wstawieniu do main). */
+  function ltoNote(ms) {
+    const pairs = [];
+    for (const m of ms.filter((x) => x.c.lto)) {
+      const nl = ms.find(
+        (x) =>
+          x.v.id === m.v.id &&
+          !x.c.lto &&
+          x.c.opt === m.c.opt &&
+          x.c.fpu === m.c.fpu &&
+          (x.c.core || 'm4') === (m.c.core || 'm4') &&
+          (x.c.flags || '') === (m.c.flags || ''),
+      );
+      if (!nl) continue;
+      const fn = m.bench.name;
+      const inlined = !m.b.size.funcs.some((f) => f.base === fn) && nl.b.size.funcs.some((f) => f.base === fn);
+      pairs.push({ m, nl, r: nl.cyc / m.cyc, fn, inlined });
+    }
+    const big = pairs
+      .filter((p) => p.r >= 1.3 || p.r <= 0.77)
+      .sort((a, b) => Math.abs(Math.log(b.r)) - Math.abs(Math.log(a.r)));
+    if (!big.length) return '';
+    const p = big[0];
+    const opq = S.results.opaque;
+    const sp = p.r >= 1 ? `×${U.fmt(p.r, 2)} szybciej` : `${U.fmt(1 / p.r, 2)}× wolniej`;
+    return `<div class="callout"><b>-flto: ${esc(sp)} (${esc(p.m.label)} vs bez LTO).</b> ${
+      p.inlined
+        ? `W buildzie z LTO funkcji <code>${esc(p.fn)}</code> nie ma jako osobnego symbolu: kompilator wstawił ją do <code>main</code> z harnessu. `
+        : ''
+    }${
+      opq
+        ? 'Harness przekazuje argumenty przez zmienne volatile, więc ta różnica nie wynika ze znajomości stałych argumentów, tylko z decyzji LTO o wstawianiu, rozwijaniu pętli i układzie kodu.'
+        : `Harness woła funkcję ze stałymi argumentami i osobnymi tablicami globalnymi, a LTO widzi oba pliki naraz: zna np. długość pętli i wie, że tablice się nie nakładają, więc może rozwinąć albo zwektoryzować pętlę${p.r < 1 ? ' (albo podjąć gorszą decyzję o wstawianiu i rozwijaniu)' : ''}. W prawdziwym programie argumenty zwykle przychodzą w czasie działania i takiego zysku nie będzie. Zaznacz w zakładce <button class="lnk" data-go="kod">Kod</button> „argumenty nieznane kompilatorowi”, żeby zmierzyć wariant bez tej wiedzy.`
+    } Wyjścia z LTO i bez są porównywane w zakładce <button class="lnk" data-go="wyjscia">Wyjścia</button>.</div>`;
   }
 
   // =================================================================== PORÓWNANIE
@@ -624,8 +678,11 @@
       <div class="kpi"><span>Najmniejszy flash</span><b>${U.fmtB(small.flash)}</b><small>${esc(small.label)}</small></div>
       <div class="kpi"><span>-flto vs bez LTO</span><b>${ltoPairs.length ? '×' + U.fmt(geo(ltoPairs), 2) : '–'}</b><small>${ltoPairs.length ? 'średnie przyspieszenie (geom.)' : 'brak par do porównania'}</small></div>
       <div class="kpi"><span>soft-float vs FPU</span><b>${softPairs.length ? U.fmt(geo(softPairs), 1) + '× wolniej' : '–'}</b><small>${softPairs.length ? (S.results.toolchain && S.results.toolchain.kind === 'clang' ? 'clang: uproszczony soft-float CortexLab, nie libgcc' : 'ten sam kod bez sprzętowego FPU') : 'dodaj konfigurację soft-float'}</small></div>
-      <div class="kpi${tp < tt ? ' bad' : ''}"><span>Testy</span><b>${tt ? tp + '/' + tt : '–'}</b><small>${!tt ? 'brak testów (dodaj w testy.c)' : tp < tt ? '<button class="lnk" data-go="testy">są błędy w niektórych buildach →</button>' : 'wszystkie przechodzą'}</small></div>
+      ${CL.Outputs ? CL.Outputs.kpiHtml() : ''}
+      <div class="kpi${tp < tt ? ' bad' : ''}"><span>Testy</span><b>${tt ? tp + '/' + tt : '–'}</b><small>${!tt ? 'brak testów (wyjścia i tak są porównywane)' : tp < tt ? '<button class="lnk" data-go="testy">są błędy w niektórych buildach →</button>' : 'wszystkie przechodzą'}</small></div>
     </div>
+    ${CL.Outputs ? CL.Outputs.alertHtml() : ''}
+    ${ltoNote(ms)}
     <div class="grid2 hero">
       <div class="panel"><h2>Czas kontra rozmiar flash</h2><p class="sub">Każdy punkt to jeden build. Linia łączy buildy, których nie da się poprawić w jednym wymiarze bez straty w drugim (front Pareto). Kliknij punkt, żeby go wybrać.</p>
         <div class="fig" id="sc"></div>${Ch.legend(S.results.variants.map((v, i) => ({ color: SER[i % 8], label: v.id + ' — ' + v.name })))}</div>
@@ -657,7 +714,7 @@
         if (!m.ok)
           return `<tr class="fail"><td>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td colspan="10">${esc(m.b.error || 'błąd')} <button class="lnk" data-log="${esc(k)}">pokaż log</button></td></tr>`;
         const d = base && base.cyc ? m.cyc / base.cyc : null;
-        return `<tr class="${k === S.sel ? 'sel' : ''}" data-row="${esc(k)}"><td><i class="sw" style="background:${SER[vIndex(m.v.id) % 8]}"></i>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td class="n">${U.fmt(m.cyc)}</td><td class="n">${U.fmtUs(m.cyc, m.mhz)}</td><td class="n ${d && d < 0.98 ? 'good' : d > 1.02 ? 'badt' : ''}">${d ? (d < 1 ? '×' + U.fmt(1 / d, 2) + ' ↑' : U.fmt(d, 2) + '× ↓') : ''}</td><td class="n">${U.fmt(m.ins)}</td><td class="n">${U.fmt(m.ins / m.cyc, 2)}</td><td class="n">${U.pct(m.stall, m.cyc)}</td><td class="n">${U.fmtB(m.flash)}</td><td class="n">${U.fmtB(m.ram)}</td><td class="n ${m.tPass < m.tTot ? 'badt' : ''}">${m.tPass}/${m.tTot}</td><td><button class="lnk" data-pipe="${esc(k)}">potok</button> <button class="lnk" data-log="${esc(k)}">log</button></td></tr>`;
+        return `<tr class="${k === S.sel ? 'sel' : ''}" data-row="${esc(k)}"><td><i class="sw" style="background:${SER[vIndex(m.v.id) % 8]}"></i>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td class="n">${U.fmt(m.cyc)}</td><td class="n">${U.fmtUs(m.cyc, m.mhz)}</td><td class="n ${d && d < 0.98 ? 'good' : d > 1.02 ? 'badt' : ''}">${d ? (d < 1 ? '×' + U.fmt(1 / d, 2) + ' ↑' : U.fmt(d, 2) + '× ↓') : ''}</td><td class="n">${U.fmt(m.ins)}</td><td class="n">${U.fmt(m.ins / m.cyc, 2)}</td><td class="n">${U.pct(m.stall, m.cyc)}</td><td class="n">${U.fmtB(m.flash)}</td><td class="n">${U.fmtB(m.ram)}</td><td class="n ${m.tPass < m.tTot ? 'badt' : ''}">${m.tPass}/${m.tTot}</td><td><button class="lnk" data-pipe="${esc(k)}">potok</button> <button class="lnk" data-elf="${esc(k)}" title="Analiza ELF: kod C z kosztem linii, gorące miejsca i sugestie">ELF</button> <button class="lnk" data-log="${esc(k)}">log</button></td></tr>`;
       })
       .join('')}
     </tbody></table></div></div>
@@ -806,6 +863,7 @@
           A.render();
         }),
     );
+    U.$$('[data-elf]', el).forEach((b) => (b.onclick = () => A.openElf(b.dataset.elf)));
     U.$$('[data-pipe]', el).forEach(
       (b) =>
         (b.onclick = () => {
@@ -930,7 +988,7 @@
       });
     sources['testy.c'] = S.results.tests;
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>Potok: ${esc(m.label)}</h1><p class="lede">${m.core.dual ? 'Model Cortex-M7: 6 etapów, dual-issue (instrukcje w parze oznaczone ∥), predykcja skoków.' : 'Model in-order ' + esc(m.core.name) + ' (' + m.core.stages + ' etapy).'} Najedź na komórkę, żeby zobaczyć, czemu instrukcja czekała.</p></div>
+    <div class="head2"><div><h1>Potok: ${esc(m.label)}</h1><p class="lede">${m.core.dual ? 'Model Cortex-M7: 6 etapów, dual-issue (instrukcje w parze oznaczone ∥), predykcja skoków.' : m.core.m55 ? 'Model Cortex-M55: 4 etapy, pary instrukcji 16-bitowych (∥), Helium w taktach po 64 bity (wektor 128-bit = 2 takty), nakładanie się instrukcji wektorowych z różnych potoków, pętle LE/LETP bez kary po pierwszej iteracji.' : 'Model in-order ' + esc(m.core.name) + ' (' + m.core.stages + ' etapy).'} Najedź na komórkę, żeby zobaczyć, czemu instrukcja czekała.</p></div>
     <div class="row"><label class="fld">Build <select id="pkSel">${ks.map((k) => `<option value="${esc(k)}"${k === S.pipe.key ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label>
     ${benches.length > 1 ? `<label class="fld">Benchmark <select id="pbSel">${benches.map((x, i) => `<option value="${i}"${i === S.pipe.bench ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>` : ''}</div></div>
     <div class="kpis">
@@ -947,7 +1005,7 @@
     <div class="panel"><div class="row between"><h2>Diagram potoku: instrukcje ${S.pipe.start + 1}–${Math.min(tr.length, S.pipe.start + 40)} z ${tr.length}${tr.length >= 4000 ? '+' : ''}</h2>
       <div class="row"><button class="btn" id="pPrev" aria-label="Poprzednie">‹ wcześniej</button><button class="btn" id="pNext" aria-label="Następne">później ›</button>${S.pipe.loopStarts && S.pipe.loopStarts.length ? `<button class="btn" id="pLoop">skocz do gorącej pętli</button>` : ''}</div></div>
       <div class="scroll" id="pdiag"></div>${P.reasonLegend()}
-      <p class="note">F: pobranie, D: dekodowanie, E: wykonanie (×n: n cykli). Kreskowanie to przestój, kolor oznacza przyczynę. Ciemne pole za skokiem to ponowne napełnianie potoku (rdzeń ${esc(m.core.short)}: P=${m.core.branchP}${m.core.dual ? ', M7: kara tylko przy błędnej predykcji' : ''}). F i D są rysowane w uproszczeniu.</p></div>
+      <p class="note">F: pobranie, D: dekodowanie, E: wykonanie (×n: n cykli). Kreskowanie to przestój, kolor oznacza przyczynę. Ciemne pole za skokiem to ponowne napełnianie potoku (rdzeń ${esc(m.core.short)}: P=${m.core.branchP}${m.core.dual ? ', M7: kara tylko przy błędnej predykcji' : m.core.m55 ? ', M55: przewidziany skok wstecz i LE bez kary' : ''}). F i D są rysowane w uproszczeniu.</p></div>
     <div class="grid2">
       <div class="panel"><div class="row between"><h2>Deasemblacja i koszt</h2><label class="fld">Funkcja <select id="pfSel">${fnList.map((f) => `<option${f.name === S.pipe.func ? ' selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label></div>
         <p class="sub">Pasek pokazuje cykle instrukcji w całym przebiegu, kolorowa część to przestoje. Wiersze z ↺ to początki pętli.</p><div class="scroll tall" id="pheat"></div></div>
@@ -1036,15 +1094,14 @@
     const keys = S.results.order.filter((k) => M(k));
     const okKeys = keys.filter((k) => M(k).ok);
     const names = [...new Set(okKeys.flatMap((k) => M(k).run.tests.map((t) => t.name)))];
-    const ref = M(S.ref);
-    const cmp = {};
-    okKeys.forEach((k) => {
-      cmp[k] = ref && ref.ok ? R.compareOutputs(ref.run.outputs, M(k).run.outputs) : [];
-    });
     const failing = okKeys.filter((k) => M(k).tPass < M(k).tTot);
-    const header = failing.length
-      ? `${failing.length} z ${okKeys.length} buildów nie przechodzi wszystkich testów`
-      : `Wszystkie testy przechodzą we wszystkich ${okKeys.length} buildach`;
+    const header = !names.length
+      ? 'Brak testów jednostkowych: porównywane są tylko wyjścia'
+      : failing.length
+        ? `${failing.length} z ${okKeys.length} buildów nie przechodzi wszystkich testów`
+        : `Wszystkie testy przechodzą we wszystkich ${okKeys.length} buildach`;
+    const outSum = CL.Outputs && CL.Outputs.summary();
+    const outHead = outSum && CL.Outputs.headline(outSum, okKeys.length);
     const groups = S.results.variants.map((v) => ({ v, ks: keys.filter((k) => k.startsWith(v.id + '|')) }));
     const cell = (k, name) => {
       const m = M(k);
@@ -1056,22 +1113,22 @@
     const outCell = (k) => {
       const m = M(k);
       if (!m.ok) return '<td class="c na">—</td>';
-      const c = cmp[k] || [];
-      if (!c.length) return '<td class="c na">·</td>';
-      const exact = c.every((x) => x.exact);
-      const maxUlp = Math.max(...c.map((x) => x.maxUlp || 0));
-      const scaleUlp = Math.max(...c.map((x) => x.scaleUlp || 0));
-      const maxAbs = Math.max(...c.map((x) => x.maxAbs || 0));
-      const miss = c.some((x) => x.missing || x.lenMismatch);
-      const tip = exact
-        ? 'identyczne bit w bit'
-        : miss
-          ? 'brak/inna długość wyjścia'
-          : `różnica: ${fmtUlp(scaleUlp)} ULP skali wyjścia, ${U.fmt(maxUlp)} ULP najgorszego elementu, |Δ| ${maxAbs.toExponential(2)}`;
-      return `<td class="c ${miss ? 'fail' : exact ? 'pass' : 'warn'}" data-out="${esc(k)}" data-tip="${esc(tip)}">${miss ? '✗' : exact ? '=' : '≈' + (scaleUlp ? fmtUlp(scaleUlp) : '')}</td>`;
+      const x = outSum && !outSum.empty && outSum.cells.get(k);
+      if (!x) return '<td class="c na" data-tip="brak wyjść do porównania">·</td>';
+      if (k === outSum.ref) return '<td class="c na" data-tip="build referencyjny">ref</td>';
+      const cs = [...x.row.values()];
+      const lv = R.OUT_CLASS[x.cls].level;
+      const scaleUlp = Math.max(0, ...cs.map((y) => (y.cls === 'round' || y.cls === 'float' ? y.scaleUlp || 0 : 0)));
+      const maxUlp = Math.max(0, ...cs.map((y) => y.maxUlp || 0));
+      const tip =
+        R.OUT_CLASS[x.cls].label +
+        (scaleUlp ? `<br>${fmtUlp(scaleUlp)} ULP skali wyjścia, ${U.fmt(maxUlp)} ULP najgorszego elementu` : '') +
+        '<br>kliknij: wartości w zakładce Wyjścia';
+      const sym = x.cls === 'round' && scaleUlp ? '≈' + fmtUlp(scaleUlp) : R.OUT_CLASS[x.cls].sym;
+      return `<td class="c ${lv === 2 ? 'fail' : lv === 1 ? 'warn' : x.cls === 'same' ? 'pass' : 'warn'}" data-out="${esc(k)}" data-tip="${esc(tip)}">${sym}</td>`;
     };
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>${esc(header)}</h1><p class="lede">Każdy test uruchamiany w emulatorze dla każdego wariantu i konfiguracji. Wiersz „wyjścia” porównuje wyniki benchmarku z buildem referencyjnym: = to identyczne bity, ≈n to różnica o n ULP skali wyjścia (np. inna kolejność dodawania przy -Ofast).</p></div>
+    <div class="head2"><div><h1>${esc(header)}</h1><p class="lede">${names.length ? 'Każdy test uruchamiany w emulatorze dla każdego wariantu i konfiguracji. ' : 'Plik testy.c nie ma żadnego <code>TEST(…)</code>, więc w tabeli jest tylko wiersz wyjść. Testy są dodatkiem: zgodność wyników między buildami CortexLab sprawdza zawsze. '}Wiersz „wyjścia” porównuje wyniki benchmarku z buildem referencyjnym: = to identyczne bity, ≈n to różnica o n ULP skali wyjścia (np. inna kolejność dodawania przy -Ofast).${outHead ? ` <b>${esc(outHead.text)}.</b> <button class="lnk" data-go="wyjscia">Szczegóły i podgląd wartości →</button>` : ''}</p></div>
     <label class="fld">Referencja <select id="refSel">${okKeys.map((k) => `<option value="${esc(k)}"${k === S.ref ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div>
     <div class="panel"><div class="scroll"><table class="tmx"><thead><tr><th rowspan="2">test</th>${groups.map((g, i) => `<th colspan="${g.ks.length}" class="vg" style="--c:${SER[i % 8]}">${esc(g.v.id)} · ${esc(g.v.name)}</th>`).join('')}</tr>
       <tr>${groups.map((g) => g.ks.map((k) => `<th class="cfg"><span>${esc(M(k).c.label)}</span></th>`).join('')).join('')}</tr></thead>
@@ -1094,8 +1151,10 @@
     U.$$('[data-out]', el).forEach(
       (td) =>
         (td.onclick = () => {
-          S.tsel = { k: td.dataset.out, out: true };
-          U.$('#tdet').innerHTML = testDetail();
+          const x = outSum.cells.get(td.dataset.out);
+          const bad = [...x.row].find(([, y]) => y.cls !== 'same' && y.cls !== 'skip');
+          S.outSel = { key: td.dataset.out, row: bad ? bad[0] : 0 };
+          A.setTab('wyjscia');
         }),
     );
   };
@@ -1103,11 +1162,6 @@
     const ts = S.tsel;
     if (!ts || !M(ts.k)) return '<p class="muted">Wybierz komórkę tabeli.</p>';
     const m = M(ts.k);
-    if (ts.out) {
-      const c = R.compareOutputs(M(S.ref).run.outputs, m.run.outputs);
-      return `<h2>Wyjścia: ${esc(m.label)} vs ${esc(M(S.ref).label)}</h2><div class="scroll"><table class="tbl"><thead><tr><th>wyjście</th><th class="n">elementów</th><th class="n">różnych</th><th class="n">max |Δ|</th><th class="n">max względna</th><th class="n">ULP skali</th><th class="n">max ULP elementu</th></tr></thead><tbody>${c.map((x) => (x.missing ? `<tr><td>${esc(x.name)}</td><td colspan="6">brak w referencji</td></tr>` : `<tr><td>${esc(x.name)}</td><td class="n">${U.fmt(x.n)}</td><td class="n">${U.fmt(x.diff)}</td><td class="n">${x.maxAbs ? x.maxAbs.toExponential(3) : '0'}</td><td class="n">${x.maxRel ? x.maxRel.toExponential(2) : '0'}</td><td class="n">${x.type === 'f32' ? fmtUlp(x.scaleUlp) : '–'}</td><td class="n">${x.type === 'f32' ? U.fmt(x.maxUlp) : '–'}</td></tr>`)).join('')}</tbody></table></div>
-    <p class="note">ULP to odstęp między sąsiednimi liczbami float32; rośnie razem z wartością. <b>ULP skali</b> to max |Δ| podzielone przez ten odstęp przy największej wartości wyjścia: 1–4 to zwykle inna kolejność działań albo VFMA zamiast VMUL + VADD, większe wartości wskazują inny algorytm (np. przybliżenie z tablicy) albo błąd. <b>Max ULP elementu</b> liczy kroki dla każdej liczby osobno, więc przy wynikach bliskich zera (np. pustych prążkach widma) bywa bardzo duży, choć różnica jest pomijalna.</p>`;
-    }
     const t = m.run.tests.find((x) => x.name === ts.t);
     if (!t) return '';
     const ext = m.run.ext;
@@ -1122,5 +1176,5 @@
   }
 
   CL.Views = V;
-  CL.ViewsHelpers = { M, keysOk, save, esc };
+  CL.ViewsHelpers = { M, keysOk, save, esc, vIndex };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

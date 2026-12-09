@@ -6,3 +6,4 @@ ui/js/demo_data.js
 ui/js/app/lessons_data.js
 ui/js/data/cmsis_catalog.js
 *.md
+ui/js/emu/mve_tab.js

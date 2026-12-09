@@ -1,4 +1,4 @@
-/* CortexLab — widoki: Sugestie, Projekt (CMake, CubeMX Makefile, CubeIDE), ELF, Ustawienia */
+/* CortexLab — widoki: Sugestie, Projekt (CMake, CubeMX Makefile, CubeIDE), Ustawienia (zakładka ELF: elfview.js) */
 (function (CL) {
   'use strict';
   const U = CL.U,
@@ -7,11 +7,9 @@
     H = CL.Harness,
     EX = CL.Examples,
     Ch = CL.Charts,
-    P = CL.Pipeline,
     A = CL.App,
     V = CL.Views;
   const { M, keysOk, save, esc } = CL.ViewsHelpers;
-  const SER = Ch.SERIES;
 
   // =================================================================== SUGESTIE
   V.sugestie = (el) => {
@@ -203,12 +201,17 @@
           loadFuncs();
         };
       if (U.$('#pjToCode'))
-        U.$('#pjToCode').onclick = () => {
-          S.variants = [{ id: 'P', name: 'Projekt', files: out.map((f) => ({ name: f.name, code: f.code })) }];
-          S.bench = pj.bench;
-          S.exId = '__project';
-          S.av = 0;
-          S.af = 0;
+        U.$('#pjToCode').onclick = async () => {
+          const fill = () => {
+            S.variants = [{ id: 'P', name: 'Projekt', files: out.map((f) => ({ name: f.name, code: f.code })) }];
+            S.bench = pj.bench;
+            S.exId = '__project';
+            S.manualMain = null;
+            S.av = 0;
+            S.af = 0;
+          };
+          const name = 'Z projektu ' + (pj.path.split(/[\\/]/).filter(Boolean).pop() || '');
+          if (!(await CL.Projects.replaceCode(name, fill))) return;
           save();
           U.toast(
             'Kod z projektu skopiowany do zakładki Kod (do edycji i wariantów). Benchmark projektu nadal kompiluje oryginalne pliki z flagami projektu.',
@@ -369,159 +372,6 @@
     go(start || '');
   }
 
-  // =================================================================== ELF
-  V.elf = (el) => {
-    const E = S.elfs;
-    el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>Pliki ELF: rozmiar, deasemblacja, szacunek pętli</h1><p class="lede">Przeciągnij ELF-y zbudowane samodzielnie, np. Debug i Release z CubeIDE albo te same źródła z różnymi flagami. Porównam sekcje i funkcje, pokażę kod i oszacuję cykle na iterację pętli statycznie, bez uruchamiania. ELF zbudowany z harnessem CortexLab mogę też uruchomić w emulatorze.</p></div></div>
-    <label class="drop" id="drop"><input type="file" id="elfIn" multiple accept=".elf,.axf,.out,application/octet-stream"><b>Upuść pliki .elf</b> albo kliknij, żeby wybrać</label>
-    ${
-      E.length
-        ? `<div class="panel"><h2>Rozmiary</h2><div class="scroll"><table class="tbl"><thead><tr><th>plik</th><th>rdzeń</th><th class="n">.text</th><th class="n">.rodata</th><th class="n">.data</th><th class="n">.bss</th><th class="n">flash</th><th class="n">RAM</th><th></th></tr></thead><tbody>${E.map((e, i) => `<tr><td><i class="sw" style="background:${SER[i % 8]}"></i>${esc(e.name)}</td><td>${esc((e.elf.attrs.cpu || '?') + (e.elf.attrs.vfpArgs === 1 ? ', hard-float' : ''))}</td><td class="n">${U.fmt(e.size.cat.text)}</td><td class="n">${U.fmt(e.size.cat.rodata)}</td><td class="n">${U.fmt(e.size.cat.data)}</td><td class="n">${U.fmt(e.size.cat.bss)}</td><td class="n">${U.fmtB(e.size.flash)}</td><td class="n">${U.fmtB(e.size.ram)}</td><td>${e.harness ? `<button class="lnk" data-runelf="${i}">uruchom</button> ` : ''}<button class="lnk" data-rm="${i}">usuń</button></td></tr>`).join('')}</tbody></table></div>
-      <div id="elfBars"></div></div>
-      <div class="grid2"><div class="panel"><h2>Funkcje: różnice rozmiaru</h2><div class="scroll tall" id="elfF"></div></div>
-      <div class="panel"><div class="row between"><h2>Analiza statyczna pętli</h2></div>
-        <div class="row"><label class="fld">ELF <select id="eaE">${E.map((e, i) => `<option value="${i}"${i === (S.ea || 0) ? ' selected' : ''}>${esc(e.name)}</option>`).join('')}</select></label>
-        <label class="fld grow">Funkcja <select id="eaF"></select></label></div><div id="eaOut"></div></div></div>`
-        : ''
-    }
-  </section>`;
-    const add = async (files) => {
-      for (const f of files) {
-        try {
-          const bytes = new Uint8Array(await f.arrayBuffer());
-          const elf = CL.ELF.parseELF(bytes);
-          S.elfs.push({
-            name: f.name,
-            bytes,
-            elf,
-            size: CL.ELF.sizeStats(elf),
-            harness: elf.symbols.some((s) => s.name === 'cl_run_tests' || s.name === 'cl_exit'),
-          });
-        } catch (e) {
-          U.toast(f.name + ': ' + e.message, 'err');
-        }
-      }
-      A.render();
-    };
-    const drop = U.$('#drop', el);
-    drop.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      drop.classList.add('over');
-    });
-    drop.addEventListener('dragleave', () => drop.classList.remove('over'));
-    drop.addEventListener('drop', (e) => {
-      e.preventDefault();
-      drop.classList.remove('over');
-      add([...e.dataTransfer.files]);
-    });
-    U.$('#elfIn', el).onchange = (e) => add([...e.target.files]);
-    if (!E.length) return;
-    U.$$('[data-rm]', el).forEach(
-      (b) =>
-        (b.onclick = () => {
-          S.elfs.splice(+b.dataset.rm, 1);
-          A.render();
-        }),
-    );
-    U.$$('[data-runelf]', el).forEach(
-      (b) =>
-        (b.onclick = async () => {
-          const i = +b.dataset.runelf;
-          const e = S.elfs[i];
-          const cfg = { id: CL.U.hash(e.name).slice(0, 6), label: e.name, opt: '?', lto: false, fpu: 'hard', on: true };
-          const prevV = S.variants;
-          S.variants = [{ id: 'E', name: 'ELF', files: [] }];
-          await A.analyzeBuilds(
-            {
-              builds: [{ variant: 'E', config: cfg.id, ok: true, bytes: e.bytes }],
-              toolchain: { banner: 'ELF z dysku' },
-            },
-            [{ id: 'E' }],
-            [cfg],
-            'elf',
-            false,
-          );
-          S.variants = prevV;
-          A.setTab('porownanie');
-        }),
-    );
-    Ch.bars(
-      U.$('#elfBars', el),
-      E.map((e, i) => ({
-        label: e.name,
-        segs: [
-          { v: e.size.cat.text, color: 'var(--s1)', tip: '.text' },
-          { v: e.size.cat.rodata, color: 'var(--s3)', tip: '.rodata' },
-          { v: e.size.cat.data, color: 'var(--s4)', tip: '.data' },
-        ],
-        val: U.fmtB(e.size.flash),
-      })),
-    );
-    const names = new Map();
-    E.forEach((e, i) =>
-      e.size.funcs.forEach((f) => {
-        const r = names.get(f.name) || {};
-        r[i] = f.size;
-        names.set(f.name, r);
-      }),
-    );
-    const rows = [...names.entries()]
-      .map(([n, r]) => ({ n, r, d: Math.max(...E.map((_, i) => r[i] || 0)) - Math.min(...E.map((_, i) => r[i] || 0)) }))
-      .sort((a, b) => b.d - a.d || a.n.localeCompare(b.n))
-      .slice(0, 200);
-    U.$('#elfF', el).innerHTML =
-      `<table class="tbl"><thead><tr><th>funkcja</th>${E.map((e, i) => `<th class="n"><i class="sw" style="background:${SER[i % 8]}"></i>${i + 1}</th>`).join('')}</tr></thead><tbody>${rows.map((x) => `<tr><td><code>${esc(x.n)}</code></td>${E.map((_, i) => `<td class="n">${x.r[i] != null ? U.fmt(x.r[i]) : '<span class="muted">—</span>'}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
-    const ei = Math.min(S.ea || 0, E.length - 1),
-      e = E[ei];
-    const fsel = U.$('#eaF', el);
-    const fl = e.elf.funcs.slice().sort((a, b) => b.size - a.size);
-    fsel.innerHTML = fl.map((f) => `<option${f.name === S.eaFn ? ' selected' : ''}>${esc(f.name)}</option>`).join('');
-    const doA = () => staticAnalysis(U.$('#eaOut'), e, fl.find((f) => f.name === fsel.value) || fl[0]);
-    U.$('#eaE', el).onchange = (ev) => {
-      S.ea = +ev.target.value;
-      S.eaFn = null;
-      A.render();
-    };
-    fsel.onchange = () => {
-      S.eaFn = fsel.value;
-      doA();
-    };
-    doA();
-  };
-  function staticAnalysis(host, e, fn) {
-    if (!fn) {
-      host.innerHTML = '';
-      return;
-    }
-    const { mem } = CL.Machine.buildMemory(e.elf);
-    CL.Machine.loadSegments(e.elf, mem, false);
-    let list = [];
-    for (const [s, en] of CL.ELF.codeRanges(e.elf, fn.addr, fn.addr + fn.size))
-      list = list.concat(CL.Thumb.disasm(mem, s, en, null));
-    const loops = list
-      .filter((i) => i.cls === 'branch' && i.target >= fn.addr && i.target <= i.addr)
-      .map((br) => ({ br, body: list.filter((i) => i.addr >= br.target && i.addr <= br.addr) }))
-      .filter((l) => l.body.length > 1 && l.body.length < 400);
-    const res = loops.map((l) => ({ l, r: CL.Timing.staticLoop(l.body, S.core, 4) }));
-    host.innerHTML = `<p class="sub">${list.length} instrukcji, ${loops.length ? loops.length + ' pętl' + (loops.length === 1 ? 'a' : 'e') : 'brak pętli'}. Szacunek zakłada, że skok wstecz jest brany, a pozostałe skoki nie.</p>
-    ${res
-      .map(
-        (x, i) =>
-          `<div class="loopres"><b>Pętla @0x${(x.l.br.target >>> 0).toString(16)}</b>: ${x.l.body.length} instr., <b>${x.r.perIter} cykli/iterację</b> ${Object.entries(
-            x.r.reasons,
-          )
-            .map(
-              ([k, v]) =>
-                `<span class="tag" style="--tc:${P.REASON_COL[k] || 'var(--s7)'}">${esc(P.REASON_PL[k] || k)} ${U.fmt(v / 4, 1)}/iter</span>`,
-            )
-            .join(' ')}<div class="scroll" id="ldg${i}"></div></div>`,
-      )
-      .join('')}
-    <details${loops.length ? '' : ' open'}><summary>Deasemblacja (${list.length})</summary><pre class="asm">${list.map((i) => `${(i.addr >>> 0).toString(16)}  ${esc(CL.Thumb.insText(i))}`).join('\n')}</pre></details>`;
-    res.forEach((x, i) => P.diagram(U.$('#ldg' + i, host), x.r.trace, { rows: 40, elf: e.elf }));
-  }
-
   // =================================================================== USTAWIENIA
   V.ustawienia = (el) => {
     const h = R.helper;
@@ -532,21 +382,23 @@
       mem = core.mem || {};
     const hasGcc = tcs.some((t) => t.kind === 'gcc');
     const prov = st.provision && st.provision.state === 'running' ? st.provision : null;
-    const P2 = [
-      ['clockMHz', 'Zegar [MHz]', 'do przeliczenia cykli na µs'],
-      ['branchP', 'P: koszt wykonanego skoku', '1+P cykli'],
-      ['ldCycles', 'LDR', 'cykle pojedynczego odczytu'],
-      ['ldPipelined', 'LDR po LDR', 'kolejny niezależny odczyt'],
-      ['stImmCycles', 'STR', 'zapis z przesunięciem stałym'],
-      ['aguPenalty', 'kara AGU', 'adres z wyniku ALU tuż przed'],
-      ['mlaCycles', 'MLA', 'mnożenie z akumulacją'],
-      ['divMin', 'SDIV min', ''],
-      ['divMax', 'SDIV max', ''],
-      ['irqEntry', 'wejście w przerwanie', 'cykle'],
-      ['irqExit', 'wyjście z przerwania', 'cykle'],
-      ['irqTail', 'tail-chaining', 'cykle'],
-    ];
-    if (core.hasFPU)
+    const P2 = core.m55
+      ? m55Params()
+      : [
+          ['clockMHz', 'Zegar [MHz]', 'do przeliczenia cykli na µs'],
+          ['branchP', 'P: koszt wykonanego skoku', '1+P cykli'],
+          ['ldCycles', 'LDR', 'cykle pojedynczego odczytu'],
+          ['ldPipelined', 'LDR po LDR', 'kolejny niezależny odczyt'],
+          ['stImmCycles', 'STR', 'zapis z przesunięciem stałym'],
+          ['aguPenalty', 'kara AGU', 'adres z wyniku ALU tuż przed'],
+          ['mlaCycles', 'MLA', 'mnożenie z akumulacją'],
+          ['divMin', 'SDIV min', ''],
+          ['divMax', 'SDIV max', ''],
+          ['irqEntry', 'wejście w przerwanie', 'cykle'],
+          ['irqExit', 'wyjście z przerwania', 'cykle'],
+          ['irqTail', 'tail-chaining', 'cykle'],
+        ];
+    if (core.hasFPU && !core.m55)
       P2.push(
         ['fpAddLat', 'VADD/VSUB latencja', ''],
         ['fpMulLat', 'VMUL latencja', ''],
@@ -584,7 +436,7 @@
         <p class="sub">xPack GNU Arm Embedded GCC 15.2.1 (GitHub, ${esc(st.xpack || 'brak paczki dla tego systemu')}), ok. 150–300 MB, do folderu <code>toolchains/</code> obok aplikacji. Suma SHA-256 jest sprawdzana przed rozpakowaniem. Gdy GitHub jest niedostępny, aplikacja próbuje oficjalnych paczek Arm.</p>
         <div class="row"><button class="btn pri" id="tcDl"${prov ? ' disabled' : ''}>${prov ? 'Pobieranie trwa…' : 'Pobierz GCC'}</button>${prov ? '<button class="btn" id="tcCancel">Przerwij</button>' : ''}<button class="btn" id="tcRef">Wykryj ponownie</button></div><div id="tcProg"></div>
         <h3 class="mt">Autotest kompilatora</h3>
-        <p class="sub">Kompiluje program testowy dla każdego rdzenia (M0…M7, LTO, soft-float, -Ofast), uruchamia go w emulatorze i sprawdza wyniki. Pokazuje, czy kompilator, newlib-nano i libgcc działają z CortexLab.</p>
+        <p class="sub">Kompiluje program testowy dla każdego rdzenia (M0…M55, LTO, soft-float, -Ofast), uruchamia go w emulatorze i sprawdza wyniki. Pokazuje, czy kompilator, newlib-nano i libgcc działają z CortexLab.</p>
         <div class="row"><button class="btn" id="tcTest"${tcs.length ? '' : ' disabled'}>Uruchom autotest</button></div><div id="tcTestRes"></div>
         <p class="note">Wykrywanie sprawdza: PATH, STM32CubeIDE (plugin gnu-tools-for-stm32), STM32CubeCLT, katalogi ARM GNU Toolchain i folder <code>toolchains/</code>. Można mieć kilka kompilatorów i przełączać je tutaj.</p>`
           : `<div class="callout"><b>Tryb offline (strona w przeglądarce).</b> Strona nie może sama uruchomić kompilatora, więc działają tylko gotowe przykłady. Żeby kompilować własny kod prawdziwym GCC:<ol><li>Rozpakuj paczkę CortexLab.</li><li>Uruchom <code>CortexLab.bat</code> (Windows) albo <code>./cortexlab.sh</code> (Linux/macOS), ewentualnie <code>python -m cortexlab</code>. Wymagany Python 3.10+, bez dodatkowych pakietów.</li><li>W Ustawieniach wskaż GCC albo kliknij „Pobierz GCC”.</li></ol>Bez kompilatora możesz też w zakładce <b>ELF</b> przeciągnąć pliki .elf zbudowane samodzielnie.</div>`
@@ -595,7 +447,7 @@
           (id) => `<option value="${id}"${id === S.coreId ? ' selected' : ''}>${esc(TMd().CORES[id].name)}</option>`,
         )
         .join('')}</select></label></div>
-        <p class="sub">${esc(core.family)} · ${core.stages} etap${core.stages > 4 ? 'ów' : 'y'} potoku${core.dual ? ', dual-issue' : ''} · ${core.hasFPU ? (core.hasDP ? 'FPU SP+DP' : 'FPU SP') : 'bez FPU'} · ${core.hasDSP ? 'DSP' : 'bez DSP'} · <code>-mcpu=${esc(core.gcc.cpu)}${core.gcc.fpu ? ' -mfpu=' + esc(core.gcc.fpu) : ''}</code></p>
+        <p class="sub">${esc(core.family)} · ${core.stages} etap${core.stages > 4 ? 'ów' : 'y'} potoku${core.dual ? ', dual-issue' : core.m55 ? ', pary 16-bit, Helium (MVE)' : ''} · ${core.hasFPU ? (core.hasDP ? (core.m55 ? 'FPU SP+DP+FP16' : 'FPU SP+DP') : 'FPU SP') : 'bez FPU'} · ${core.hasDSP ? 'DSP' : 'bez DSP'} · <code>-mcpu=${esc(core.gcc.cpu)}${core.gcc.fpu ? ' -mfpu=' + esc(core.gcc.fpu) : ''}</code></p>
         <h3 class="mt">Pamięć programu</h3>
         <div class="row wrap"><label class="fld">Model <select id="memM"><option value="ideal"${mem.model === 'ideal' ? ' selected' : ''}>idealna (RAM, trafienia ART)</option><option value="flash"${mem.model === 'flash' ? ' selected' : ''}>flash + wait-state'y + ART</option><option value="cache"${mem.model === 'cache' ? ' selected' : ''}>cache I/D (M7)</option><option value="tcm"${mem.model === 'tcm' ? ' selected' : ''}>TCM (bez oczekiwania)</option></select></label>
         <label class="fld sm">wait-states <input id="memWs" type="number" min="0" max="15" value="${mem.ws}"></label><label class="ck"><input type="checkbox" id="memArt"${mem.art ? ' checked' : ''}> ART</label>
@@ -732,6 +584,42 @@
   };
   function TMd() {
     return CL.Timing;
+  }
+  /** Editable Cortex-M55 parameters (Arm Cortex-M55 Software Optimization Guide). */
+  function m55Params() {
+    return [
+      ['clockMHz', 'Zegar [MHz]', 'do przeliczenia cykli na µs (STM32N6: 800 MHz)'],
+      ['branchP', 'B wykonany: kara', '1+P; 0 po przewidzianym skoku wstecz'],
+      ['blP', 'BL: kara', ''],
+      ['retP', 'BX LR: kara', ''],
+      ['bxP', 'BX/BLX rejestr: kara', ''],
+      ['cbP', 'CBZ/CBNZ wykonany: kara', ''],
+      ['ldPcP', 'LDR PC / POP {PC} / TBB: kara', 'założenie modelu'],
+      ['leFirst', 'LE: pierwsza iteracja', 'kolejne iteracje bez kary'],
+      ['wlsSkip', 'WLS: pominięcie pętli', 'cykle'],
+      ['ldLat', 'latencja LDR', ''],
+      ['mulLat', 'latencja MUL/MLA', ''],
+      ['cxLat', 'latencja CSEL/CSINC…', ''],
+      ['fpAddLat', 'VADD.F32 latencja', ''],
+      ['fpMulLat', 'VMUL.F32 latencja', ''],
+      ['fpMacLat', 'VFMA.F32 latencja', ''],
+      ['fpMlaLat', 'VMLA.F32 latencja', 'niefuzowane: mnożenie + dodawanie'],
+      ['fpDivLat', 'VDIV/VSQRT.F32 latencja', ''],
+      ['dpAddLat', 'VADD.F64 latencja', 'podwójna precyzja jest iteracyjna'],
+      ['dpMulLat', 'VMUL.F64 latencja', ''],
+      ['dpDivLat', 'VDIV.F64 latencja', ''],
+      ['mveIntLat', 'Helium: operacja całkowita', 'latencja ponad 2 takty (beaty)'],
+      ['mveMulLat', 'Helium: mnożenie', ''],
+      ['mveLdLat', 'Helium: VLDR → użycie', ''],
+      ['mveRedLat', 'Helium: redukcja (VADDV, VMLADAV…)', ''],
+      ['mveRedAccLat', 'Helium: łańcuch akumulatora', 'VMLADAVA → VMLADAVA'],
+      ['gatherFwd', 'gather bajtowy: offsety', '+ cykle oczekiwania'],
+      ['tcmBank', 'konflikt banku TCM', '+ cykle'],
+      ['irqEntry', 'wejście w przerwanie', 'cykle'],
+      ['irqExit', 'wyjście z przerwania', 'cykle'],
+      ['irqTail', 'tail-chaining', 'cykle'],
+      ['irqLazyFp', 'odłożenie kontekstu FPU', 'cykle'],
+    ];
   }
   async function selftest(tcId) {
     const job = await R.api('/api/toolchains/selftest', { toolchain: tcId });

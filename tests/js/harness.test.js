@@ -31,3 +31,16 @@ test('other integer parameters default to 1', () => {
   assert.equal(guess('void f(float *y, int mode) {}').mode, 1);
   assert.equal(guess('void f(float *y, int count_limit) {}').count_limit, 1);
 });
+
+test('opaque arguments hide constants and buffer addresses from LTO', () => {
+  const fn = CL.C.scanTop('void fir(const float *x, float *y, int n, int taps) {}').funcs[0];
+  const spec = { N: 64, seed: 1, calls: [CL.Harness.guessSpec(fn)] };
+  const plain = CL.Harness.mainC(spec, [], []).code;
+  assert.match(plain, /fir\(cl_0_x, cl_0_y, 64, 32\)/);
+  spec.opaque = true;
+  const opq = CL.Harness.mainC(spec, [], []).code;
+  assert.match(opq, /volatile int32_t cl_0_n_v = 64;/);
+  assert.match(opq, /float \*volatile cl_0_x_vp = cl_0_x;/);
+  assert.match(opq, /fir\(cl_0_x_p, cl_0_y_p, cl_0_n, cl_0_taps\)/);
+  assert.match(opq, /CL_OUTPUT\("fir → y", cl_0_y, 64/, 'outputs still read the real buffer');
+});

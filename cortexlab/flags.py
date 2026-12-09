@@ -22,7 +22,9 @@ def cpu_flags(cfg: dict, tc: dict) -> list[str]:
     flags = [f"-mcpu={core['cpu']}", "-mthumb"]
     abi = cfg.get("fpu", "hard") if core["fpu"] else "soft"
     if abi in ("hard", "softfp"):
-        flags += [f"-mfloat-abi={abi}", f"-mfpu={core['fpu']}"]
+        flags.append(f"-mfloat-abi={abi}")
+        if core["fpu"] != "auto" or tc["kind"] != "clang":  # clang has no -mfpu=auto: -mcpu implies the FPU
+            flags.append(f"-mfpu={core['fpu']}")
     else:
         flags.append("-mfloat-abi=soft")
     if tc["kind"] == "clang":

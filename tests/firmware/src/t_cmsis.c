@@ -2,7 +2,9 @@
 #include "cl_harness.h"
 #include <math.h>
 #define N 256
-float32_t x[N], y[N], spec[N], mag[N / 2], h[32], st[N + 32], fout[N];
+/* st: the Helium (MVE) arm_fir_f32 keeps the history after ROUND_UP(blockSize, 4) extra samples,
+   so its state buffer needs numTaps + 2 * blockSize - 1 floats (scalar versions: numTaps + blockSize - 1) */
+float32_t x[N], y[N], spec[N], mag[N / 2], h[32], st[2 * N + 32], fout[N];
 arm_rfft_fast_instance_f32 rf; arm_fir_instance_f32 fi;
 q15_t xq[N], yq[N];
 TEST(dot) { float32_t r, ref = 0; arm_dot_prod_f32(x, y, N, &r); for (int i = 0; i < N; i++) ref += x[i] * y[i]; EXPECT_NEAR(r, ref, 1e-2f); }

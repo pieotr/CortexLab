@@ -391,6 +391,8 @@
     const body = [];
     const problems = [];
     const restore = [];
+    // spec.opaque: argumenty przez zmienne volatile, jak wywołanie z innego modułu (LTO nie zna stałych ani adresów)
+    const opaque = !!spec.opaque;
     (spec.calls || []).forEach((call, ci) => {
       if (!call || !call.func) return;
       const scal = {};
@@ -430,12 +432,23 @@
               restore.push(`__builtin_memcpy(${vname}, ${vname}_init, sizeof ${vname});`);
             } else L.push(`CL_KEEP ${ct} ${vname}[${n}] = {\n${rows.join(',\n')}\n};`);
           }
-          argExpr.push(vname);
+          if (opaque) {
+            L.push(`${ct} *volatile ${vname}_vp = ${vname};`);
+            body.push(`  ${ct} *${vname}_p = ${vname}_vp;`);
+            argExpr.push(`${vname}_p`);
+          } else argExpr.push(vname);
           a._v = vname;
           a._n = n;
         } else {
           const v = a.value === 'N' ? N : Number(a.value);
-          argExpr.push(lit(Number.isFinite(v) ? v : 0, a.type));
+          const val = lit(Number.isFinite(v) ? v : 0, a.type);
+          if (opaque) {
+            const ct = CTYPE[a.type] || 'int32_t',
+              vname = `cl_${ci}_${a.name || 'p' + ai}`;
+            L.push(`volatile ${ct} ${vname}_v = ${val};`);
+            body.push(`  ${ct} ${vname} = ${vname}_v;`);
+            argExpr.push(vname);
+          } else argExpr.push(val);
         }
       });
       const callStr = `${call.func}(${argExpr.join(', ')})`;

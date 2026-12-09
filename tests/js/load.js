@@ -5,7 +5,15 @@ const path = require('path');
 const vm = require('vm');
 
 const UI_JS = path.join(__dirname, '..', '..', 'ui', 'js');
-const EMULATOR = ['emu/thumb.js', 'emu/elf.js', 'emu/timing.js', 'emu/nvic.js', 'emu/machine.js'];
+const EMULATOR = [
+  'emu/thumb.js',
+  'emu/mve_tab.js',
+  'emu/mve.js',
+  'emu/elf.js',
+  'emu/timing.js',
+  'emu/nvic.js',
+  'emu/machine.js',
+];
 
 global.window = undefined;
 

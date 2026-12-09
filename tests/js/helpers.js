@@ -11,8 +11,9 @@ const TRIPLES = {
   v7m: ['-triple=thumbv7m-none-eabi'],
   v7em: ['-triple=thumbv7em-none-eabihf', '-mattr=+fp-armv8d16,+dsp'],
   v8m: ['-triple=thumbv8m.main-none-eabihf', '-mattr=+fp-armv8d16sp,+dsp'],
+  v81m: ['-triple=thumbv8.1m.main-none-eabihf', '-mattr=+mve.fp,+fp64,+lob,+dsp'],
 };
-const CORE_TRIPLE = { m0: 'v6m', m0p: 'v6m', m3: 'v7m', m4: 'v7em', m33: 'v8m', m7: 'v7em' };
+const CORE_TRIPLE = { m0: 'v6m', m0p: 'v6m', m3: 'v7m', m4: 'v7em', m33: 'v8m', m7: 'v7em', m55: 'v81m' };
 
 function have(cmd) {
   return spawnSync(cmd, ['--version'], { stdio: 'ignore' }).status === 0;

@@ -3,6 +3,84 @@
 Format według [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracja według
 [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [2.3.0] - 2026-12-09
+
+Cortex-M55 z Helium, automatyczne porównanie wyjść wszystkich buildów bez pisania testów i projekty zapamiętywane
+w przeglądarce.
+
+### Dodane
+
+- Cortex-M55 (Armv8.1-M, np. STM32N6): emulacja Helium/MVE (predykacja VPT i bajtowa, pętle `DLSTP`/`LETP`,
+  gather/scatter, float16 i float32 z FTZ, redukcje z zaokrąglaniem jak w sprzęcie), pętle `WLS`/`DLS`/`LE`,
+  instrukcje skalarne v8.1-M (`CSEL`, `ASRL`, `LSLL`…), FP16 i FPU z podwójną precyzją. Model czasowy według
+  Software Optimization Guide: pary instrukcji 16-bitowych, nakładanie taktów Helium, koszt pętli LE. Konfiguracje,
+  presety, lekcje (Helium, pętle sprzętowe, pary 16-bit), opis instrukcji i parametry modelu w Ustawieniach.
+  Kod firmware sprawdzany bit w bit z referencją na PC (nowy zestaw `t_mve`, GCC i clang).
+- Zakładka Wyjścia: wyniki każdego buildu i wariantu są porównywane z referencją zawsze, także bez testów. Liczby
+  całkowite muszą być identyczne; float może różnić się o zaokrąglenia (domyślnie do 16 ULP skali wyjścia, VFMA
+  zamiast VMUL + VADD, kolejność dodawania, soft-float). Macierz wyjście × build, zgodność konfiguracji w obrębie
+  wariantu i wariantów względem referencji, opis możliwych przyczyn różnic, podgląd wartości z wykresem wartości
+  i różnicy, tabela różniących się elementów i eksport CSV.
+- Tekst z `printf` i pliki zapisane przez `fopen`/`fprintf` są przechwytywane w emulatorze, pokazywane w podglądzie
+  i porównywane między buildami (liczby całkowite dokładnie, wypisane float z dokładnością do ostatniej cyfry).
+  Z GCC aplikacja dodaje `-u _printf_float`, gdy kod formatuje float.
+- Projekty: zapis automatyczny w przeglądarce, wiele projektów, osobny projekt w każdej karcie, ostrzeżenie, gdy ten
+  sam projekt zmieni się w innej karcie, kopia, eksport i import do pliku `.json`. Dotychczasowy zapisany stan staje
+  się pierwszym projektem.
+- Import plików `.c`/`.h`/`.cpp`/`.hpp`: przycisk, cały folder albo przeciągnięcie na edytor, do wszystkich wariantów
+  albo do jednego; mierzona funkcja zgadywana z importowanego kodu.
+- Opcja „argumenty nieznane kompilatorowi” w zakładce Kod: harness przekazuje argumenty przez zmienne `volatile`, więc
+  `-flto` nie optymalizuje funkcji pod stałe z harnessu. Porównanie wyjaśnia duże różnice czasu z `-flto`.
+- Zakładka ELF: kategoria pliku działa jako filtr, wyraźne ostrzeżenie o braku informacji o liniach (ELF bez `-g`)
+  w widoku C, przyciski „pokaż wszystkie” w rankingach i rozpoznawanie rdzenia z atrybutów ELF (`Tag_CPU_name`,
+  architektura, FPU, MVE) z informacją, gdy rdzeń nie ma jeszcze dokładnego modelu i użyto najbliższego.
+
+### Zmienione
+
+- Wybór przykładu (także z lekcji i zakładki CMSIS-DSP) nie kasuje zmienionego kodu: aplikacja proponuje otwarcie
+  przykładu jako nowego projektu.
+- Zakładka Testy bez żadnego testu mówi, że porównywane są tylko wyjścia (wcześniej: „Wszystkie testy przechodzą”).
+  Wiersz „wyjścia” korzysta z tych samych klas co zakładka Wyjścia i otwiera podgląd wartości.
+- Dane demo przebudowane clangiem 23.1.5 z buildami M55.
+
+### Poprawione
+
+- Przykład FIR CMSIS-DSP: bufor stanu filtra z zapasem wymaganym przez wersję Helium funkcji `arm_fir_f32`.
+
+## [2.2.0] - 2026-12-08
+
+Nowa zakładka ELF: analiza gotowego programu z podziałem na Twój kod i biblioteki, kodem C i sugestiami.
+
+### Dodane
+
+- Kategorie funkcji: Twój kod, HAL/CMSIS/startup, RTOS i middleware, CMSIS-DSP, biblioteki C i kompilatora, harness
+  CortexLab. Rozpoznawane po ścieżce źródła z informacji debug, a bez niej po nazwie, pliku obiektowym (`STT_FILE`)
+  i sąsiedztwie w pamięci. Kategorię pliku można zmienić ręcznie.
+- Pasek składu kodu (rozmiar i cykle według kategorii), ranking największych funkcji i funkcji o największej liczbie
+  cykli, gorące linie C i pętle.
+- Widok funkcji w C z bajtami i cyklami każdej linii, tryb C + asm i sam asembler; kod wstawiony z innych plików
+  zebrany osobno. Źródła z upuszczonych plików, z wybranego folderu albo doczytane przez helper z dysku.
+- Cykle z emulatora dla buildów z Porównania (nowy przycisk „ELF” w tabeli) i dla ELF-ów z harnessem („profiluj”);
+  dla pozostałych szacunek statyczny z modelu potoku: bloki podstawowe, pętle naturalne z dominatorów, wybrana liczba
+  iteracji.
+- Sugestie z analizy kodu maszynowego: programowy double i float w pętli, dzielenie w pętli (także programowe na M0),
+  wywołanie małej funkcji w pętli, łańcuch zależności FPU, czekanie na dane, krótka pętla do rozwinięcia, mnożenie
+  16-bitowe bez `SMLAD`, przetwarzanie bajt po bajcie, zmienne na stosie, `if` w pętli, pliki zbudowane z `-O0`
+  (z opcji zapisanych przez GCC w `DW_AT_producer`), printf z float, biblioteka double, zainicjalizowane tablice
+  w RAM bez `const`, duży udział HAL. Z profilem wpływ wynika z udziału w cyklach (pętla razem z wywoływanymi
+  funkcjami).
+- Parser ELF czyta jednostki kompilacji z `.debug_info` (DWARF 2–5, także `strx` clanga) i plik źródłowy symboli
+  lokalnych z `STT_FILE`.
+
+### Zmienione
+
+- Dotychczasowa analiza statyczna pętli w zakładce ELF jest częścią widoku funkcji; tabela różnic rozmiaru między
+  plikami pokazuje kategorię funkcji.
+
+### Dokumentacja
+
+- Przewodnik: opis zakładki ELF i reguł sugestii. Architektura: moduły `elfan.js` i `elfview.js`.
+
 ## [2.1.2] - 2026-12-08
 
 Poprawki po pierwszych testach na Debianie (GCC ze STM32CubeIDE, GCC i clang z pakietów systemu).

@@ -32,3 +32,14 @@ class Build(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FloatPrintf(unittest.TestCase):
+    def test_detects_float_formats_in_printf_family(self):
+        self.assertTrue(build.uses_float_printf(['fprintf(f, "%d;%.4f\\n", i, x);']))
+        self.assertTrue(build.uses_float_printf(['snprintf(buf, 16, "%8.3e", x);']))
+        self.assertTrue(build.uses_float_printf(['printf("%lf", d);']))
+
+    def test_ignores_integer_printf_and_percent_in_comments(self):
+        self.assertFalse(build.uses_float_printf(['printf("%d %u %x\\n", a, b, c);']))
+        self.assertFalse(build.uses_float_printf(["int x; /* 50% faster */"]))

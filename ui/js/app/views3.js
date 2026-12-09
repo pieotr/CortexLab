@@ -55,7 +55,7 @@
           <div><b>Cykle</b><table class="tbl mini"><tbody>${Object.entries(e.cy)
             .map(
               ([k, v]) =>
-                `<tr><td>${esc({ m0: 'M0/M0+', m3: 'M3', m4: 'M4', m7: 'M7', m33: 'M33' }[k] || k)}</td><td>${esc(v)}</td></tr>`,
+                `<tr><td>${esc({ m0: 'M0/M0+', m3: 'M3', m4: 'M4', m7: 'M7', m33: 'M33', m55: 'M55' }[k] || k)}</td><td>${esc(v)}</td></tr>`,
             )
             .join('')}</tbody></table>
           ${e.f ? `<b>Flagi</b><span>${esc(e.f)}</span>` : ''}</div></div>
@@ -224,9 +224,9 @@
       };
     U.$$('[data-ex]', el).forEach(
       (b) =>
-        (b.onclick = () => {
-          A.loadExample(b.dataset.ex, true);
-          A.persist();
+        (b.onclick = async () => {
+          const ex = EX.byId(b.dataset.ex);
+          if (!(await CL.Projects.replaceCode(ex.title, () => A.loadExample(b.dataset.ex, true)))) return;
           A.setTab('kod');
         }),
     );
@@ -428,8 +428,9 @@
     };
     U.$$('[data-ex]', el).forEach(
       (b) =>
-        (b.onclick = () => {
-          A.loadExample(b.dataset.ex, true);
+        (b.onclick = async () => {
+          const ex = EX.byId(b.dataset.ex);
+          if (!(await CL.Projects.replaceCode(ex.title, () => A.loadExample(b.dataset.ex, true)))) return;
           if (!S.cores.includes('m4')) S.cores.push('m4');
           A.persist();
           A.setTab('kod');

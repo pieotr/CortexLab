@@ -23,6 +23,15 @@ class CpuFlags(unittest.TestCase):
     def test_clang_gets_target(self):
         self.assertEqual(cpu_flags({"core": "m33"}, CLANG)[0], "--target=arm-none-eabi")
 
+    def test_m55_fpu_and_helium_follow_mcpu(self):
+        self.assertEqual(
+            cpu_flags({"core": "m55"}, GCC), ["-mcpu=cortex-m55", "-mthumb", "-mfloat-abi=hard", "-mfpu=auto"]
+        )
+        self.assertEqual(
+            cpu_flags({"core": "m55"}, CLANG),
+            ["--target=arm-none-eabi", "-mcpu=cortex-m55", "-mthumb", "-mfloat-abi=hard"],
+        )
+
 
 class OptFlags(unittest.TestCase):
     def test_ofast_per_compiler(self):

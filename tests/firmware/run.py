@@ -6,6 +6,7 @@ Suites (tests/firmware/src):
   t_unit                           unit tests (TEST/EXPECT) executed in the emulator
   t_irq                            results with simulated interrupts must equal results without them
   t_cmsis                          CMSIS-DSP functions checked by unit tests
+  t_mve                            Helium (MVE) intrinsics compared with a scalar host reference (MVE cores only)
 
 Examples:
   python tests/firmware/run.py                       # first GCC found, else clang
@@ -33,9 +34,10 @@ from cortexlab import build, toolchains  # noqa: E402
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "src"
 RUNTIME = ROOT / "runtime"
-ALL_CORES = ["m0", "m0p", "m3", "m4", "m33", "m7"]
+ALL_CORES = ["m0", "m0p", "m3", "m4", "m33", "m7", "m55"]
 NUMERIC = ["t_int", "t_float", "t_dsp"]
-FPU_CORES = {"m4", "m33", "m7"}
+FPU_CORES = {"m4", "m33", "m7", "m55"}
+MVE_CORES = {"m55"}
 
 
 def configs(core: str) -> list[dict]:
@@ -62,6 +64,7 @@ def build_with_toolchain(tc: dict, cores: list[str], out: Path) -> dict[str, str
         for c in cores
         for lto in (False, True)
     ]
+    jobs += [("t_mve", cfg) for c in cores if c in MVE_CORES for cfg in configs(c) if cfg["fpu"] == "hard"]
     index = {}
     for suite, cfg in jobs:
         res = build.build_bench(tc, cfg, [{"path": str(SRC / f"{suite}.c")}], out / suite / cfg["id"])
@@ -78,6 +81,7 @@ _MULTILIB = {  # core: (mcpu, float ABI, mfpu, multilib directory)
     "m4": ("cortex-m4", "hard", "fpv4-sp-d16", "v7e-m+fp/hard"),
     "m33": ("cortex-m33", "hard", "fpv5-sp-d16", "v8-m.main+fp/hard"),
     "m7": ("cortex-m7", "hard", "fpv5-d16", "v7e-m+dp/hard"),
+    "m55": ("cortex-m55", "hard", None, "v8.1-m.main+mve/hard"),
 }
 
 
@@ -156,7 +160,7 @@ def host_references(out: Path) -> dict[str, dict[str, list[float]]]:
         print("Brak kompilatora hosta (cc): wyniki liczbowe nie będą porównywane.")
         return {}
     refs = {}
-    for suite in NUMERIC + ["t_newlib"]:
+    for suite in NUMERIC + ["t_newlib", "t_mve"]:
         exe = out / f"{suite}_host"
         res = subprocess.run(
             [cc, "-O1", "-I", str(HERE / "host"), "-o", str(exe), str(SRC / f"{suite}.c"), "-lm"],

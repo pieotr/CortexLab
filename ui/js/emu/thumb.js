@@ -1170,7 +1170,22 @@
   }
 
   // ================================================================ 32-bit decoder
+  // Armv8.1-M (Cortex-M55): Helium, FP16, CSEL, CLRM… come from the generated table in mve.js. Encodings that
+  // Armv8-M Mainline leaves UNPREDICTABLE (ORR with Rm = SP/PC, LDM with Rn = PC) are tried there first.
   function d32(hw1, hw2, a, inIT) {
+    const M = CL.MVE;
+    if (M && (hw1 === 0xe89f || ((hw1 & 0xfff0) === 0xea50 && (hw2 & 0x8000 || (hw2 & 0xd) === 0xd)))) {
+      const m = M.decode(new Ins(a, 4, ((hw1 << 16) | hw2) >>> 0), ((hw1 << 16) | hw2) >>> 0, a);
+      if (m) return m;
+    }
+    const ins = d32v8(hw1, hw2, a, inIT);
+    if (ins.cls === 'undef' && M) {
+      const m = M.decode(new Ins(a, 4, ins.raw), ins.raw, a);
+      if (m) return m;
+    }
+    return ins;
+  }
+  function d32v8(hw1, hw2, a, inIT) {
     const ins = new Ins(a, 4, ((hw1 << 16) | hw2) >>> 0);
     const op1 = (hw1 >>> 11) & 3,
       op2 = (hw1 >>> 4) & 0x7f;
@@ -2043,7 +2058,94 @@
       }
       return ins;
     }
+    if ((op1 & 5) === 4 && hw2 & 1 && (hw1 & 0xff80) === 0xf000) return lob32(ins, hw1, hw2, a);
     return undef(ins, 'udf');
+  }
+
+  // ---- Armv8.1-M low-overhead loops (Cortex-M55/M85): DLS/WLS start a loop with LR = count, LE closes it.
+  // The *TP forms are the tail-predicated variants for Helium: LR counts elements, LETP subtracts a vector's worth.
+  function lob32(ins, hw1, hw2, a) {
+    const n = hw1 & 15,
+      lo = hw1 & 0x7f,
+      label = !(hw2 & 0x2000),
+      imm = (((hw2 >>> 1) & 0x3ff) << 2) | (((hw2 >>> 11) & 1) << 1),
+      size = (lo >>> 4) & 3;
+    const elems = (c) => c.ltp || 1;
+    if (n === 15) {
+      if (!label) {
+        if (lo !== 0x0f || (hw2 & 0x1ffe) !== 0) return undef(ins);
+        ins.mn = 'lctp';
+        ins.cls = 'nop';
+        ins.x = (c) => {
+          c.ltp = 0;
+        };
+        return ins;
+      }
+      if (size === 3) return undef(ins);
+      const tgt = (a + 4 - imm) >>> 0;
+      ins.cls = 'branch';
+      ins.target = tgt;
+      if (size === 2) {
+        // LE without LR: always loops back
+        ins.mn = 'le';
+        ins.ops = hx(tgt);
+        ins.br = 'b';
+        ins.x = (c) => {
+          c.nextPC = tgt;
+          c.taken = true;
+        };
+        return ins;
+      }
+      const tp = size === 1;
+      ins.mn = tp ? 'letp' : 'le';
+      ins.ops = 'lr, ' + hx(tgt);
+      ins.br = 'cb';
+      ins.ri = [14];
+      ins.wi = [14];
+      ins.x = (c) => {
+        const step = tp ? elems(c) : 1;
+        if (c.r[14] > step) {
+          c.r[14] = (c.r[14] - step) >>> 0;
+          c.nextPC = tgt;
+          c.taken = true;
+        } else if (tp) c.ltp = 0;
+      };
+      return ins;
+    }
+    if (n === 13) return undef(ins);
+    const wls = (lo & 0x70) === 0x40,
+      tp = !(lo & 0x40);
+    if (!wls && !tp) return undef(ins);
+    const sfx = tp ? '.' + [8, 16, 32, 64][size] : '';
+    const per = tp ? 16 >>> size : 0;
+    ins.ri = [n];
+    ins.wi = [14];
+    if (!label) {
+      if ((hw2 & 0x1ffe) !== 0) return undef(ins);
+      ins.mn = (tp ? 'dlstp' : 'dls') + sfx;
+      ins.ops = 'lr, ' + REG[n];
+      ins.x = (c) => {
+        c.r[14] = c.r[n];
+        c.ltp = per;
+      };
+      return ins;
+    }
+    const tgt = (a + 4 + imm) >>> 0;
+    ins.mn = (tp ? 'wlstp' : 'wls') + sfx;
+    ins.ops = 'lr, ' + REG[n] + ', ' + hx(tgt);
+    ins.cls = 'branch';
+    ins.br = 'cb';
+    ins.target = tgt;
+    ins.x = (c) => {
+      if (c.r[n] === 0) {
+        c.nextPC = tgt;
+        c.taken = true;
+      } else {
+        c.r[14] = c.r[n];
+        c.ltp = per;
+      }
+    };
+    return ins;
   }
   function sysName(s) {
     return (
@@ -2757,6 +2859,7 @@
       return ins;
     }
     if (!C && A === 7) {
+      if (vn !== 1) return undef(ins, 'vmrs/vmsr'); // FPSCR_nzcvqc, VPR, P0: mve.js
       if (L) {
         ins.mn = 'vmrs';
         ins.cls = 'fpflag';
@@ -3326,7 +3429,7 @@
     if (ins._ann) return ins;
     ins._ann = true;
     const mn = ins.mn;
-    ins.fp = ins.cls.charCodeAt(0) === 102 && ins.cls.charCodeAt(1) === 112;
+    ins.fp = (ins.cls.charCodeAt(0) === 102 && ins.cls.charCodeAt(1) === 112) || !!ins.vec;
     ins.shift = SHIFT_RE.test(mn) || /, (lsl|lsr|asr|ror) #/.test(ins.ops) || /, rrx$/.test(ins.ops);
     ins.long = LONG_RE.test(mn);
     ins.mla = /^(mla|mls|smla[bt]|smlaw|smlad|smlsd|smmla|smmls)/.test(mn);
@@ -3511,6 +3614,10 @@
       this.Q = 0;
       this.GE = 0;
       this.fpscr = 0;
+      // MVE (Cortex-M55): VPR.P0 predicate (bit per byte lane), VPT block mask, LTPSIZE as elements per vector
+      this.p0 = 0;
+      this.vptMask = 0;
+      this.ltp = 0;
       this.primask = 0;
       this.faultmask = 0;
       this.basepri = 0;
@@ -3677,7 +3784,8 @@
   function disasm(mem, start, end, cache) {
     const out = [];
     let a = start >>> 0,
-      it = 0;
+      it = 0,
+      vpt = 0;
     while (a < end) {
       const hw = mem.r16(a);
       const is32 = hw >>> 11 >= 0x1d;
@@ -3689,6 +3797,16 @@
         if (cache) cache.set(a, ins);
       }
       ins.itc = inIT ? it >>> 4 : -1;
+      // MVE VPT block: suffix t/e of predicated vector instructions (same mask stepping as VPR.MASK)
+      if (vpt && ins.vpred) {
+        ins.vpc = vpt & 0x10 ? 'e' : 't';
+        const m = vpt & 15;
+        vpt = m & 7 ? (m > 8 !== !!(vpt & 0x10) ? 0x10 : 0) | ((m << 1) & 15) : 0;
+      } else {
+        ins.vpc = '';
+        vpt = 0;
+      }
+      if (ins.vptMk) vpt = ins.vptMk;
       out.push(ins);
       if (ins.isIT) it = ins.raw & 0xff;
       else if (inIT) it = (it & 7) === 0 ? 0 : (it & 0xe0) | ((it << 1) & 0x1f);
@@ -3703,6 +3821,10 @@
       const c = CC[ins.itc];
       const dot = mn.indexOf('.');
       mn = dot >= 0 ? mn.slice(0, dot) + c + mn.slice(dot) : mn + c;
+    }
+    if (ins.vpc) {
+      const dot = mn.indexOf('.');
+      mn = dot >= 0 ? mn.slice(0, dot) + ins.vpc + mn.slice(dot) : mn + ins.vpc;
     }
     return mn + (ins.ops ? ' ' + ins.ops : '');
   }

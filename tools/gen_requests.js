@@ -21,7 +21,7 @@ const requests = CL.Examples.list.map((ex) => {
   if (ex.preset) configs = CL.Examples.presetConfigs(ex.preset);
   else {
     configs = CL.Examples.presetConfigs('standard', ['m4']);
-    for (const core of ['m0', 'm0p', 'm3', 'm33', 'm7']) {
+    for (const core of ['m0', 'm0p', 'm3', 'm33', 'm7', 'm55']) {
       configs.push(CL.Examples.mkCfg('O2', false, 'hard', '', core), CL.Examples.mkCfg('O3', true, 'hard', '', core));
     }
   }

@@ -52,6 +52,19 @@ test('pipeline lesson: dependent ADDs cost the same as independent ones on M0–
   assert.ok(CL.Lessons.simulate(alu, m7, 'wspolne').cycles < CL.Lessons.simulate(dep, m7, 'wspolne').cycles);
 });
 
+test('M55 lessons: Helium, low-overhead loops and 16-bit pairs show their effect', () => {
+  const m55 = CL.Timing.CORES.m55;
+  const sim = (lid, vid) => {
+    const v = CL.Lessons.list.find((l) => l.id === lid).widget.variants.find((x) => x.id === vid);
+    const r = CL.Lessons.simulate(v, m55, 'm55');
+    return r.loop ? r.cycles / r.per : r.cycles;
+  };
+  assert.ok(sim('m55_helium', 'm55_dot_v') * 4 <= sim('m55_helium', 'm55_dot_s'), 'Helium: at least 4x per element');
+  assert.ok(sim('m55_lob', 'm55_loop_le') < sim('m55_lob', 'm55_loop_bne'), 'LE is cheaper than SUBS+BNE');
+  assert.ok(sim('m55_pair', 'm55_p16') < sim('m55_pair', 'm55_p32'), '16-bit pairs dual issue');
+  assert.ok(sim('m55_pair', 'm55_p16') < sim('m55_pair', 'm55_pdep'), 'dependent 16-bit ops do not pair');
+});
+
 test('ISA reference entries are complete and searchable', () => {
   const groups = new Set(CL.ISA.GROUP_ORDER);
   for (const e of CL.ISA.list) {

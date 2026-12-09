@@ -567,7 +567,7 @@ TEST(znaki) { float a[4] = { 1, -2, 3, -4 }, b[4] = { 1, 1, 1, 1 }; EXPECT_NEAR(
   cm(
     'cm_fir',
     'CMSIS: filtr FIR (arm_fir_f32)',
-    'Filtr FIR 32-tapowy na bloku próbek. CMSIS trzyma stan w buforze (blockSize + numTaps − 1) i liczy po 8 wyjść naraz, żeby każdy współczynnik wczytać raz na kilka iloczynów.',
+    'Filtr FIR 32-tapowy na bloku próbek. CMSIS trzyma stan w buforze (blockSize + numTaps − 1, w wersji Helium dla M55: 2·blockSize + numTaps − 1) i liczy po 8 wyjść naraz, żeby każdy współczynnik wczytać raz na kilka iloczynów.',
     `#include <stdint.h>
 #define TAPS 32
 static const float h[TAPS] = { 0.0011f,0.0019f,0.0034f,0.0057f,0.0089f,0.0130f,0.0179f,0.0234f,0.0291f,0.0347f,0.0398f,0.0441f,0.0472f,0.0490f,0.0494f,0.0484f,
@@ -586,7 +586,7 @@ void fir(const float *x, float *y, int n)
 #define BLOCK 256
 static const float h[TAPS] = { 0.0011f,0.0019f,0.0034f,0.0057f,0.0089f,0.0130f,0.0179f,0.0234f,0.0291f,0.0347f,0.0398f,0.0441f,0.0472f,0.0490f,0.0494f,0.0484f,
                                0.0461f,0.0426f,0.0382f,0.0331f,0.0277f,0.0222f,0.0170f,0.0124f,0.0085f,0.0054f,0.0031f,0.0016f,0.0007f,0.0002f,0.0000f,0.0000f };
-static float state[BLOCK + TAPS - 1];
+static float state[2 * BLOCK + TAPS - 1];          /* BLOCK + TAPS - 1 wystarcza skalarnie; wersja Helium (M55) potrzebuje 2·BLOCK + TAPS - 1 */
 void fir(const float *x, float *y, int n)
 {
     static float hrev[TAPS];                       /* CMSIS oczekuje współczynników w odwrotnej kolejności */
@@ -1002,8 +1002,8 @@ float praca(const float *x, int n)
       ],
     },
     rdzenie: {
-      name: 'Wszystkie rdzenie (12)',
-      cores: ['m0', 'm0p', 'm3', 'm4', 'm33', 'm7'],
+      name: 'Wszystkie rdzenie (14)',
+      cores: ['m0', 'm0p', 'm3', 'm4', 'm33', 'm7', 'm55'],
       list: [
         ['O2', false, 'hard'],
         ['O3', true, 'hard'],

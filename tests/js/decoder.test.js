@@ -30,12 +30,12 @@ function mnemonic(text) {
   return ALIAS[mn] || mn;
 }
 
-function objdump(file) {
+function objdump(file, m55) {
   const out = execFileSync('llvm-objdump', [
     '-d',
     '--no-show-raw-insn',
-    '--triple=thumbv8m.main-none-eabihf',
-    '--mattr=+fp-armv8d16,+dsp',
+    m55 ? '--triple=thumbv8.1m.main-none-eabihf' : '--triple=thumbv8m.main-none-eabihf',
+    m55 ? '--mattr=+mve.fp,+fp64,+lob,+dsp' : '--mattr=+fp-armv8d16,+dsp',
     file,
   ]).toString();
   const map = new Map();
@@ -55,7 +55,7 @@ test('decoder matches llvm-objdump on all demo builds', { skip: !HAVE_OBJDUMP &&
       const bytes = zlib.gunzipSync(Buffer.from(b64, 'base64'));
       const file = path.join(dir, 'a.elf');
       fs.writeFileSync(file, bytes);
-      const ref = objdump(file);
+      const ref = objdump(file, /(^|\|)m55_/.test(key));
       const elf = CL.ELF.parseELF(bytes);
       const { mem } = CL.Machine.buildMemory(elf);
       CL.Machine.loadSegments(elf, mem, false);

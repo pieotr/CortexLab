@@ -27,6 +27,7 @@ const TRIPLE = {
   m4: V7EM_FP4,
   m7: ['-triple=thumbv7em-none-eabihf', '-mattr=+fp-armv8d16,+dsp'],
   m33: ['-triple=thumbv8m.main-none-eabihf', '-mattr=+fp-armv8d16sp,+dsp'],
+  m55: ['-triple=thumbv8.1m.main-none-eabihf', '-mattr=+mve.fp,+fp64,+lob,+dsp'],
 };
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-lessons-'));

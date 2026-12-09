@@ -41,7 +41,7 @@ int main(void)
 """
 
 CONFIGS = [
-    dict(id=f"{c}_O2", core=c, opt="O2", fpu="hard", lto=False) for c in ("m0", "m0p", "m3", "m4", "m33", "m7")
+    dict(id=f"{c}_O2", core=c, opt="O2", fpu="hard", lto=False) for c in ("m0", "m0p", "m3", "m4", "m33", "m7", "m55")
 ] + [
     dict(id="m4_O3_lto", core="m4", opt="O3", fpu="hard", lto=True),
     dict(id="m4_O2_soft", core="m4", opt="O2", fpu="soft", lto=False),

@@ -6,6 +6,8 @@ od modelu zależą tylko cykle. Źródła wszystkich liczb: [SOURCES.md](SOURCES
 
 ## Rdzenie in-order: M0, M0+, M3, M4, M33
 
+(Cortex-M55 ma osobny opis niżej.)
+
 Model to scoreboard:
 
 1. Instrukcja startuje, gdy wolny jest etap wykonania (E), a dla instrukcji FPU także jednostka FPU.
@@ -46,6 +48,40 @@ Predykcja skoków: 2-bitowy licznik dla skoków warunkowych (skok wstecz domyśl
 BTAC dla bezwarunkowych, prosty stos powrotów. Poprawnie przewidziany skok kosztuje 0 dodatkowych cykli, błędnie
 przewidziany 7 (założenie, ARM nie publikuje tej wartości).
 
+## Cortex-M55: Helium i pętle LE
+
+Źródło: Arm Cortex-M55 Software Optimization Guide (SOG). Wartości domyślne są edytowalne w Ustawieniach.
+
+**Część skalarna.** Czteroetapowy potok w kolejności. Dwie instrukcje w jednym cyklu tylko dla pary instrukcji
+16-bitowych z klas slotów 11/01/00 SOG: druga musi być z klasy 11, niezależna od pierwszej, a para czyta najwyżej
+3 rejestry. Latencje: ALU 1, argument z przesunięciem 2, zapis SP 2 (zajmuje 2 cykle), CSEL/CSINC… 2, MUL 2,
+LDR 2; LDM/STM/PUSH/POP/CLRM zajmują ⌊(N+1)/2⌋ cykli, wynik po N+1. Dzielenie według wzoru SOG
+(4 + ⌈różnica długości argumentów / 4⌉) z zajętością dzielnika.
+
+**Skoki.** B wykonany 1+1, a po raz drugi przewidziany skok wstecz bez kary; BL 2, BX LR 2, BX/BLX z rejestru 3,
+CBZ wykonany 3. Pętla sprzętowa: `LE` kosztuje 3 dodatkowe cykle w pierwszej iteracji, potem nic; `WLS`, które
+pomija pętlę, 3. Skok przez zapis PC (LDR PC, POP {PC}, TBB) +3: założenie modelu.
+
+**FPU skalarne** (FPv5 SP+DP, FP16): VADD/VMUL/VFMA latencja 2, VMLA 4 (FPU zajęte 3), VDIV/VSQRT F32 16 (15),
+F16 9 (8). Podwójna precyzja jest iteracyjna: VADD.F64 15 (14), VMUL.F64 21 (20), VFMA.F64 24 (23), VDIV.F64 29 (28).
+
+**Helium (MVE).** Wektor 128-bit jest liczony w dwóch taktach (beatach) po 64 bity. Model śledzi zajętość czterech
+potoków wektorowych (odczyt/zapis, liczby całkowite, FPU/mnożenie, inne). Pierwszy takt instrukcji może nałożyć się
+na ostatni takt poprzedniej, jeśli używają różnych potoków i nie ma zależności przez rejestr Q (z wyjątkiem
+VCMP zmiennoprzecinkowego, po którym idzie instrukcja całkowita). Instrukcje skalarne nakładają się z drugim
+taktem wektorowej, z wyjątkiem dzielenia, CSEL, LDM/STM, CLRM, TBB, zapisów PC i SP oraz ALU po odczycie/zapisie
+wektora z zapisem bazy. Latencje: operacja całkowita +1, mnożenie +2, odczyt +1, odczyt z przeplotem (VLD2/VLD4) +2,
+redukcja (VADDV, VMLADAV) 3, łańcuch akumulatora 2. Gather/scatter: 64/rozmiar elementu taktów; gather bajtowy
+czeka 4 cykle na offsety; konflikt banku TCM +1. Zapis wektora czeka tylko na pierwszy takt danych. W bloku VPT
+instrukcja czeka na gotowy predykat.
+
+Emulator wykonuje wszystkie instrukcje MVE (liczby całkowite, float32 i float16), predykację VPT/VPST z maskami
+bajtowymi, predykację ogona DLSTP/LETP, gather/scatter, przeplot VLD2/VLD4 i skalarne przesunięcia 64-bitowe
+(ASRL, LSLL, SQRSHRL…). Semantyka według pseudokodu Arm i QEMU (`target/arm/tcg/mve_helper.c`): float32 w Helium
+zawsze zeruje liczby subnormalne (FZ = 1, domyślny NaN), float16 według FPSCR.FZ16, VFMA i VCMLA mają jedno
+zaokrąglenie. Test `tests/firmware/src/t_mve.c` porównuje ok. 950 słów wyników intrinsics z `arm_mve.h` z
+referencją skalarną skompilowaną na komputerze (GCC i clang, -O0…-Ofast, LTO).
+
 ## Tryby potoku
 
 Każdy pomiar daje cztery liczby:
@@ -76,7 +112,7 @@ Wartości są edytowalne w Ustawieniach.
 SysTick, SVC i PendSV, rejestry ISER/ICER/ISPR/ICPR/IPR/STIR/SHPR/ICSR/VTOR/FPCCR.
 
 - **Wejście**: odłożenie ramki 8 słów (R0–R3, R12, LR, PC, xPSR) z wyrównaniem do 8 bajtów, EXC_RETURN w LR,
-  pobranie wektora. Koszt: M0 16, M0+ 15, M3/M4/M33 12, M7 12 cykli (dane Arm dla pamięci bez wait-state'ów).
+  pobranie wektora. Koszt: M0 16, M0+ 15, M3/M4/M33/M55 12, M7 12 cykli (dane Arm dla pamięci bez wait-state'ów).
 - **Ramka FPU**: gdy przerwany kod używał FPU, ramka ma 26 słów (S0–S15, FPSCR); rejestry są naprawdę zapisywane
   i odtwarzane. Przy leniwym odkładaniu (domyślnie włączone) koszt zapisu jest doliczany dopiero przy pierwszej
   instrukcji FPU w procedurze.
@@ -89,7 +125,7 @@ przeciążony.
 
 ## Czego model nie obejmuje
 
-- Helium/MVE (M55, M85), FP16, TrustZone w czasie wykonania (instrukcje SG/BXNS są opisane, ale nie symulowane),
+- TrustZone w czasie wykonania (instrukcje SG/BXNS są opisane, ale nie symulowane),
   przełączanie kontekstu RTOS przez PSP.
 - Peryferia: odczyty z obszaru 0x4000_0000–0x5FFF_FFFF zwracają 0, zapisy są ignorowane i liczone.
 - Rywalizacja o magistralę (DMA, drugi rdzeń), stany uśpienia głębsze niż WFI.

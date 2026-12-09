@@ -6,7 +6,15 @@
     ELF = CL.ELF,
     TM = CL.Timing,
     NV = CL.NVIC;
-  const CPUID = { m0: 0x410cc200, m0p: 0x410cc601, m3: 0x412fc231, m4: 0x410fc241, m7: 0x411fc272, m33: 0x410fd210 };
+  const CPUID = {
+    m0: 0x410cc200,
+    m0p: 0x410cc601,
+    m3: 0x412fc231,
+    m4: 0x410fc241,
+    m7: 0x411fc272,
+    m33: 0x410fd210,
+    m55: 0x411fd220,
+  };
 
   const BK = {
     EXIT: 0x00,
@@ -19,8 +27,19 @@
     TEST_END: 0x41,
     OUTPUT: 0x50,
     LOG: 0x60,
+    WRITE: 0x61, // _write(fd, buf, len): printf/fwrite z newlib
+    OPEN: 0x62, // _open(nazwa, flagi) -> fd
+    CLOSE: 0x63,
   };
+  const FILE_LIMIT = 1 << 20; // tyle bajtów pliku/strumienia trzymamy do podglądu
   const OUT_TYPES = ['f32', 'i32', 'i16', 'u32', 'f64', 'i8', 'u16', 'u8'];
+  function decodeText(bytes) {
+    const u8 = Uint8Array.from(bytes);
+    if (typeof TextDecoder !== 'undefined') return new TextDecoder('utf-8').decode(u8);
+    let s = '';
+    for (const b of u8) s += String.fromCharCode(b);
+    return s;
+  }
 
   function buildMemory(elf) {
     const mem = new T.Memory();
@@ -133,7 +152,30 @@
       incl = new Float64Array(F.length),
       calls = new Uint32Array(F.length);
     const stack = [];
-    const res = { benches: [], tests: [], outputs: [], logs: [], ext: [], checks: [], halted: null, cycles: 0, ins: 0 };
+    const res = {
+      benches: [],
+      tests: [],
+      outputs: [],
+      logs: [],
+      files: [],
+      ext: [],
+      checks: [],
+      halted: null,
+      cycles: 0,
+      ins: 0,
+    };
+    // pliki i strumienie zapisywane przez program (printf → stdout, fopen/fprintf → nazwa pliku)
+    const fds = new Map([
+      [1, 'stdout'],
+      [2, 'stderr'],
+    ]);
+    const fbufs = new Map();
+    let nextFd = 3;
+    const fileBuf = (name) => {
+      let f = fbufs.get(name);
+      if (!f) fbufs.set(name, (f = { bytes: [], size: 0 }));
+      return f;
+    };
     const benchOpen = new Map();
     let curTest = null,
       benchWin = 0;
@@ -351,6 +393,36 @@
         case BK.LOG:
           res.logs.push(mem.cstr(r0, 1024));
           break;
+        case BK.WRITE: {
+          const name = fds.get(r0);
+          if (!name) {
+            c.r[0] = 0xffffffff;
+            break;
+          }
+          const f = fileBuf(name);
+          for (let i = 0; i < r2 && f.bytes.length < FILE_LIMIT; i++) f.bytes.push(mem.r8((r1 + i) >>> 0));
+          f.size += r2;
+          c.r[0] = r2;
+          break;
+        }
+        case BK.OPEN: {
+          const name = mem.cstr(r0, 256);
+          if ((r1 & 3) === 0 || !name) {
+            c.r[0] = 0xffffffff; // tylko zapis: odczytu plików nie symulujemy
+            break;
+          }
+          const f = fileBuf(name);
+          if (r1 & 0x400) {
+            f.bytes.length = 0; // O_TRUNC
+            f.size = 0;
+          }
+          fds.set(nextFd, name);
+          c.r[0] = nextFd++;
+          break;
+        }
+        case BK.CLOSE:
+          c.r[0] = fds.delete(r0) || r0 < 3 ? 0 : 0xffffffff;
+          break;
         default:
           c.halted = { kind: 'bkpt', imm, pc: c.pc, msg: 'BKPT #' + imm };
       }
@@ -399,6 +471,8 @@
     const halted = cpu.run(opts.maxIns || 50e6);
     res.wallMs = Date.now() - t0;
     res.halted = halted;
+    for (const [name, f] of fbufs)
+      res.files.push({ name, size: f.size, truncated: f.size > f.bytes.length, text: decodeText(f.bytes) });
     res.cycles = timer.now();
     res.ins = cpu.icount;
     res.summary = timer.snapshot();

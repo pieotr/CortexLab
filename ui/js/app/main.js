@@ -9,6 +9,7 @@
   const TABS = [
     ['kod', 'Kod'],
     ['porownanie', 'Porównanie'],
+    ['wyjscia', 'Wyjścia'],
     ['potok', 'Potok'],
     ['przerwania', 'Przerwania'],
     ['testy', 'Testy'],
@@ -77,8 +78,63 @@
     else if (S.irq && S.irq.fromExample) S.irq.on = false;
     if (S.irq) S.irq.fromExample = !!ex.irq;
   }
-  function persist() {
-    U.store.set('state', {
+  const EMPTY_CODE =
+    '#include <stdint.h>\n\n/* Wklej tutaj swoją funkcję */\nfloat suma(const float *x, int n)\n{\n    float s = 0.0f;\n    for (int i = 0; i < n; i++) s += x[i];\n    return s;\n}\n';
+  const EMPTY_TESTS =
+    'TEST(przyklad)\n{\n    float x[3] = { 1, 2, 3 };\n    EXPECT_NEAR(suma(x, 3), 6.0f, 1e-6f);\n}\n';
+  /** Pusty projekt: jedna funkcja do wklejenia i przykładowy test. */
+  function loadEmpty() {
+    S.variants = [{ id: 'A', name: 'Mój kod', files: [{ name: 'kod.c', code: EMPTY_CODE }] }];
+    S.tests = EMPTY_TESTS;
+    S.exId = '__empty';
+    S.bench = { N: 256, seed: 1, calls: [] };
+    S.manualMain = null;
+    S.av = 0;
+    S.af = 0;
+    S.fileMode = 'code';
+    S.suggestions = null;
+    autoBench();
+  }
+  /** Funkcja do pomiaru zgadnięta z pierwszego pliku z funkcją (nie static, nie main). */
+  function autoBench() {
+    for (const v of S.variants)
+      for (const f of v.files) {
+        if (!/\.(c|cc|cpp)$/i.test(f.name)) continue;
+        let s;
+        try {
+          s = CL.C.scanTop(f.code);
+        } catch (e) {
+          continue;
+        }
+        const fn = s.funcs.find((x) => !x.isStatic && x.name !== 'main');
+        if (fn) {
+          S.bench.calls = [H.guessSpec(fn)];
+          return true;
+        }
+      }
+    return false;
+  }
+  /** Kod, testy i harness są dokładnie takie jak w wybranym przykładzie (nic do stracenia przy zmianie). */
+  function isPristine() {
+    if (S.manualMain) return false;
+    const strip = (vs) =>
+      JSON.stringify(vs.map((v) => ({ id: v.id, name: v.name, core: v.core || '', files: v.files })));
+    if (S.exId === '__empty')
+      return (
+        S.variants.length === 1 &&
+        S.variants[0].files.length === 1 &&
+        S.variants[0].files[0].code === EMPTY_CODE &&
+        S.tests === EMPTY_TESTS
+      );
+    const ex = EX.byId(S.exId);
+    if (!ex) return false;
+    // pola z „_” dopisuje generator harnessu (nazwy buforów), nie użytkownik
+    const bench = (b) => JSON.stringify(b, (k, v) => (k.charAt(0) === '_' ? undefined : v));
+    return strip(ex.variants) === strip(S.variants) && ex.tests === S.tests && bench(ex.bench) === bench(S.bench);
+  }
+  /** Stan projektu do zapisu (kod, konfiguracje, model rdzenia, przerwania). */
+  function snapshot() {
+    return {
       v: MODEL_VER,
       exId: S.exId,
       variants: S.variants,
@@ -91,13 +147,28 @@
       irq: S.irq,
       toolchain: S.toolchain,
       manualMain: S.manualMain,
-    });
+      outTol: S.outTol || null,
+    };
+  }
+  function persist() {
+    if (CL.Projects && CL.Projects.save(snapshot())) return;
+    U.store.set('state', snapshot());
   }
   function restore() {
-    const st = U.store.get('state', null);
+    const id = CL.Projects && CL.Projects.init();
+    return applyState(id ? CL.Projects.load(id) : U.store.get('state', null));
+  }
+  /** Wczytanie zapisanego stanu do S; false, gdy stan jest pusty albo uszkodzony. */
+  function applyState(st) {
     if (st && st.variants && st.variants.length) {
       const { core, coreModels, v, ...rest } = st;
+      S.manualMain = null;
+      S.outTol = null;
       Object.assign(S, rest);
+      S.av = 0;
+      S.af = 0;
+      S.fileMode = 'code';
+      S.suggestions = null;
       S.coreModels = {};
       if (v === MODEL_VER && coreModels)
         for (const id in coreModels)
@@ -126,7 +197,21 @@
     if (!S.coreModels[id]) S.coreModels[id] = freshModel(id);
     return S.coreModels[id];
   }
-  CL.App = { S, TABS, loadExample, persist, coreFor, freshModel };
+  CL.App = {
+    S,
+    TABS,
+    loadExample,
+    loadEmpty,
+    EMPTY_CODE,
+    EMPTY_TESTS,
+    autoBench,
+    isPristine,
+    snapshot,
+    applyState,
+    persist,
+    coreFor,
+    freshModel,
+  };
 
   // ------------------------------------------------------------------ navigation
   function setTab(t) {
@@ -307,6 +392,7 @@
         })),
         exId: S.exId,
         tests: S.tests,
+        opaque: !!S.bench.opaque,
       },
       extra || {},
     );
@@ -428,10 +514,10 @@
   <div class="row end"><button class="btn" id="offDemo">Przywróć przykład</button><button class="btn pri" id="offClose">Zamknij</button></div></div>`;
     m.classList.add('show');
     U.$('#offClose').onclick = () => m.classList.remove('show');
-    U.$('#offDemo').onclick = () => {
+    U.$('#offDemo').onclick = async () => {
       m.classList.remove('show');
-      loadExample(S.exId, true);
-      persist();
+      const ex = EX.byId(S.exId) || EX.list[0];
+      if (!(await CL.Projects.replaceCode(ex.title, () => loadExample(ex.id, true)))) return;
       render();
       runAll({ demo: true });
     };
@@ -469,7 +555,10 @@
       }
       if (e.key === 'Escape') U.$('#modal').classList.remove('show');
     });
-    if (!restore()) loadExample('dot');
+    if (!restore()) {
+      loadExample('dot');
+      persist();
+    }
     await R.probe();
     renderStatus();
     const h = (location.hash || '').slice(1);

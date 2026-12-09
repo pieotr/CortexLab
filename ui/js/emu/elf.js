@@ -84,6 +84,8 @@
     if (symtab) {
       const strtab = sections[symtab.link];
       const n = symtab.size / 16;
+      // STT_FILE names the source of the local symbols that follow it (globals come after all locals)
+      let curFile = '';
       for (let i = 1; i < n; i++) {
         const o = symtab.offset + i * 16;
         const name = cstrAt(u8, strtab.offset + dv.getUint32(o, true));
@@ -93,6 +95,11 @@
           shndx = dv.getUint16(o + 14, true);
         const type = info & 15,
           bind = info >>> 4;
+        if (type === 4) {
+          curFile = name;
+          continue;
+        }
+        if (bind !== 0) curFile = '';
         if (name.startsWith('$')) {
           mapping.push({ addr: value & ~1, kind: name[1], shndx });
           continue;
@@ -107,6 +114,7 @@
           bind,
           shndx,
           section: sections[shndx] ? sections[shndx].name : '',
+          file: curFile,
         });
       }
     }
@@ -143,6 +151,11 @@
       parseLines(elf);
     } catch (e) {
       elf.lineError = String(e.message || e);
+    }
+    try {
+      elf.units = parseUnits(elf);
+    } catch (e) {
+      elf.units = [];
     }
     elf.attrs = parseAttrs(elf);
     return elf;
@@ -222,7 +235,18 @@
       17: 'v8-M.main',
       21: 'v8.1-M.main',
     };
-    return { cpu: out[5] || '', arch: archNames[out[6]] || '', fp: out[10] || 0, vfpArgs: out[28] || 0 };
+    // 7 profile ('M' = 77), 10 FP arch, 27 HardFP use (1 = single only), 28 VFP args, 46 DSP, 48 MVE (1 int, 2 int+fp)
+    return {
+      cpu: out[5] || '',
+      arch: archNames[out[6]] || '',
+      archNum: out[6] || 0,
+      profile: out[7] ? String.fromCharCode(out[7]) : '',
+      fp: out[10] || 0,
+      fpUse: out[27] || 0,
+      vfpArgs: out[28] || 0,
+      dsp: out[46] || 0,
+      mve: out[48] || 0,
+    };
   }
 
   // ---------------------------------------------------------------- DWARF .debug_line
@@ -274,6 +298,7 @@
       return i;
     };
     while (p < dl.length) {
+      const unitOff = p;
       const ulen = dv.getUint32(p, true);
       p += 4;
       if (ulen === 0xffffffff) throw new Error('DWARF64 nieobsługiwany');
@@ -393,7 +418,7 @@
         line = 1,
         isStmt = defStmt;
       const emit = () => {
-        rows.push([addr >>> 0, fidx[file] !== undefined ? fidx[file] : -1, line]);
+        rows.push([addr >>> 0, fidx[file] !== undefined ? fidx[file] : -1, line, unitOff]);
       };
       while (p < unitEnd) {
         const op = dl[p++];
@@ -411,7 +436,7 @@
             const next = p + len;
             p++;
             if (sub === 1) {
-              rows.push([addr >>> 0, -2, 0]);
+              rows.push([addr >>> 0, -2, 0, unitOff]);
               addr = 0;
               file = ver >= 5 ? 0 : 1;
               line = 1;
@@ -467,6 +492,225 @@
     elf.lineFiles = files;
   }
 
+  // ---------------------------------------------------------------- DWARF .debug_info: compile units
+  /**
+   * Top-level DIE of every compile unit: source name, build directory, producer (compiler and, for GCC,
+   * the recorded options such as -O2) and the offset of its line program (matches the `unit` of line rows).
+   */
+  function parseUnits(elf) {
+    const di = sectionBytes(elf, '.debug_info'),
+      da = sectionBytes(elf, '.debug_abbrev');
+    if (!di || !da) return [];
+    const dstr = sectionBytes(elf, '.debug_str'),
+      lstr = sectionBytes(elf, '.debug_line_str'),
+      soff = sectionBytes(elf, '.debug_str_offsets');
+    const dv = new DataView(di.buffer, di.byteOffset, di.byteLength);
+    const out = [];
+    let p = 0;
+    const uleb = (b, at) => {
+      let r = 0,
+        s = 0,
+        x;
+      do {
+        x = b[at.p++];
+        r += (x & 0x7f) * 2 ** s;
+        s += 7;
+      } while (x & 0x80);
+      return r;
+    };
+    const sleb = (b, at) => {
+      let r = 0,
+        s = 0,
+        x;
+      do {
+        x = b[at.p++];
+        r += (x & 0x7f) * 2 ** s;
+        s += 7;
+      } while (x & 0x80);
+      if (x & 0x40) r -= 2 ** s;
+      return r;
+    };
+    const abbrevCache = new Map();
+    const abbrevs = (off) => {
+      if (abbrevCache.has(off)) return abbrevCache.get(off);
+      const m = new Map();
+      const at = { p: off };
+      for (;;) {
+        const code = uleb(da, at);
+        if (!code) break;
+        const tag = uleb(da, at);
+        at.p++; // children
+        const attrs = [];
+        for (;;) {
+          const name = uleb(da, at),
+            form = uleb(da, at);
+          if (!name && !form) break;
+          attrs.push([name, form, form === 0x21 ? sleb(da, at) : 0]);
+        }
+        m.set(code, { tag, attrs });
+      }
+      abbrevCache.set(off, m);
+      return m;
+    };
+    while (p + 11 <= di.length) {
+      const ulen = dv.getUint32(p, true);
+      if (ulen === 0xffffffff || ulen === 0) break;
+      const end = p + 4 + ulen;
+      const ver = dv.getUint16(p + 4, true);
+      let abOff,
+        asz,
+        q = p + 6;
+      if (ver >= 5) {
+        const ut = di[q];
+        asz = di[q + 1];
+        abOff = dv.getUint32(q + 2, true);
+        q += 6;
+        if (ut === 4 || ut === 5)
+          q += 8; // skeleton / split: dwo_id
+        else if (ut === 2 || ut === 6) q += 12; // type units: signature + offset
+      } else {
+        abOff = dv.getUint32(q, true);
+        asz = di[q + 4];
+        q += 5;
+      }
+      const at = { p: q };
+      const code = uleb(di, at);
+      const ab = abbrevs(abOff).get(code);
+      if (ab && (ab.tag === 0x11 || ab.tag === 0x41)) {
+        const v = {};
+        const readForm = (form, ic) => {
+          switch (form) {
+            case 0x01:
+              at.p += asz;
+              return asz === 4 ? dv.getUint32(at.p - 4, true) : 0;
+            case 0x05:
+              at.p += 2;
+              return dv.getUint16(at.p - 2, true);
+            case 0x06:
+            case 0x17:
+            case 0x1c:
+            case 0x1d:
+            case 0x13:
+            case 0x1f20:
+            case 0x1f21:
+              at.p += 4;
+              return dv.getUint32(at.p - 4, true);
+            case 0x10:
+              at.p += ver <= 2 ? asz : 4;
+              return 0;
+            case 0x0e:
+              at.p += 4;
+              return { str: dv.getUint32(at.p - 4, true) };
+            case 0x1f:
+              at.p += 4;
+              return { lstr: dv.getUint32(at.p - 4, true) };
+            case 0x07:
+            case 0x14:
+            case 0x20:
+            case 0x24:
+              at.p += 8;
+              return 0;
+            case 0x1e:
+              at.p += 16;
+              return 0;
+            case 0x08: {
+              const s = cstrAt(di, at.p);
+              at.p += new TextEncoder().encode(s).length + 1;
+              return s;
+            }
+            case 0x09:
+            case 0x18: {
+              const l = uleb(di, at);
+              at.p += l;
+              return 0;
+            }
+            case 0x0a:
+              at.p += 1 + di[at.p];
+              return 0;
+            case 0x03:
+              at.p += 2 + dv.getUint16(at.p, true);
+              return 0;
+            case 0x04:
+              at.p += 4 + dv.getUint32(at.p, true);
+              return 0;
+            case 0x0b:
+            case 0x0c:
+            case 0x11:
+              return di[at.p++];
+            case 0x12:
+              at.p += 2;
+              return 0;
+            case 0x0d:
+              return sleb(di, at);
+            case 0x0f:
+            case 0x15:
+            case 0x1b:
+            case 0x22:
+            case 0x23:
+            case 0x1f01:
+              return uleb(di, at);
+            case 0x1a:
+            case 0x1f02:
+              return { strx: uleb(di, at) };
+            case 0x25:
+              return { strx: di[at.p++] };
+            case 0x26:
+              at.p += 2;
+              return { strx: dv.getUint16(at.p - 2, true) };
+            case 0x27:
+              at.p += 3;
+              return { strx: di[at.p - 3] | (di[at.p - 2] << 8) | (di[at.p - 1] << 16) };
+            case 0x28:
+              at.p += 4;
+              return { strx: dv.getUint32(at.p - 4, true) };
+            case 0x29:
+              at.p += 1;
+              return 0;
+            case 0x2a:
+              at.p += 2;
+              return 0;
+            case 0x2b:
+              at.p += 3;
+              return 0;
+            case 0x2c:
+              at.p += 4;
+              return 0;
+            case 0x19:
+              return 1;
+            case 0x21:
+              return ic;
+            case 0x16:
+              return readForm(uleb(di, at), ic);
+            default:
+              throw new Error('Nieznany DW_FORM 0x' + form.toString(16));
+          }
+        };
+        for (const [name, form, ic] of ab.attrs) v[name] = readForm(form, ic);
+        const strBase = typeof v[0x72] === 'number' ? v[0x72] : 8;
+        const s = (x) => {
+          if (x == null || typeof x === 'string') return x || '';
+          if (x.str !== undefined) return dstr ? cstrAt(dstr, x.str) : '';
+          if (x.lstr !== undefined) return lstr ? cstrAt(lstr, x.lstr) : '';
+          if (x.strx !== undefined && soff && dstr) {
+            const o = strBase + 4 * x.strx;
+            if (o + 4 > soff.length) return '';
+            return cstrAt(dstr, new DataView(soff.buffer, soff.byteOffset, soff.byteLength).getUint32(o, true));
+          }
+          return '';
+        };
+        out.push({
+          name: s(v[0x03]),
+          compDir: s(v[0x1b]),
+          producer: s(v[0x25]),
+          lang: typeof v[0x13] === 'number' ? v[0x13] : 0,
+          stmtList: typeof v[0x10] === 'number' ? v[0x10] : -1,
+        });
+      }
+      p = end;
+    }
+    return out;
+  }
+
   function lineFor(elf, addr) {
     const L = elf.lines;
     if (!L || !L.length) return null;
@@ -484,7 +728,15 @@
     // walk back over end-of-sequence markers at same address
     const r = L[best];
     if (r[1] === -2) return null;
-    return { file: elf.lineFiles[r[1]] || '?', line: r[2] };
+    return { file: elf.lineFiles[r[1]] || '?', line: r[2], unit: r[3] };
+  }
+
+  /** Compile unit (from .debug_info) whose line program covers addr, or null. */
+  function unitAt(elf, addr) {
+    const lf = lineFor(elf, addr);
+    if (!lf || !elf.units || !elf.units.length) return null;
+    if (!elf._ubs) elf._ubs = new Map(elf.units.map((u) => [u.stmtList, u]));
+    return elf._ubs.get(lf.unit) || null;
   }
 
   function funcAt(elf, addr) {
@@ -567,5 +819,17 @@
     return n.replace(/\.(constprop|isra|part|lto_priv|cold|clone|specialized|llvm)\.?\d*/g, '').replace(/\.\d+$/, '');
   }
 
-  CL.ELF = { parseELF, lineFor, funcAt, sym, codeRanges, sizeStats, baseName, SHF_ALLOC, SHF_EXEC, SHF_WRITE };
+  CL.ELF = {
+    parseELF,
+    lineFor,
+    unitAt,
+    funcAt,
+    sym,
+    codeRanges,
+    sizeStats,
+    baseName,
+    SHF_ALLOC,
+    SHF_EXEC,
+    SHF_WRITE,
+  };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

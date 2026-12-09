@@ -1,0 +1,188 @@
+'use strict';
+// Output consistency across builds and variants (no unit tests needed) and printf/fopen capture.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { CL, load } = require('./helpers.js');
+
+load(['app/util.js', 'app/cparse.js', 'app/harness.js', 'app/examples.js', 'app/runner.js']);
+const R = CL.Runner;
+
+const f32 = (name, values) => ({ name, type: 'f32', values: values.map(Math.fround) });
+const i32 = (name, values) => ({ name, type: 'i32', values });
+const build = (key, outputs, files) => ({ key, variant: key.split('|')[0], outputs, files: files || [] });
+const ulpUp = (x, n) => {
+  const b = new Float32Array([x]);
+  new Int32Array(b.buffer)[0] += n;
+  return b[0];
+};
+
+test('integers must match bit for bit, floats may differ by rounding', () => {
+  const ref = [f32('f → y', [1, 2, 3]), i32('f → idx', [4, 5, 6])];
+  const c = R.outputConsistency(
+    [
+      build('A|O0', ref),
+      build('A|O2', [f32('f → y', [1, 2, 3]), i32('f → idx', [4, 5, 6])]),
+      build('A|O3', [f32('f → y', [1, ulpUp(2, 2), 3]), i32('f → idx', [4, 5, 6])]),
+      build('A|Ofast', [f32('f → y', [1, 2, 3.5]), i32('f → idx', [4, 5, 6])]),
+      build('A|Os', [f32('f → y', [1, 2, 3]), i32('f → idx', [4, 5, 7])]),
+    ],
+    'A|O0',
+  );
+  assert.equal(c.cells.get('A|O2').cls, 'same');
+  assert.equal(c.cells.get('A|O3').cls, 'round', 'two ULP is rounding (FMA, order of additions)');
+  assert.equal(c.cells.get('A|Ofast').cls, 'float', 'far beyond rounding');
+  assert.equal(c.cells.get('A|Os').cls, 'int', 'one integer off is an error');
+  assert.equal(R.OUT_CLASS[c.cells.get('A|Os').cls].level, 2);
+  const row = c.cells.get('A|Os').row.get(1);
+  assert.equal(row.first, 2);
+  assert.equal(row.diff, 1);
+  assert.deepEqual(
+    c.rows.map((r) => r.name),
+    ['f → y', 'f → idx'],
+  );
+});
+
+test('variants with other function names are matched by parameter name, then by position', () => {
+  const pairs = R.pairOutputs(
+    [f32('fir_ref → out', [1]), f32('fir_ref → wynik', [2])],
+    [f32('fir_fast → out', [1]), f32('fir_fast → wynik', [2])],
+  );
+  assert.deepEqual(
+    pairs.map((p) => [p.o.name, p.r.name, p.how]),
+    [
+      ['fir_fast → out', 'fir_ref → out', 'arg'],
+      ['fir_fast → wynik', 'fir_ref → wynik', 'arg'],
+    ],
+  );
+  const pos = R.pairOutputs([f32('a', [1]), i32('b', [2])], [f32('x', [1]), i32('y', [2])]);
+  assert.deepEqual(
+    pos.map((p) => p.how),
+    ['pos', 'pos'],
+  );
+  const miss = R.pairOutputs([f32('a', [1]), f32('b', [2])], [f32('a', [1])]);
+  assert.equal(miss[1].how, 'missing');
+  assert.equal(R.classifyPair(miss[1]).cls, 'shape');
+});
+
+test('q15 against float is not compared value by value', () => {
+  const p = { o: { name: 'q', type: 'i16', values: [16384] }, r: f32('q', [0.5]), how: 'pos' };
+  assert.equal(R.classifyPair(p).cls, 'skip');
+});
+
+test('variant summary: configurations among themselves and against the reference', () => {
+  const c = R.outputConsistency(
+    [
+      build('A|O0', [f32('y', [1, 2])]),
+      build('A|O2', [f32('y', [1, 2])]),
+      build('B|O0', [f32('y', [1, 2.001])]),
+      build('B|O2', [f32('y', [1, ulpUp(2.001, 1)])]),
+    ],
+    'A|O0',
+  );
+  const b = c.variants.find((v) => v.id === 'B');
+  assert.equal(b.ref, 'B|O0', 'variant compared within itself at the reference configuration');
+  assert.equal(b.inner, 'round');
+  assert.equal(b.vsRef, 'float');
+  assert.equal(c.variants.find((v) => v.id === 'A').inner, 'same');
+});
+
+test('no outputs at all is reported, not hidden as success', () => {
+  const c = R.outputConsistency([build('A|O0', []), build('A|O2', [])], 'A|O0');
+  assert.equal(c.empty, true);
+});
+
+test('printed text: integers exact, printed floats may differ in the last digit', () => {
+  assert.equal(R.compareText('a 1\nb 2\n', 'a 1\nb 2\n').cls, 'same');
+  assert.equal(R.compareText('x;0.3333\n', 'x;0.3334\n').cls, 'round');
+  assert.equal(R.compareText('x;1.5e-03\n', 'x;1.6e-03\n').cls, 'round');
+  assert.equal(R.compareText('x;0.3333\n', 'x;0.3400\n').cls, 'float');
+  const t = R.compareText('n=1\nn=2\n', 'n=1\nn=3\n');
+  assert.equal(t.cls, 'int');
+  assert.equal(t.line, 2);
+  assert.equal(R.compareText('ok\n', 'blad\n').cls, 'text');
+  const c = R.outputConsistency(
+    [
+      build('A|O0', [], [{ name: 'stdout', text: 'sum=10\n' }]),
+      build('A|O2', [], [{ name: 'stdout', text: 'sum=11\n' }]),
+    ],
+    'A|O0',
+  );
+  assert.equal(c.cells.get('A|O2').cls, 'int');
+  assert.equal(c.rows[0].kind, 'file');
+});
+
+test('compareOutputs keeps its shape and handles f64', () => {
+  const r = R.compareOutputs(
+    [{ name: 'd', type: 'f64', values: [1, 2] }],
+    [{ name: 'd', type: 'f64', values: [1, 2 + 2 ** -51] }],
+  );
+  assert.equal(r[0].diff, 1);
+  assert.ok(r[0].scaleUlp > 0 && r[0].scaleUlp < 4, 'f64 ULP of scale');
+  assert.equal(R.compareOutputs([], [f32('x', [1])])[0].missing, true);
+});
+
+// ---- printf / fopen in a real GCC build (newlib-nano), executed by the emulator
+const HAVE_GCC = spawnSync('arm-none-eabi-gcc', ['--version'], { stdio: 'ignore' }).status === 0;
+test(
+  'printf and fopen/fprintf output is captured per build',
+  { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
+  () => {
+    const rt = path.join(__dirname, '..', '..', 'runtime');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-stdio-'));
+    fs.writeFileSync(
+      path.join(dir, 'prog.c'),
+      `#include <stdio.h>
+#include "cl_harness.h"
+int main(void)
+{
+  printf("start %d\\n", 42);
+  FILE *f = fopen("wyniki.csv", "w");
+  if (!f) cl_exit(1);
+  for (int i = 0; i < 3; i++) fprintf(f, "%d;%.3f\\n", i, 0.5 * i);
+  fclose(f);
+  printf("koniec");
+  fflush(stdout);
+  cl_exit(0);
+}
+`,
+    );
+    const flags = ['-mcpu=cortex-m4', '-mthumb', '-mfloat-abi=hard', '-mfpu=fpv4-sp-d16', '-O2', '-ffunction-sections'];
+    const r = spawnSync(
+      'arm-none-eabi-gcc',
+      [
+        ...flags,
+        '-DCL_SIM=1',
+        '-I',
+        rt,
+        '-T',
+        path.join(rt, 'cl_link.ld'),
+        '-Wl,--gc-sections',
+        '-nostartfiles',
+        '--specs=nano.specs',
+        '--specs=nosys.specs',
+        '-u',
+        '_printf_float',
+        path.join(rt, 'cl_startup.c'),
+        path.join(rt, 'cl_harness.c'),
+        'prog.c',
+        '-o',
+        'p.elf',
+      ],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const run = CL.Machine.run(CL.ELF.parseELF(fs.readFileSync(path.join(dir, 'p.elf'))), {
+      core: CL.Timing.CORES.m4,
+      maxIns: 40e6,
+    });
+    assert.equal(run.halted.kind, 'exit');
+    assert.equal(run.halted.code, 0);
+    const by = Object.fromEntries(run.files.map((f) => [f.name, f.text]));
+    assert.equal(by.stdout, 'start 42\nkoniec');
+    assert.equal(by['wyniki.csv'], '0;0.000\n1;0.500\n2;1.000\n');
+  },
+);

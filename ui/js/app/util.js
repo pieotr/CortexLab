@@ -52,9 +52,35 @@
         return d;
       }
     },
+    /** false, gdy zapis się nie udał (brak miejsca albo zablokowany localStorage). */
     set(k, v) {
       try {
         localStorage.setItem('cortexlab:' + k, JSON.stringify(v));
+        return true;
+      } catch (e) {
+        return false;
+      }
+    },
+    remove(k) {
+      try {
+        localStorage.removeItem('cortexlab:' + k);
+      } catch (e) {
+        /* storage unavailable */
+      }
+    },
+  };
+  /** Pamięć jednej karty przeglądarki (sessionStorage): każda karta może mieć otwarty inny projekt. */
+  U.tabStore = {
+    get(k) {
+      try {
+        return sessionStorage.getItem('cortexlab:' + k);
+      } catch (e) {
+        return null;
+      }
+    },
+    set(k, v) {
+      try {
+        sessionStorage.setItem('cortexlab:' + k, v);
       } catch (e) {
         /* storage unavailable */
       }
@@ -184,6 +210,17 @@
     });
     return html;
   };
+  /** Pobranie pliku wygenerowanego w przeglądarce. */
+  U.download = (name, data, mime) => {
+    const url = URL.createObjectURL(data instanceof Blob ? data : new Blob([data], { type: mime || 'text/plain' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   // dialogi w stronie (prompt/confirm są blokowane w ramkach sandbox)
   U.dialog = (title, opts) =>
     new Promise((res) => {
@@ -205,6 +242,28 @@
           if (e.key === 'Enter') done(inp.value.trim());
         };
       } else document.getElementById('dlgOk').focus();
+    });
+  /** Wybór jednej z kilku opcji. choices: [{id, label, pri}]; zwraca id albo null (Anuluj / Esc). */
+  U.choose = (title, text, choices) =>
+    new Promise((res) => {
+      const m = document.getElementById('modal');
+      m.innerHTML = `<div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgT"><h2 id="dlgT">${U.esc(title)}</h2>${text ? `<p class="muted">${U.esc(text)}</p>` : ''}<div class="row end"><button class="btn" data-ch="">Anuluj</button>${choices.map((c, i) => `<button class="btn${c.pri ? ' pri' : ''}" data-ch="${i + 1}">${U.esc(c.label)}</button>`).join('')}</div></div>`;
+      m.classList.add('show');
+      const done = (v) => {
+        m.classList.remove('show');
+        obs.disconnect();
+        res(v);
+      };
+      // zamknięcie modala z zewnątrz (Esc) = Anuluj
+      const obs = new MutationObserver(() => {
+        if (!m.classList.contains('show')) done(null);
+      });
+      obs.observe(m, { attributes: true, attributeFilter: ['class'] });
+      m.querySelectorAll('[data-ch]').forEach(
+        (b) => (b.onclick = () => done(b.dataset.ch ? choices[+b.dataset.ch - 1].id : null)),
+      );
+      const pri = m.querySelector('.btn.pri');
+      if (pri) pri.focus();
     });
   CL.U = U;
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

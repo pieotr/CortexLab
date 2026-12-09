@@ -22,15 +22,20 @@ Zwykły JavaScript bez bundlera. Każdy plik to funkcja natychmiastowa, która d
 
 | Katalog | Pliki | Rola |
 |---|---|---|
-| `emu/` | `thumb.js` | dekoder Thumb/Thumb-2 (ARMv6-M, ARMv7E-M z DSP, FPv4-SP, FPv5-DP, ARMv8-M Mainline) i wykonanie instrukcji |
-| | `elf.js` | parser ELF32, symbole, linie DWARF (v2–v5), statystyki rozmiaru |
+| `emu/` | `thumb.js` | dekoder Thumb/Thumb-2 (ARMv6-M, ARMv7E-M z DSP, FPv4-SP, FPv5-DP, ARMv8-M Mainline, Armv8.1-M: pętle LE/LETP) i wykonanie instrukcji |
+| | `mve_tab.js`, `mve.js` | Helium (MVE) i pozostałe instrukcje Armv8.1-M: tablica kodowań generowana z opisu instrukcji LLVM (`tools/gen_mve.py`) i semantyka (predykacja VPT, LETP, float32/float16, gather/scatter) |
+| | `elf.js` | parser ELF32, symbole (z plikiem źródłowym z `STT_FILE`), linie DWARF (v2–v5), jednostki kompilacji z `.debug_info` (nazwa, katalog, `DW_AT_producer`), statystyki rozmiaru |
 | | `timing.js` | modele czasowe rdzeni, predykcja skoków, pamięć, tryby potoku |
 | | `nvic.js` | wyjątki, NVIC, SysTick, symulowane źródła przerwań, raport |
 | | `machine.js` | mapa pamięci, rejestry systemowe, uruchomienie programu, protokół harnessu, profil |
 | `app/` | `main.js` | stan aplikacji, nawigacja, uruchamianie porównań |
-| | `runner.js` | komunikacja z helperem, dane demo, metryki |
+| | `projects.js` | projekty w `localStorage`, projekt otwarty w karcie w `sessionStorage`, ostrzeżenia o innej karcie (`storage`, `BroadcastChannel`), eksport i import `.json`, import plików `.c`/`.h` |
+| | `outputs.js` | zakładka Wyjścia: zgodność wyjść wszystkich buildów (klasy z `runner.js`), podgląd wartości, tekstu i plików |
+| | `runner.js` | komunikacja z helperem, dane demo, metryki, porównanie wyjść (dopasowanie, klasy różnic, tekst) |
 | | `harness.js`, `cparse.js` | generowanie `main()` z sygnatury funkcji, lekki parser C |
 | | `views*.js`, `pipeline.js`, `charts.js`, `editor.js` | widoki zakładek |
+| | `elfan.js` | analiza ELF bez interfejsu: kategorie funkcji, bloki podstawowe, dominatory i pętle naturalne, koszt bloków z modelu potoku, koszt linii C, reguły sugestii na kodzie maszynowym |
+| | `elfview.js` | zakładka ELF: skład kodu, rankingi, gorące miejsca, widok funkcji w C/asm, źródła z folderu albo helpera |
 | | `lessons.js`, `examples.js`, `suggest.js`, `optimizer.js` | lekcje, przykłady, reguły sugestii, autooptymalizator |
 | `data/` | `isa.js`, `cmsis_catalog.js` | opis instrukcji, katalog CMSIS-DSP |
 
@@ -95,6 +100,11 @@ komunikują się z emulatorem instrukcją `BKPT #kod` z argumentami w R0–R3; e
 | 0x40 / 0x41 | początek / koniec testu (`TEST`) |
 | 0x50 | wyjście danych (`CL_OUTPUT_*`) |
 | 0x60 | komunikat tekstowy (`CL_LOG`) |
+| 0x61 / 0x62 / 0x63 | `_write(fd, bufor, długość)` / `_open(nazwa, flagi)` → fd / `_close(fd)`: `printf` i pliki z newlib |
+
+`cl_harness.c` definiuje słabe (`weak`) `_write`, `_open`, `_close`, `_read`, `_lseek`, `_isatty` i `_fstat`, gdy
+kompilator ma newlib, więc własne `syscalls.c` projektu ma pierwszeństwo, a nieużywane funkcje wycina
+`--gc-sections`. Emulator zbiera stdout, stderr i zapisane pliki (do 1 MiB każdy) w `run.files`.
 
 Bez `CL_SIM` te same makra mierzą czas licznikiem `DWT->CYCCNT`, więc benchmark można uruchomić na płytce.
 

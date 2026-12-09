@@ -17,7 +17,8 @@
   <tr><td>Cortex-M0+</td><td class="n">2</td><td>1 / cykl</td><td>2 cykle</td></tr>
   <tr><td>Cortex-M3, M4</td><td class="n">3 (+ prefetch)</td><td>1 / cykl</td><td>1 + P (P = 1…3, model przyjmuje 2)</td></tr>
   <tr><td>Cortex-M33</td><td class="n">3</td><td>1 / cykl</td><td>ARM nie publikuje; model przyjmuje jak M4</td></tr>
-  <tr><td>Cortex-M7</td><td class="n">6</td><td>do 2 / cykl (dual-issue)</td><td>trafiona predykcja: 1 cykl, skok może iść w parze z inną instrukcją; chybiona: kilka cykli (ARM nie publikuje dokładnej wartości, model przyjmuje 7)</td></tr></tbody></table>
+  <tr><td>Cortex-M7</td><td class="n">6</td><td>do 2 / cykl (dual-issue)</td><td>trafiona predykcja: 1 cykl, skok może iść w parze z inną instrukcją; chybiona: kilka cykli (ARM nie publikuje dokładnej wartości, model przyjmuje 7)</td></tr>
+  <tr><td>Cortex-M55</td><td class="n">4</td><td>do 2 / cykl tylko dla par instrukcji 16-bitowych; Helium: wektor 128-bit w 2 taktach</td><td>B: 2 cykle, przewidziany skok wstecz i LE: bez kary (Arm Cortex-M55 Software Optimization Guide)</td></tr></tbody></table>
   <p>Potok psują trzy rzeczy. <b>Zależności</b>: instrukcja potrzebuje wyniku, którego jeszcze nie ma. <b>Instrukcje wielocyklowe</b>: LDR, dzielenie, VDIV, PUSH z wieloma rejestrami. <b>Skoki</b>: po wykonanym skoku pobrane instrukcje idą do kosza i potok napełnia się od nowa.</p>`,
       widget: {
         variants: [
@@ -613,6 +614,100 @@ memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu; kompilator złoży 
         html: `<p>W odróżnieniu od M4, rozszerzenie DSP (SMLAD, QADD16…) i FPU są w M33 <b>opcjonalne</b>: producent decyduje. STM32L5/U5/H5 mają oba. Kompilator wie o tym z <code>-mcpu=cortex-m33</code> (z DSP) albo <code>-mcpu=cortex-m33+nodsp</code>. ARM nie publikuje tabeli czasów instrukcji dla M33. Model CortexLab przyjmuje wartości z M4 (też 3-etapowy potok, jednocyklowy MAC), więc lekcje M4 o SIMD i FPU dotyczą M33 w przybliżeniu.</p>`,
       },
     ],
+    m55: [
+      {
+        id: 'm55_helium',
+        title: 'Helium (MVE): wektor 128 bitów w dwóch taktach',
+        html: `<p>Cortex-M55 (np. STM32N6) ma rozszerzenie wektorowe <b>Helium</b>: 8 rejestrów Q po 128 bitów, czyli 4 floaty, 8 wartości q15 albo 16 bajtów naraz. Rdzeń liczy wektor w dwóch <b>taktach</b> (beatach) po 64 bity, więc pojedyncza instrukcja wektorowa trwa ok. 2 cykle. Kolejna instrukcja z innej jednostki (odczyt/zapis, liczby całkowite, mnożenie/FPU) może zacząć się, zanim poprzednia skończy drugi takt. Dzięki temu odczyt i mnożenie z akumulacją nakładają się w pętli.</p>
+  <p>Kompilator generuje Helium sam (autowektoryzacja przy <code>-O2</code>/<code>-O3</code> i <code>-mcpu=cortex-m55</code>), a ręcznie można użyć funkcji z <code>arm_mve.h</code> (<code>vldrwq_s32</code>, <code>vmladavaq_s32</code>…). CMSIS-DSP ma gotowe wersje Helium większości funkcji.</p>`,
+        widget: {
+          variants: [
+            {
+              id: 'm55_dot_s',
+              label: 'iloczyn skalarny: skalarnie',
+              loop: true,
+              per: 1,
+              asm: 'l: ldr r3, [r0], #4\nldr r5, [r1], #4\nmla r4, r3, r5, r4\nsubs r2, r2, #1\nbne l',
+              c: ['x = *a++;', 'y = *b++;', 's += x * y;', 'n--;', 'if (n) goto l;'],
+              csrc: 'for (int i = 0; i < n; i++) s += a[i] * b[i];',
+            },
+            {
+              id: 'm55_dot_v',
+              label: 'iloczyn skalarny: Helium',
+              loop: true,
+              per: 4,
+              asm: 'l: vldrw.u32 q0, [r0], #16\nvldrw.u32 q1, [r1], #16\nvmladava.s32 r4, q0, q1\nletp lr, l',
+              c: [
+                'x = vldrwq_s32(a); a += 4;',
+                'y = vldrwq_s32(b); b += 4;',
+                's = vmladavaq_s32(s, x, y);',
+                'n -= 4; if (n > 0) goto l;   /* LETP: ostatnia iteracja z maską */',
+              ],
+              csrc: 'for (int i = 0; i < n; i += 4) {\n  mve_pred16_t p = vctp32q(n - i);\n  s = vmladavaq_p_s32(s, vldrwq_z_s32(a + i, p), vldrwq_z_s32(b + i, p), p);\n}',
+            },
+          ],
+        },
+        after: `<p>Wynik jest liczony dla 4 elementów na iterację. Ostatnia, niepełna iteracja nie potrzebuje osobnej pętli „ogona”: <code>DLSTP</code>/<code>LETP</code> same maskują nadmiarowe elementy.</p>`,
+      },
+      {
+        id: 'm55_lob',
+        title: 'Pętle bez narzutu: DLS/WLS/LE i LETP',
+        html: `<p>Armv8.1-M dodaje instrukcje pętli sprzętowej (Low Overhead Branch). <code>DLS lr, rN</code> (albo <code>WLS</code>, które od razu pomija pustą pętlę) ustawia licznik, a <code>LE lr, etykieta</code> na końcu zmniejsza go i skacze. Rdzeń zapamiętuje początek i koniec pętli, więc od drugiej iteracji skok wstecz nic nie kosztuje: nie trzeba <code>SUBS</code> + <code>BNE</code>. Wersja <code>DLSTP</code>/<code>LETP</code> dodatkowo maskuje ostatnią iterację wektorową.</p>
+  <p>GCC i clang same zamieniają zwykłe pętle <code>for</code> na DLS/LE przy <code>-O2</code> dla <code>-mcpu=cortex-m55</code>. Pierwsze przejście kosztuje kilka cykli (rdzeń dopiero uczy się adresów pętli).</p>`,
+        widget: {
+          variants: [
+            {
+              id: 'm55_loop_bne',
+              label: 'SUBS + BNE',
+              loop: true,
+              per: 1,
+              asm: 'l: adds r0, r0, r1\nsubs r2, #1\nbne l',
+              c: ['s += x;', 'n--;', 'if (n) goto l;'],
+              csrc: 'for (int i = 0; i < n; i++) s += x;',
+            },
+            {
+              id: 'm55_loop_le',
+              label: 'LE (pętla sprzętowa)',
+              loop: true,
+              per: 1,
+              asm: 'l: adds r0, r0, r1\nle lr, l',
+              c: ['s += x;', 'if (--lr) goto l;   /* bez kosztu od 2. iteracji */'],
+              csrc: 'for (int i = 0; i < n; i++) s += x;   /* kompilator: dls lr, n … le lr */',
+            },
+          ],
+        },
+      },
+      {
+        id: 'm55_pair',
+        title: 'Pary instrukcji 16-bitowych',
+        html: `<p>M55 może wydać dwie instrukcje w jednym cyklu, ale tylko gdy obie są <b>16-bitowe</b>, niezależne od siebie i razem czytają najwyżej 3 rejestry (Software Optimization Guide). Instrukcje 32-bitowe (<code>add.w</code>, odczyty z dużym przesunięciem, operacje z przesuniętym argumentem) zawsze idą pojedynczo. Dlatego <code>-Os</code>, który woli krótkie kodowania, bywa na M55 szybszy, niż można by się spodziewać.</p>`,
+        widget: {
+          variants: [
+            {
+              id: 'm55_p16',
+              label: '16-bit niezależne',
+              asm: 'adds r0, #1\nadds r1, #1\nadds r2, #1\nadds r3, #1',
+              c: ['a++;', 'b++;   /* w parze z a++ */', 'c++;', 'd++;'],
+              csrc: 'a++; b++; c++; d++;',
+            },
+            {
+              id: 'm55_p32',
+              label: '32-bit (add.w)',
+              asm: 'add.w r0, r0, #1\nadd.w r1, r1, #1\nadd.w r2, r2, #1\nadd.w r3, r3, #1',
+              c: ['a++;', 'b++;', 'c++;', 'd++;'],
+              csrc: 'a++; b++; c++; d++;   /* kodowanie 32-bitowe: bez par */',
+            },
+            {
+              id: 'm55_pdep',
+              label: '16-bit zależne',
+              asm: 'adds r0, #1\nadds r0, #1\nadds r0, #1\nadds r0, #1',
+              c: ['a++;', 'a++;', 'a++;', 'a++;'],
+              csrc: 'a += 4;   /* zapisane jako cztery kroki */',
+            },
+          ],
+        },
+      },
+    ],
   };
   const CORE_TAB = [
     ['wspolne', 'Wspólne'],
@@ -621,8 +716,9 @@ memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu; kompilator złoży 
     ['m4', 'M4'],
     ['m7', 'M7'],
     ['m33', 'M33'],
+    ['m55', 'M55'],
   ];
-  const LESSON_CORE = { wspolne: null, m0: 'm0', m3: 'm3', m4: 'm4', m7: 'm7', m33: 'm33' };
+  const LESSON_CORE = { wspolne: null, m0: 'm0', m3: 'm3', m4: 'm4', m7: 'm7', m33: 'm33', m55: 'm55' };
   const ALL = [...COMMON.map((l) => Object.assign(l, { sec: 'wspolne' }))];
   for (const [k, list] of Object.entries(CORE_LESSONS)) for (const l of list) ALL.push(Object.assign(l, { sec: k }));
 
@@ -724,7 +820,7 @@ memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu; kompilator złoży 
       );
     if (bp) parts.push(`${bp} ${pl(bp, 'cykl', 'cykle', 'cykli')} na ponowne napełnienie potoku po skoku`);
     let tail = '';
-    if (core.dual) {
+    if (core.dual || core.m55) {
       if (pairs)
         parts.push(
           `${pairs} ${pl(pairs, 'instrukcja poszła', 'instrukcje poszły', 'instrukcji poszło')} w parze z poprzednią (dual-issue)`,
@@ -817,8 +913,9 @@ memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu; kompilator złoży 
     );
     U.$$('[data-ex]', el).forEach(
       (b) =>
-        (b.onclick = () => {
-          CL.App.loadExample(b.dataset.ex, true);
+        (b.onclick = async () => {
+          const ex = CL.Examples.byId(b.dataset.ex);
+          if (!(await CL.Projects.replaceCode(ex.title, () => CL.App.loadExample(b.dataset.ex, true)))) return;
           if (LESSON_CORE[S.lsec] && !S.cores.includes(LESSON_CORE[S.lsec])) {
             S.cores.push(LESSON_CORE[S.lsec]);
           }

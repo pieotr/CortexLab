@@ -142,6 +142,8 @@ def build_bench(
         cmd = [tc["path"], *link, *objs, *extra_objs, *clang_runtime_objs(tc, cfg), "-o", str(elf)]
     else:
         link += ["-nostartfiles", "--specs=nano.specs", "--specs=nosys.specs"]
+        if uses_float_printf(user_texts):
+            link += ["-u", "_printf_float"]  # newlib-nano bez tego pomija %f/%e/%g
         cmd = [tc["path"], *link, *objs, *extra_objs, "-lm", "-o", str(elf)]
     code, out, _ = run(cmd)
     cmds.append(quote_cmd(cmd))
@@ -151,6 +153,15 @@ def build_bench(
         undefined = sorted(set(re.findall(r"undefined (?:reference to|symbol:?) [`'\"]?([A-Za-z_][\w.$]*)", out)))
         return {"ok": False, "stage": "link", "log": "\n".join(log), "cmds": cmds, "undefined": undefined}
     return {"ok": True, "elf": str(elf), "log": "\n".join(log), "cmds": cmds}
+
+
+_PRINTF_RE = re.compile(r"\b(?:[sfv]?n?printf|printf)\s*\(")
+_FLOAT_FMT_RE = re.compile(r"%[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?l?[fFeEgGaA]")
+
+
+def uses_float_printf(texts: list[str]) -> bool:
+    """True when user code formats floats with printf-family functions (needs ``-u _printf_float``)."""
+    return any(_PRINTF_RE.search(t) and _FLOAT_FMT_RE.search(t) for t in texts)
 
 
 def make_stubs(names: list[str]) -> str:

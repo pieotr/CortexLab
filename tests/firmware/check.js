@@ -15,7 +15,7 @@ function unitExpectations(config) {
 }
 
 function coreOf(config) {
-  return (config.match(/^(m0p|m0|m33|m3|m4|m7)(?=_|$)/) || [])[1] || 'm4';
+  return (config.match(/^(m0p|m0|m33|m3|m4|m55|m7)(?=_|$)/) || [])[1] || 'm4';
 }
 
 function compareWithHost(run, reference) {

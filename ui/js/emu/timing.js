@@ -9,6 +9,10 @@
  * Cortex-M7: dual-issue. Reguły parowania i latencje z niezależnych pomiarów na STM32H730
  *   (quinapalus.com/cm7cycles.html) uzupełnione modelem gcc/config/arm/cortex-m7.md; predykcja skoków
  *   (licznik 2-bitowy + BTAC), cache I/D albo TCM. Kara za błędną predykcję to założenie modelu.
+ * Cortex-M55: Arm Cortex-M55 Software Optimization Guide (102692_0101_03): in-order, dual-issue tylko par
+ *   instrukcji 16-bitowych (kolumna "Dual-issue"), latencje i przepustowości z tabel SOG, pętle LOB (LE bez
+ *   narzutu od drugiej iteracji), Helium (MVE): 2 takty na instrukcję, potoki LS/I/F/SY, nakładanie taktu 1
+ *   starszej instrukcji z taktem 0 nowszej, gdy używają różnych potoków (rozdz. 4.1 SOG).
  * Przerwania: wejście według ARM (M0 16, M0+ 15, M3/M4/M33 12, M7 12–14 cykli), tail-chaining 6 według TRM
  *   M3/M4; wyjście, tail-chaining pozostałych rdzeni i koszt odkładania FPU to założenia modelu.
  * Źródło każdej wartości domyślnej opisuje PROVENANCE (pokazywane w Ustawieniach).
@@ -220,8 +224,80 @@
       mem: { model: 'tcm' },
       gcc: { cpu: 'cortex-m7', fpu: 'fpv5-d16' },
     }),
+    m55: core({
+      id: 'm55',
+      name: 'Cortex-M55 (Helium, FPv5-DP + FP16)',
+      short: 'M55',
+      family: 'STM32N6',
+      clockMHz: 800,
+      arch: 'v81m',
+      m55: true,
+      mve: true,
+      stages: 4,
+      hasDP: true,
+      fpv5: true,
+      // skoki (SOG tab. 3-1, 3-2): koszt całkowity = 1 + kara
+      branchP: 1,
+      blP: 1,
+      retP: 1,
+      bxP: 2,
+      cbP: 2,
+      ldPcP: 3,
+      leFirst: 3,
+      wlsSkip: 3,
+      // liczby całkowite (tab. 3-3…3-14)
+      aluLat: 1,
+      cxLat: 2,
+      mulLat: 2,
+      ldLat: 2,
+      aguPenalty: 0,
+      // FPU skalarne (tab. 3-15)
+      fpAddLat: 2,
+      fpMulLat: 2,
+      fpArithLat: 2,
+      fpMovLat: 2,
+      fpCvtLat: 2,
+      fpCmpLat: 2,
+      fpXferLat: 2,
+      fpMacLat: 2,
+      fpMacOcc: 1,
+      fpMlaLat: 4,
+      fpMlaOcc: 3,
+      fpDivLat: 16,
+      fpDivOcc: 15,
+      hpDivLat: 9,
+      hpDivOcc: 8,
+      dpAddLat: 15,
+      dpAddOcc: 14,
+      dpMulLat: 21,
+      dpMulOcc: 20,
+      dpMacLat: 24,
+      dpMacOcc: 23,
+      dpMlaLat: 36,
+      dpMlaOcc: 35,
+      dpDivLat: 29,
+      dpDivOcc: 28,
+      fpLdLat: 2,
+      // Helium (tab. 3-16…3-21)
+      mveIntLat: 1,
+      mveMulLat: 2,
+      mveLdLat: 1,
+      mveIlLat: 2,
+      mveRedLat: 3,
+      mveRedAccLat: 2,
+      mveCmpLat: 1,
+      mveFpCmpLat: 2,
+      gatherFwd: 4,
+      tcmBank: 1,
+      irqEntry: 12,
+      irqExit: 12,
+      irqTail: 6,
+      irqLazyFp: 18,
+      mem: { model: 'tcm' },
+      gcc: { cpu: 'cortex-m55', fpu: 'auto' },
+    }),
   };
-  const CORE_ORDER = ['m0', 'm0p', 'm3', 'm4', 'm33', 'm7'];
+  const CORE_ORDER = ['m0', 'm0p', 'm3', 'm4', 'm33', 'm7', 'm55'];
   const M4_DEFAULT = CORES.m4;
 
   // Skąd pochodzi wartość domyślna parametru: trm = Technical Reference Manual, arm = inne publikacje ARM,
@@ -295,6 +371,13 @@
         dpMlaLat: 'meas',
         dpMacOcc: 'gcc',
       },
+      // arm = Cortex-M55 Software Optimization Guide; kary skoków przez LDR PC / POP {PC} i przerwania: założenia
+      m55: Object.fromEntries(
+        Object.keys(CORES.m55)
+          .filter((k) => /(Lat|Occ|P$|First|Skip|Fwd|Bank)/.test(k) && k !== 'ldPcP')
+          .map((k) => [k, 'arm'])
+          .concat([['clockMHz', 'typ']]),
+      ),
     };
   })();
   function provenance(coreId, key) {
@@ -316,7 +399,10 @@
     fetch: 'pobieranie instrukcji (flash / chybienie cache)',
     dfetch: 'odczyt danych (flash / chybienie cache)',
     irq: 'wejście / wyjście z przerwania',
-    pair: 'brak pary do dual-issue (M7)',
+    pair: 'brak pary do dual-issue (M7; M55: tylko pary 16-bit)',
+    vpipe: 'potok Helium zajęty (bez nakładania z poprzednią instrukcją wektorową)',
+    vec: 'czeka na wynik instrukcji wektorowej / FPU',
+    vpr: 'czeka na predykat VPR (VPT/VCMP/VCTP)',
   };
 
   class Cache {
@@ -406,6 +492,197 @@
     return true;
   }
 
+  // ---- Cortex-M55 (Software Optimization Guide 102692_0101_03) -------------------------------------
+  // Dual-issue of 16-bit instructions (tab. 3-2…3-14): 3 = "11" (slot 0 or 1), 1 = "01" (slot 0 only), 0 = "00".
+  function dual16(ins) {
+    if (ins.size !== 2) return 0;
+    const hw = ins.raw & 0xffff;
+    if (ins.wi.indexOf(15) >= 0 || (ins.br && ins.br !== 'b')) return (hw & 0xff87) === 0x4700 ? 3 : 0; // BX Rm: 11
+    if (ins.wi.indexOf(13) >= 0) return 0; // ADD/SUB SP: stack limit check, bubble
+    if ((hw & 0xfc00) === 0x1c00 || (hw & 0xe000) === 0x2000) return 3; // ADD/SUB/MOV/CMP (immediate)
+    if ((hw & 0xf800) === 0xa800) return 3; // ADD Rd, SP, #imm
+    if ((hw & 0xff00) === 0xb200) return 3; // SXTB/SXTH/UXTB/UXTH
+    if ((hw & 0xff00) === 0xbf00) return 3; // NOP, IT
+    if ((hw & 0xf800) === 0xe000) return 3; // B (T2)
+    if ((hw & 0xf000) === 0xd000) return (hw & 0x0e00) === 0x0e00 ? 0 : 3; // B<c> (T1); UDF/SVC: 00
+    if ((hw & 0xff00) === 0x4600) return 3; // MOV (register) T1
+    if ((hw & 0xffc0) === 0x42c0) return 0; // CMN
+    if ((hw & 0xf500) === 0xb100 || (hw & 0xf000) === 0xc000 || (hw & 0xf600) === 0xb400) return 0; // CBZ, LDM/STM, PUSH/POP
+    if ((hw & 0xff00) === 0xbe00 || (hw & 0xffe0) === 0xb660) return 0; // BKPT, CPS
+    return 1;
+  }
+  // Instructions executed in the CX stage (latency 2): SIMD, saturating, PKH, SEL, extend-and-add, TT
+  const M55_CX =
+    /^((q|uq|sh|uh|s|u)(add|sub)(8|16)|(q|uq|sh|uh|s|u)(asx|sax)|qd?(add|sub)|usada?8|pkh(bt|tb)|sel|[su]xta(b|h|b16)|[su]xtb16|[su]sat16|tta?t?)$/;
+  const M55_SHIFT_MN = /^(lsl|lsr|asr|ror|rrx)/;
+  // Scalar instructions which may not overlap tick 1 of the preceding vector instruction (SOG 4.1)
+  function m55NoOverlap(ins, v) {
+    const cls = ins.cls;
+    if (cls === 'div' || ins.csel || cls === 'loadm' || cls === 'storem' || cls === 'clrm' || cls === 'tb') return true;
+    if (ins.br && ins.br !== 'b' && ins.br !== 'bl' && ins.br !== 'cb') return true;
+    if (ins.wi.indexOf(13) >= 0) return true;
+    return !!(v.wbMem && cls === 'alu');
+  }
+  function laneBits(mn) {
+    const m = /\.[a-z]*?(8|16|32|64)\b/.exec(mn);
+    return m ? +m[1] : 32;
+  }
+  /** Pipes (one per tick), latency, SRF write-port hazard and decode occupancy of an EPU instruction. */
+  function m55Epu(ins, P) {
+    const cached = ins._m55;
+    if (cached && cached.P === P) return cached;
+    const cls = ins.cls,
+      rec = ins.rec || '',
+      mn = ins.mn,
+      es = laneBits(mn),
+      fl = /\.f(16|32|64)\b/.test(mn);
+    let pipes = ['I', 'I'],
+      lat = P.mveIntLat,
+      srf = '',
+      noOverI = false,
+      de = 1,
+      busy = 0,
+      accLat = 0,
+      t1 = false;
+    const ticks = (p, k) => Array(Math.max(1, k)).fill(p);
+    switch (cls) {
+      case 'vsys':
+        pipes = ['SY'];
+        lat = 1;
+        break;
+      case 'vld':
+      case 'vst': {
+        const st = cls === 'vst';
+        if (/_rq/.test(rec)) {
+          // gather / scatter [Rn, Qm]: 2 accesses per cycle, the decode-stage sequencer is busy meanwhile
+          pipes = ticks('LS', 64 / es);
+          lat = st ? 1 : 64 / es + 1;
+          de = Math.max(1, pipes.length - 1);
+          t1 = !st && es === 8;
+        } else if (/_qi/.test(rec)) {
+          pipes = es === 64 ? ['LS', 'I', 'LS', 'I'] : ['LS', 'I'];
+          lat = st || es === 64 || /_pre$/.test(rec) ? 2 : 1;
+        } else {
+          pipes = ['LS', 'LS'];
+          lat = st ? 1 : ins.ileave ? P.mveIlLat : P.mveLdLat;
+        }
+        break;
+      }
+      case 'vred':
+        if (/^MVE_V(MAX|MIN)(NM)?A?V/.test(rec)) {
+          pipes = ticks(/NM/.test(rec) ? 'F' : 'I', 64 / es);
+          lat = 64 / es + 1;
+          srf = 'E2';
+        } else if (/^MVE_VABAV/.test(rec)) {
+          pipes = ['I', 'F', 'I', 'F'];
+          lat = 5;
+        } else {
+          pipes = ['F', 'F'];
+          lat = P.mveRedLat;
+          accLat = P.mveRedAccLat;
+          srf = 'E3';
+        }
+        break;
+      case 'vcmp':
+        pipes = ['F', 'F'];
+        lat = fl ? P.mveFpCmpLat : P.mveCmpLat;
+        noOverI = fl;
+        break;
+      case 'vmovr':
+        if (ins.wi.length) {
+          pipes = ['F'];
+          srf = 'E2';
+        } else pipes = ['I'];
+        lat = 1;
+        break;
+      case 'lshift':
+        pipes = ['I'];
+        lat = 2;
+        break;
+      case 'vmul':
+      case 'vfp':
+        pipes = ['F', 'F'];
+        lat = P.mveMulLat;
+        break;
+      case 'fpadd':
+      case 'fpmul':
+      case 'fpmac':
+      case 'fpdiv':
+      case 'fparith':
+      case 'fpcvt':
+      case 'fpcmp':
+      case 'fpmov': {
+        pipes = ['F'];
+        const dp = !!ins.dp,
+          hp = /\.f16\b/.test(mn);
+        if (cls === 'fpadd') [lat, busy] = dp ? [P.dpAddLat, P.dpAddOcc] : [P.fpAddLat, 1];
+        else if (cls === 'fpmul') [lat, busy] = dp ? [P.dpMulLat, P.dpMulOcc] : [P.fpMulLat, 1];
+        else if (cls === 'fpmac') {
+          if (ins.fused) [lat, busy] = dp ? [P.dpMacLat, P.dpMacOcc] : [P.fpMacLat, P.fpMacOcc];
+          else [lat, busy] = dp ? [P.dpMlaLat, P.dpMlaOcc] : [P.fpMlaLat, P.fpMlaOcc];
+        } else if (cls === 'fpdiv')
+          [lat, busy] = dp ? [P.dpDivLat, P.dpDivOcc] : hp ? [P.hpDivLat, P.hpDivOcc] : [P.fpDivLat, P.fpDivOcc];
+        else {
+          lat = { fparith: P.fpArithLat, fpcvt: P.fpCvtLat, fpcmp: P.fpCmpLat, fpmov: P.fpMovLat }[cls];
+          busy = 1;
+        }
+        break;
+      }
+      case 'fpxfer':
+      case 'fpxfer2':
+        pipes = [ins.ws.length ? 'I' : 'F'];
+        lat = P.fpXferLat;
+        if (!ins.ws.length) srf = 'E2';
+        break;
+      case 'fpflag':
+        pipes = ['SY'];
+        lat = 1;
+        break;
+      case 'fpload':
+      case 'fploadd':
+        pipes = ['LS'];
+        lat = P.fpLdLat;
+        break;
+      case 'fpstore':
+      case 'fpstored':
+        pipes = ['LS'];
+        lat = 1;
+        break;
+      case 'fploadm':
+      case 'fpstorem': {
+        // two 32-bit accesses per cycle (SOG tab. 3-15, note 2)
+        const n = Math.ceil((ins.n || 1) / 2) + 1;
+        pipes = ['LS'];
+        busy = n;
+        lat = n;
+        de = n;
+        break;
+      }
+      default:
+        // vint and the rest: integer vector pipe; multiplies use the F pipe
+        if (/^MVE_V(MULL|QDMULL|QR?DML|QR?DMULH|R?MULH|MLA|MUL)/.test(rec)) {
+          pipes = ['F', 'F'];
+          lat = P.mveMulLat;
+        }
+    }
+    return (ins._m55 = { P, pipes, lat, srf, noOverI, de, busy, accLat, t1 });
+  }
+  // VPT/VPST mask: number of predicated instructions in the block
+  function vptLen(m) {
+    return m ? 4 - (31 - Math.clz32(m & -m)) : 0;
+  }
+  // Divider (SOG tab. 3-7, note 1): [latency, 1 / throughput]
+  function m55Div(ins, c) {
+    const b = c.divB;
+    if (!b) return [2, 1];
+    const u = ins.mn.startsWith('udiv');
+    const lsb = (x) => (u ? Math.clz32(x >>> 0) : Math.clz32((x ^ (x >> 31)) >>> 0) - 1);
+    const d = lsb(b | 0) - lsb(c.divA | 0);
+    if (d < 0) return [3, 2];
+    const k = Math.ceil(d / 4);
+    return [4 + k, 3 + k];
+  }
+
   class Timer {
     constructor(params) {
       const base = (params && params.id && CORES[params.id]) || CORES.m4;
@@ -462,6 +739,15 @@
       this.slot = 2;
       this.busy = -1;
       this.lastIns = null;
+      // M55
+      this.pf = { LS: 0, I: 0, F: 0, SY: 0 };
+      this.ve = null;
+      this.fs = new Float64Array(32);
+      this.racc = new Float64Array(16);
+      this.vprReady = 0;
+      this.vptLeft = 0;
+      this.divFree = 0;
+      this.pairCand = null;
     }
     now() {
       return this.p.dual ? Math.max(this.cyc + 1, this.busy + 1) : this.exFree;
@@ -580,6 +866,7 @@
         this.slot = 2;
         this.lastIns = null;
       } else this.exFree = start + cycles;
+      this.pairCand = null;
       this.prevLoad = false;
       this.prevBlocks = false;
       this.prevBranch = true;
@@ -614,12 +901,341 @@
         this.slot = 2;
         this.lastIns = null;
       } else this.exFree = t;
+      this.pairCand = null;
       return t - n;
     }
 
     account(ins, pass, c) {
-      if (this.p.dual) this.accountDual(ins, pass, c);
+      if (this.p.m55) this.accountM55(ins, pass, c);
+      else if (this.p.dual) this.accountDual(ins, pass, c);
       else this.accountScalar(ins, pass, c);
+    }
+    // ---- Cortex-M55 ---------------------------------------------------------------------------------
+    accountM55(ins, pass, c) {
+      const cls = ins.cls;
+      const epu =
+        cls.charCodeAt(0) === 118 || cls === 'lshift' || (cls.charCodeAt(0) === 102 && cls.charCodeAt(1) === 112);
+      if (epu) this.m55Vector(ins, pass, c);
+      else this.m55Scalar(ins, pass, c);
+    }
+    m55Scalar(ins, pass, c) {
+      const P = this.p,
+        cls = ins.cls,
+        before = this.exFree,
+        taken = c.taken,
+        a = ins.addr;
+      const fpen = this.fetchPenalty(ins);
+      let ready = 0,
+        why = '';
+      const v = this.ve;
+      if (pass) {
+        const ri = ins.ri;
+        for (let k = 0; k < ri.length; k++) {
+          const r = ri[k];
+          if (r === 15) continue;
+          if (this.ir[r] > ready) {
+            ready = this.ir[r];
+            why = this.iw[r];
+          }
+        }
+        if ((ins.rf || c.inIT) && this.flagsReady > ready) {
+          ready = this.flagsReady;
+          why = 'flags';
+        }
+        if (cls === 'div' && this.divFree > ready) {
+          ready = this.divFree;
+          why = 'div';
+        }
+      }
+      if (v && v.end > ready && m55NoOverlap(ins, v)) {
+        ready = v.end;
+        why = 'vpipe';
+      }
+      // cost: occupancy of the issue slot, result latency, branch penalty
+      let occ = 1,
+        lat = P.aluLat,
+        wcls = 'alu',
+        bpen = 0,
+        extra = 0,
+        divOcc = 0;
+      if (pass)
+        switch (cls) {
+          case 'alu':
+            if (ins.wi.indexOf(13) >= 0) {
+              lat = 2;
+              occ = 2;
+            } else if (M55_CX.test(ins.mn.replace(/\.w$/, ''))) lat = P.cxLat;
+            else if (ins.shift && !M55_SHIFT_MN.test(ins.mn) && /, (lsl|lsr|asr|ror) #[1-9]|, rrx$/.test(ins.ops))
+              lat = 2;
+            break;
+          case 'mul':
+          case 'mac':
+            lat = P.mulLat;
+            wcls = 'mul';
+            break;
+          case 'div': {
+            const [l, o] = m55Div(ins, c);
+            lat = l;
+            divOcc = o;
+            wcls = 'div';
+            break;
+          }
+          case 'load':
+          case 'loadd':
+            lat = P.ldLat;
+            wcls = 'load';
+            extra = Math.min(1, this.unaligned(ins, c)) + this.dataPenalty(c.ea);
+            if (ins.br === 'ldrpc' && taken) bpen = P.ldPcP;
+            break;
+          case 'loadm':
+          case 'storem':
+          case 'clrm': {
+            // two registers per cycle: N = floor((regs + 1) / 2), latency N + 1
+            const n = Math.max(1, Math.floor(((ins.n || 1) + 1) / 2));
+            occ = n;
+            lat = n + 1;
+            wcls = cls === 'loadm' ? 'load' : 'alu';
+            if (cls === 'loadm' && ins.br === 'ret' && taken) bpen = P.ldPcP;
+            break;
+          }
+          case 'tb':
+            wcls = 'load';
+            lat = P.ldLat;
+            bpen = P.ldPcP;
+            break;
+          case 'bkpt':
+            occ = 0;
+            break;
+          case 'branch':
+          case 'call': {
+            const mn = ins.mn;
+            if (mn === 'le' || mn === 'letp') {
+              // low-overhead loop: after the first iteration the loop end is handled in the fetch stage
+              if (taken) {
+                if (this.bpt.has(a)) occ = 0;
+                else {
+                  this.bpt.set(a, 1);
+                  bpen = P.leFirst - 1;
+                }
+              }
+            } else if (mn.startsWith('wls')) {
+              if (taken) bpen = P.wlsSkip - 1;
+            } else if (mn.startsWith('cb')) {
+              if (taken) bpen = P.cbP;
+            } else if (ins.br === 'bl') bpen = P.blP;
+            else if (ins.br === 'ret') bpen = P.retP;
+            else if (ins.br === 'blxr') bpen = P.bxP;
+            else if (ins.br === 'bx') bpen = mn === 'bx' ? P.bxP : P.bxP + 1;
+            else if (taken) {
+              // B: a backward branch taken once is predicted taken (SOG tab. 3-1, note 2)
+              const back = ins.target >= 0 && ins.target <= a;
+              if (!(back && this.bpt.has(a))) {
+                bpen = P.branchP;
+                if (back) this.bpt.set(a, 1);
+              }
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      // dual issue: this "11" instruction joins the previous 16-bit instruction in slot 1
+      const pc = this.pairCand;
+      const d = dual16(ins);
+      let start,
+        paired = false;
+      if (
+        pc &&
+        d === 3 &&
+        occ === 1 &&
+        !fpen &&
+        before === pc.start + 1 &&
+        ready <= pc.start &&
+        pc.ins.ri.length + ins.ri.length <= 3 &&
+        !this.m55Dep(pc.ins, ins, c)
+      ) {
+        start = pc.start;
+        paired = true;
+        this.pairs++;
+      } else start = Math.max(before + fpen, ready);
+      const stall = paired ? 0 : Math.max(0, start - before - fpen);
+      if (fpen && !stall) why = 'fetch';
+      if (pass) {
+        const wi = ins.wi;
+        for (let k = 0; k < wi.length; k++) {
+          const r = wi[k];
+          this.ir[r] = start + lat + extra;
+          this.racc[r] = this.ir[r];
+          this.iw[r] = wcls;
+        }
+        if (ins.wb && ins.ar.length && cls !== 'alu') {
+          this.ir[ins.ar[0]] = start + 1;
+          this.racc[ins.ar[0]] = start + 1;
+          this.iw[ins.ar[0]] = 'alu';
+        }
+        if (ins.wf) this.flagsReady = start + lat;
+        if (divOcc) this.divFree = start + divOcc;
+      }
+      this.exFree = paired ? before + bpen : start + occ + extra + bpen;
+      this.pairCand = !paired && pass && d && occ === 1 && !extra && !bpen && !taken ? { ins, start } : null;
+      if (extra) this.memCycles += extra;
+      this.m55Finish(ins, before, start, stall, why, occ + extra, bpen, fpen, paired, false, occ + extra);
+      this.prevBranch = taken;
+    }
+    // Does `b` (slot 1) depend on `a` (slot 0)?
+    m55Dep(a, b, c) {
+      for (let i = 0; i < a.wi.length; i++) if (b.ri.indexOf(a.wi[i]) >= 0 || b.wi.indexOf(a.wi[i]) >= 0) return true;
+      if (a.wf && (b.rf || b.cond >= 0 || c.inIT)) return true;
+      return !!(a.br || a.cls === 'branch');
+    }
+    m55Vector(ins, pass, c) {
+      const P = this.p,
+        cls = ins.cls,
+        before = this.exFree;
+      const E = m55Epu(ins, P);
+      const k = E.pipes.length;
+      const fpen = this.fetchPenalty(ins);
+      let need = before + fpen,
+        why = fpen ? 'fetch' : '';
+      const v = this.ve;
+      if (v) {
+        // tick 0 of this instruction may overlap the last tick of the previous one if the pipes differ
+        const overlap = v.lastPipe !== E.pipes[0] && !(E.srf && E.srf === v.srf) && !(v.noOverI && E.pipes[0] === 'I');
+        const t = v.s + v.k - (overlap ? 1 : 0);
+        if (t > need) {
+          need = t;
+          why = 'vpipe';
+        }
+      }
+      for (let i = 0; i < k; i++) {
+        const t = this.pf[E.pipes[i]] - i;
+        if (t > need) {
+          need = t;
+          why = 'fpu-busy';
+        }
+      }
+      if (pass) {
+        const ri = ins.ri;
+        for (let j = 0; j < ri.length; j++) {
+          const r = ri[j];
+          if (r === 15) continue;
+          let t = this.ir[r];
+          if (E.accLat && this.racc[r] < t) t = this.racc[r]; // accumulator chain VMLADAVA / VADDVA
+          if (t > need) {
+            need = t;
+            why = this.iw[r];
+          }
+        }
+        if ((ins.rf || c.inIT) && this.flagsReady > need) {
+          need = this.flagsReady;
+          why = 'flags';
+        }
+        const rs = ins.rs,
+          st = cls === 'vst' || cls === 'fpstore' || cls === 'fpstored' || cls === 'fpstorem';
+        const dataN = !st ? 0 : cls === 'vst' && !ins.ileave ? 4 : rs.length;
+        for (let j = 0; j < rs.length; j++) {
+          const s = rs[j];
+          // store data does not wait for the full latency of its producer (SOG tab. 3-21)
+          let t = j < dataN ? this.fs[s] : this.fr[s];
+          if (E.t1 && j >= 4) t += P.gatherFwd; // byte gathers cannot read forwarded offsets
+          if (t > need) {
+            need = t;
+            why = this.fw[s] || 'vec';
+          }
+        }
+        if (ins.rfp && this.fpflagsReady > need) {
+          need = this.fpflagsReady;
+          why = 'fpu';
+        }
+        const readsP0 = (ins.vpred && this.vptLeft > 0) || ins.rec === 'MVE_VPSEL' || ins.rec === 'MVE_VPNOT';
+        if (readsP0 && this.vprReady > need) {
+          need = this.vprReady;
+          why = 'vpr';
+        }
+      }
+      const start = need,
+        stall = Math.max(0, start - before - fpen);
+      // TCM: 4 banks of 32-bit words; two accesses of one cycle in the same bank cost +1 (SOG 4.1.3)
+      let extra = 0;
+      if (pass && ins.gather && c.vaddrs && laneBits(ins.mn) < 64) {
+        const ad = c.vaddrs;
+        for (let i = 0; i + 1 < ad.length; i += 2)
+          if (((ad[i] >>> 2) & 3) === ((ad[i + 1] >>> 2) & 3) && ad[i] >>> 2 !== ad[i + 1] >>> 2) extra += P.tcmBank;
+      }
+      const lat = E.lat + extra;
+      if (pass) {
+        const ws = ins.ws,
+          scalarFP = cls.charCodeAt(0) === 102;
+        const load = cls === 'vld' || cls === 'fpload' || cls === 'fploadd' || cls === 'fploadm';
+        for (let j = 0; j < ws.length; j++) {
+          const s = ws[j];
+          this.fr[s] = start + lat;
+          this.fa[s] = start + lat;
+          this.fs[s] = scalarFP ? start + lat : start + 1;
+          this.fw[s] = load ? 'load' : 'vec';
+        }
+        const wi = ins.wi;
+        for (let j = 0; j < wi.length; j++) {
+          const r = wi[j];
+          this.ir[r] = start + lat;
+          this.iw[r] = 'vec';
+          this.racc[r] = E.accLat ? start + E.accLat : start + lat;
+        }
+        if (ins.wb && ins.ar.length) {
+          this.ir[ins.ar[0]] = start + 1;
+          this.racc[ins.ar[0]] = start + 1;
+          this.iw[ins.ar[0]] = 'alu';
+        }
+        if (ins.wf) this.flagsReady = start + lat;
+        if (ins.wfp) this.fpflagsReady = start + lat;
+        if (cls === 'vcmp' || /^MVE_V(CTP|PNOT)|P0|VPR/.test(ins.rec || '')) this.vprReady = start + lat;
+      }
+      for (let i = 0; i < k; i++) this.pf[E.pipes[i]] = Math.max(this.pf[E.pipes[i]], start + i + 1);
+      if (E.busy > 1) this.pf[E.pipes[0]] = Math.max(this.pf[E.pipes[0]], start + E.busy);
+      const kk = k + extra;
+      this.ve = {
+        s: start,
+        k: kk,
+        end: start + kk,
+        lastPipe: E.pipes[k - 1],
+        srf: E.srf,
+        noOverI: E.noOverI,
+        wbMem: !!(ins.wb && (cls === 'vld' || cls === 'vst')),
+      };
+      if (ins.vptMk) this.vptLeft = vptLen(ins.vptMk);
+      else if (ins.vpred && this.vptLeft > 0) this.vptLeft--;
+      this.exFree = start + Math.max(E.de, extra ? kk - 1 : 1);
+      this.pairCand = null;
+      if (extra) this.memCycles += extra;
+      this.m55Finish(ins, before, start, stall, why, kk, 0, fpen, false, true, this.exFree - start);
+      this.prevBranch = false;
+    }
+    m55Finish(ins, before, start, stall, why, ex, bpen, fpen, paired, isFP, de) {
+      this.lastStart = start;
+      this.lastCost = this.exFree - before;
+      this.nIns++;
+      this.nonPipe += this.p.stages - 1 + Math.max(ex, 1) + fpen;
+      this.ideal += paired ? 0 : de;
+      if (isFP) {
+        this.nFP++;
+        this.fpCycles += ex;
+      }
+      if (fpen) {
+        this.reasonTotals.fetch = (this.reasonTotals.fetch || 0) + fpen;
+        this.memCycles += fpen;
+      }
+      if (stall > 0) {
+        this.stallTotal += stall;
+        this.reasonTotals[why || 'alu'] = (this.reasonTotals[why || 'alu'] || 0) + stall;
+      }
+      if (bpen) {
+        this.branchCycles += bpen;
+        this.reasonTotals.branch = (this.reasonTotals.branch || 0) + bpen;
+      }
+      this.classTotals[ins.cls] = (this.classTotals[ins.cls] || 0) + ex;
+      this.stat(ins, stall, bpen, why, paired);
+      if (this.trace && this.trace.length < this.traceLimit)
+        this.trace.push({ a: ins.addr, ins, s: start, st: stall + fpen, ex, bp: bpen, why, pair: paired });
     }
 
     // ---- rdzenie skalarne (M0/M0+/M3/M4/M33) --------------------------------------

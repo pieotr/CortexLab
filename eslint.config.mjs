@@ -9,6 +9,7 @@ const browser = Object.fromEntries(
     'navigator',
     'localStorage',
     'sessionStorage',
+    'BroadcastChannel',
     'fetch',
     'console',
     'setTimeout',

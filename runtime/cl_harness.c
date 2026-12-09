@@ -74,3 +74,34 @@ void cl_exit(int code)
   CL__SIM1(0x00, code);
   for (;;) { __asm volatile ("" ::: "memory"); }
 }
+
+/* ---------------- printf / fopen → podgląd „Wyjścia” w CortexLab ----------------
+ * newlib (nano) woła _write/_open/_close. Te wersje przekazują dane do emulatora; są słabe (weak),
+ * więc własne syscalls.c projektu (np. z CubeIDE) ma pierwszeństwo. Nieużywane wycina --gc-sections. */
+#if defined(CL_SIM) && defined(__has_include)
+#  if __has_include(<newlib.h>) && __has_include(<sys/stat.h>)
+#    define CL__STDIO 1
+#  endif
+#endif
+#ifdef CL__STDIO
+#include <sys/stat.h>
+#define CL__SIMR(code, a, b, c) __extension__({ \
+    register uint32_t _cl_r0 __asm("r0") = (uint32_t)(uintptr_t)(a); \
+    register uint32_t _cl_r1 __asm("r1") = (uint32_t)(uintptr_t)(b); \
+    register uint32_t _cl_r2 __asm("r2") = (uint32_t)(uintptr_t)(c); \
+    __asm volatile ("bkpt #" #code : "+r"(_cl_r0) : "r"(_cl_r1), "r"(_cl_r2) : "memory"); \
+    (int)_cl_r0; })
+
+__attribute__((weak)) CL_KEEP int _write(int fd, const char *buf, int len) { return CL__SIMR(0x61, fd, buf, len); }
+__attribute__((weak)) CL_KEEP int _open(const char *name, int flags, ...) { return CL__SIMR(0x62, name, flags, 0); }
+__attribute__((weak)) CL_KEEP int _close(int fd) { return CL__SIMR(0x63, fd, 0, 0); }
+__attribute__((weak)) CL_KEEP int _read(int fd, char *buf, int len) { (void)fd; (void)buf; (void)len; return 0; }
+__attribute__((weak)) CL_KEEP int _lseek(int fd, int off, int whence) { (void)fd; (void)off; (void)whence; return 0; }
+__attribute__((weak)) CL_KEEP int _isatty(int fd) { return fd >= 0 && fd < 3; }
+__attribute__((weak)) CL_KEEP int _fstat(int fd, struct stat *st)
+{
+  __builtin_memset(st, 0, sizeof *st);
+  st->st_mode = (fd >= 0 && fd < 3) ? S_IFCHR : S_IFREG;   /* terminal: stdout buforowany liniami */
+  return 0;
+}
+#endif
