@@ -44,7 +44,10 @@ def opt_flags(cfg: dict, tc: dict) -> list[str]:
         flags.append("-flto")
     extra = (cfg.get("flags") or "").strip()
     if extra:
-        flags += shlex.split(extra)
+        try:
+            flags += shlex.split(extra)
+        except ValueError as exc:  # np. niezamknięty cudzysłów
+            raise RuntimeError(f"Niepoprawne dodatkowe flagi „{extra}”: {exc}") from exc
     return flags
 
 

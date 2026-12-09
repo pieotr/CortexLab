@@ -142,7 +142,8 @@ Testy i pod przyciskiem „Kompiluj i porównaj”.
 Diagram etapów F/D/E dla wybranego fragmentu wykonania: kolor przestoju oznacza przyczynę (dane z pamięci, wynik
 mnożenia, FPU zajęte, skok…), na M7 symbol ∥ oznacza instrukcję wydaną w parze. Pod diagramem deasemblacja z liczbą
 cykli i przestojów na instrukcję, linie źródła (DWARF) i profil funkcji. Po najechaniu na instrukcję pojawia się
-jej opis z zakładki Instrukcje.
+jej opis z zakładki Instrukcje (w mapie cieplnej pod liczbą wykonań i cykli). Opis rozróżnia skalarne FPU od Helium
+po argumentach: `vadd.f32 s0, s1, s2` to FPU, `vadd.f32 q0, q1, q2` to wektor.
 
 ## Zakładka Przerwania
 

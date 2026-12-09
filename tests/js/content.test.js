@@ -2,7 +2,11 @@
 // Consistency of the teaching content: lessons, ISA reference, CMSIS catalog and examples.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { CL, load } = require('./helpers.js');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { CL, load, HAVE_LLVM_MC } = require('./helpers.js');
 
 global.CL.U = { esc: (s) => String(s), fmt: (x) => String(x), $: () => null, $$: () => [] };
 global.CL.S = {};
@@ -88,6 +92,100 @@ test('ISA reference entries are complete and searchable', () => {
     assert.ok(CL.ISA.lookup(mn), mn);
   }
   assert.equal(CL.ISA.lookup('udiv').m, 'SDIV');
+});
+
+test('ISA lookup: every mnemonic the decoder produces has a description', () => {
+  // xorshift32: deterministyczne losowe kodowania, 1/8 z nich 16-bitowe
+  let x = 2463534242;
+  const rnd = () => {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    return x >>> 0;
+  };
+  const T = CL.Thumb;
+  const miss = new Set();
+  let n = 0;
+  for (let i = 0; i < 300000; i++) {
+    const hw1 = i % 8 === 0 ? rnd() % 0xe800 : 0xe800 + (rnd() % 0x1800);
+    const ins = hw1 >= 0xe800 ? T.d32(hw1, rnd() & 0xffff, 0x08000000, false) : T.d16(hw1, 0x08000000, false);
+    if (!ins || ins.cls === 'undef') continue;
+    n++;
+    const line = T.insText(ins);
+    if (!CL.ISA.lookup(line)) miss.add(line.split(/\s/)[0]);
+  }
+  assert.ok(n > 100000, 'decoded ' + n);
+  assert.deepEqual([...miss].sort(), []);
+});
+
+test('ISA lookup tells scalar FPU from Helium by operands and element type', () => {
+  const m = (l) => (CL.ISA.lookup(l) || {}).m;
+  const cases = {
+    'vadd.f32 s0, s1, s2': 'VADD',
+    'vadd.f32 q0, q1, q2': 'VFMA (wektor)',
+    'vadd.i32': 'VADD.I (wektor)',
+    'vmla.f32 s0, s1, s2': 'VMLA',
+    'vmla.s32 q0, q1, r2': 'VADD.I (wektor)',
+    'vmov.32 r0, d0[1]': 'VMOV',
+    'vmov.f32 s0, #1.0': 'VMOV',
+    'vmov.32 r0, q0[1]': 'VDUP (wektor)',
+    'vmov q0, q1': 'VAND (wektor)',
+    'vcmp.f32 s0, s1': 'VCMP',
+    'vcmp.s32 gt, q0, q1': 'VPT',
+    'vcvt.f32.s32 s0, s0': 'VCVT',
+    'vcvt.f32.s32 q0, q1': 'VFMA (wektor)',
+    'vcvtt.f16.f32 s0, s1': 'VCVT',
+    'vmaxnm.f32 s0, s1, s2': 'VMAXNM',
+    'vmaxnm.f32 q0, q1, q2': 'VMAX (wektor)',
+    'vaddt.i32 q0, q1, q2': 'VADD.I (wektor)',
+    'vstrwt.32 q0, [r0]': 'VLDRW',
+    'vld21.32 {q0, q1}, [r0]': 'VLDRW',
+    'vqmovnt.s32 q0, q1': 'VSHRN (zawężanie)',
+    'vmovlt.s16 q0, q1': 'VSHRN (zawężanie)',
+    vpstte: 'VPT',
+    'ittet eq': 'IT',
+    'movseq r0, #1': 'MOV',
+    'stlexb r0, r1, [r2]': 'LDA',
+    'ldrexh r0, [r1]': 'LDREX',
+    'strd r0, r1, [r2]': 'LDRD',
+    'uqasx r0, r1, r2': 'SADD16',
+    'cinc r0, r1, eq': 'CSEL',
+    'uqrshll r0, r1, #64, r2': 'ASRL',
+  };
+  for (const [line, want] of Object.entries(cases)) assert.equal(m(line), want, line);
+  assert.equal(CL.ISA.lookup('mnożenie'), null);
+});
+
+test('ISA examples assemble for the ISA level they are listed under', { skip: !HAVE_LLVM_MC && 'no llvm-mc' }, () => {
+  const TRIP = {
+    v6m: ['-triple=thumbv6m-none-eabi'],
+    v7m: ['-triple=thumbv7m-none-eabi'],
+    dsp: ['-triple=thumbv7em-none-eabi', '-mattr=+dsp'],
+    fp: ['-triple=thumbv7em-none-eabihf', '-mattr=+vfp4d16sp,+dsp'],
+    fpv5: ['-triple=thumbv8m.main-none-eabihf', '-mattr=+fp-armv8d16sp,+dsp'],
+    dp: ['-triple=thumbv8m.main-none-eabihf', '-mattr=+fp-armv8d16,+dsp'],
+    v8m: ['-triple=thumbv8m.main-none-eabihf', '-mattr=+fp-armv8d16,+dsp,+8msecext'],
+    v81m: ['-triple=thumbv8.1m.main-none-eabihf', '-mattr=+fp-armv8d16,+fullfp16,+lob,+dsp,+8msecext'],
+    mve: ['-triple=thumbv8.1m.main-none-eabihf', '-mattr=+mve.fp,+fp64,+lob,+dsp,+8msecext'],
+  };
+  assert.deepEqual(Object.keys(TRIP).sort(), Object.keys(CL.ISA.ISA_CORES).sort());
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-isa-'));
+  const src = path.join(dir, 'a.s');
+  const bad = [];
+  for (const e of CL.ISA.list) {
+    const ex = String(e.ex);
+    // etykiety, do których przykład skacze, a których sam nie definiuje
+    const stubs = ['petla', 'koniec', 'mniej', 'ustawiony', 'bufor', 'tab', 'cel', 'dot_f32']
+      .filter((l) => new RegExp('\\b' + l + '\\b').test(ex) && !new RegExp('^\\s*' + l + ':', 'm').test(ex))
+      .map((l) => l + ': nop');
+    fs.writeFileSync(src, ['.syntax unified', '.thumb', ex, '.p2align 2', ...stubs, ''].join('\n'));
+    const r = spawnSync('llvm-mc', [...TRIP[e.isa], '-filetype=obj', '-o', path.join(dir, 'a.o'), src], {
+      encoding: 'utf8',
+    });
+    if (r.status !== 0) bad.push(`${e.m} (${e.isa}): ${(r.stderr.match(/error: .*/) || [''])[0]}`);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.deepEqual(bad, []);
 });
 
 test('Thumb-2-only instructions are not listed for ARMv6-M', () => {

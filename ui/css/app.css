@@ -1570,6 +1570,11 @@ pre.log {
   pointer-events: none;
   line-height: 1.45;
 }
+.tip hr {
+  border: 0;
+  border-top: 1px solid var(--line2);
+  margin: 6px 0;
+}
 footer {
   color: var(--faint);
   font-size: 12.5px;

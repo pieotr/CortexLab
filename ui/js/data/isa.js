@@ -46,7 +46,7 @@
       m: 'MVN',
       g: 'Przesyłanie',
       isa: 'v6m',
-      syn: ['MVN{S} Rd, Rm', 'MVN Rd, #imm'],
+      syn: ['MVNS Rd, Rm (16-bit)', 'MVN{S} Rd, Rm', 'MVN{S} Rd, #imm (M3+)'],
       d: 'Wpisuje negację bitową (wszystkie bity odwrócone).',
       c: 'rd = ~rm;',
       ex: 'mvns r1, r1',
@@ -80,7 +80,8 @@
       syn: ['MSR rejestr_specjalny, Rn'],
       d: 'Zapisuje rejestr specjalny, np. PRIMASK (blokada przerwań), BASEPRI (próg priorytetu), CONTROL (wybór stosu, FPCA).',
       c: '__set_BASEPRI(r0);',
-      ex: 'msr basepri, r0',
+      ex: 'msr primask, r0   @ __set_PRIMASK(r0)',
+      n: 'BASEPRI i FAULTMASK istnieją dopiero od Cortex-M3 (ARMv7-M). Na M0/M0+ przerwania blokuje się tylko PRIMASK.',
       cy: { m0: '4 (M0+: 3)', m3: '1–2', m4: '1–2', m7: '1–2' },
     },
     // ------------------------------------------------------------ arytmetyka
@@ -88,7 +89,12 @@
       m: 'ADD',
       g: 'Arytmetyka',
       isa: 'v6m',
-      syn: ['ADD{S} Rd, Rn, Rm', 'ADD{S} Rd, Rn, #imm', 'ADDW Rd, Rn, #imm12'],
+      syn: [
+        'ADDS Rd, Rn, Rm (16-bit)',
+        'ADDS Rd, Rn, #imm3 / ADDS Rdn, #imm8 (16-bit)',
+        'ADD{S} Rd, Rn, #imm (M3+)',
+        'ADDW Rd, Rn, #imm12 (M3+)',
+      ],
       d: 'Dodaje dwie liczby. Z sufiksem S (ADDS) ustawia flagi, z których korzysta następny skok warunkowy.',
       c: 'rd = rn + rm;',
       ex: 'adds r0, r0, #1   @ r0++',
@@ -99,10 +105,10 @@
       m: 'ADC',
       g: 'Arytmetyka',
       isa: 'v6m',
-      syn: ['ADC{S} Rd, Rn, Rm'],
+      syn: ['ADCS Rdn, Rm (16-bit)', 'ADC{S} Rd, Rn, Rm (M3+)', 'ADC{S} Rd, Rn, #imm (M3+)'],
       d: 'Dodawanie z przeniesieniem (flaga C). Służy do sumowania liczb dłuższych niż 32 bity: najpierw ADDS na dolnych słowach, potem ADC na górnych.',
       c: 'rd = rn + rm + C;',
-      ex: 'adds r0, r0, r2\nadc  r1, r1, r3   @ 64-bit: r1:r0 += r3:r2',
+      ex: 'adds r0, r0, r2\nadcs r1, r1, r3   @ 64-bit: r1:r0 += r3:r2',
       f: 'N, Z, C, V (z S)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
@@ -110,7 +116,12 @@
       m: 'SUB',
       g: 'Arytmetyka',
       isa: 'v6m',
-      syn: ['SUB{S} Rd, Rn, Rm', 'SUB{S} Rd, Rn, #imm', 'SUBW Rd, Rn, #imm12'],
+      syn: [
+        'SUBS Rd, Rn, Rm (16-bit)',
+        'SUBS Rd, Rn, #imm3 / SUBS Rdn, #imm8 (16-bit)',
+        'SUB{S} Rd, Rn, #imm (M3+)',
+        'SUBW Rd, Rn, #imm12 (M3+)',
+      ],
       d: 'Odejmuje. SUBS na liczniku pętli ustawia flagę Z, więc kolejny BNE od razu wie, czy licznik doszedł do zera.',
       c: 'rd = rn - rm;',
       ex: 'subs r2, r2, #1\nbne  petla',
@@ -121,10 +132,10 @@
       m: 'SBC',
       g: 'Arytmetyka',
       isa: 'v6m',
-      syn: ['SBC{S} Rd, Rn, Rm'],
+      syn: ['SBCS Rdn, Rm (16-bit)', 'SBC{S} Rd, Rn, Rm (M3+)', 'SBC{S} Rd, Rn, #imm (M3+)'],
       d: 'Odejmowanie z pożyczką (odwrotność flagi C), do liczb wielosłowowych.',
       c: 'rd = rn - rm - !C;',
-      ex: 'subs r0, r0, r2\nsbc  r1, r1, r3',
+      ex: 'subs r0, r0, r2\nsbcs r1, r1, r3   @ 64-bit: r1:r0 -= r3:r2',
       f: 'N, Z, C, V (z S)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
@@ -132,7 +143,7 @@
       m: 'RSB',
       g: 'Arytmetyka',
       isa: 'v6m',
-      syn: ['RSB{S} Rd, Rn, #imm', 'RSBS Rd, Rn, #0 (NEG)'],
+      syn: ['RSBS Rd, Rn, #0 (NEG, 16-bit)', 'RSB{S} Rd, Rn, #imm (M3+)', 'RSB{S} Rd, Rn, Rm (M3+)'],
       d: 'Odejmowanie odwrotne: stała minus rejestr. RSBS rX, rX, #0 to zmiana znaku (alias NEG).',
       c: 'rd = imm - rn;   /* NEG: rd = -rn */',
       ex: 'rsbs r0, r0, #0   @ r0 = -r0',
@@ -143,10 +154,10 @@
       m: 'MUL',
       g: 'Mnożenie',
       isa: 'v6m',
-      syn: ['MULS Rd, Rn, Rd (16-bit)', 'MUL Rd, Rn, Rm'],
+      syn: ['MULS Rd, Rn, Rd (16-bit)', 'MUL Rd, Rn, Rm (M3+)'],
       d: 'Mnoży dwie liczby 32-bitowe i zostawia tylko dolne 32 bity wyniku. Dla liczb ze znakiem i bez znaku daje te same bity.',
       c: 'rd = rn * rm;',
-      ex: 'mul r0, r1, r2',
+      ex: 'muls r0, r1, r0   @ r0 = r1 * r0',
       f: 'N, Z (MULS)',
       cy: { m0: '1 (szybki mnożnik) / 32 (mały)', m3: '1', m4: '1', m7: '1 (2)' },
       n: 'Na M0/M0+ producent układu wybiera mnożnik 1- albo 32-cyklowy (sprawdź w dokumentacji układu). Model przyjmuje szybki.',
@@ -216,7 +227,7 @@
       m: 'CMP',
       g: 'Porównania',
       isa: 'v6m',
-      syn: ['CMP Rn, Rm', 'CMP Rn, #imm'],
+      syn: ['CMP Rn, Rm', 'CMP Rn, #imm8 (16-bit)', 'CMP Rn, #imm (M3+)'],
       d: 'Odejmuje bez zapisywania wyniku, tylko ustawia flagi. Następny skok warunkowy (BEQ, BLT…) decyduje na podstawie tych flag.',
       c: 'if (rn == rm) …',
       ex: 'cmp r0, #10\nblt mniej',
@@ -227,10 +238,10 @@
       m: 'CMN',
       g: 'Porównania',
       isa: 'v6m',
-      syn: ['CMN Rn, Rm', 'CMN Rn, #imm'],
+      syn: ['CMN Rn, Rm', 'CMN Rn, #imm (M3+)'],
       d: 'Porównanie z liczbą przeciwną: dodaje i ustawia flagi. Pozwala porównać z ujemną stałą.',
       c: 'if (rn == -rm) …',
-      ex: 'cmn r0, #1   @ r0 == -1 ?',
+      ex: 'cmn r0, r1   @ flagi jak dla r0 + r1: Z = 1, gdy r0 == -r1',
       f: 'N, Z, C, V',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
@@ -238,10 +249,10 @@
       m: 'TST',
       g: 'Porównania',
       isa: 'v6m',
-      syn: ['TST Rn, Rm', 'TST Rn, #imm'],
+      syn: ['TST Rn, Rm', 'TST Rn, #imm (M3+)'],
       d: 'Bitowe AND bez zapisu wyniku, ustawia flagi. Sprawdza, czy dany bit jest ustawiony.',
       c: 'if (rn & mask) …',
-      ex: 'tst r0, #1\nbne nieparzysta',
+      ex: 'tst r0, r1   @ r1 = maska\nbne ustawiony',
       f: 'N, Z, C',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
@@ -261,10 +272,10 @@
       m: 'AND',
       g: 'Logika i bity',
       isa: 'v6m',
-      syn: ['AND{S} Rd, Rn, Rm', 'AND Rd, Rn, #imm'],
+      syn: ['ANDS Rdn, Rm (16-bit)', 'AND{S} Rd, Rn, Rm (M3+)', 'AND{S} Rd, Rn, #imm (M3+)'],
       d: 'Iloczyn bitowy: bit wyniku = 1 tylko gdy oba bity są 1. Wycina wybrane bity (maskowanie).',
       c: 'rd = rn & rm;',
-      ex: 'and r0, r0, #0xFF',
+      ex: 'ands r0, r1   @ r0 &= maska (M3+: and r0, r0, #0xFF)',
       f: 'N, Z (z S)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
@@ -272,10 +283,10 @@
       m: 'ORR',
       g: 'Logika i bity',
       isa: 'v6m',
-      syn: ['ORR{S} Rd, Rn, Rm', 'ORR Rd, Rn, #imm'],
+      syn: ['ORRS Rdn, Rm (16-bit)', 'ORR{S} Rd, Rn, Rm (M3+)', 'ORR{S} Rd, Rn, #imm (M3+)'],
       d: 'Suma bitowa: ustawia bity.',
       c: 'rd = rn | rm;',
-      ex: 'orr r1, r1, #(1 << 5)',
+      ex: 'movs r2, #(1 << 5)\norrs r1, r2   @ ustaw bit 5 (M3+: orr r1, r1, #(1 << 5))',
       f: 'N, Z (z S)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
@@ -283,10 +294,10 @@
       m: 'EOR',
       g: 'Logika i bity',
       isa: 'v6m',
-      syn: ['EOR{S} Rd, Rn, Rm'],
+      syn: ['EORS Rdn, Rm (16-bit)', 'EOR{S} Rd, Rn, Rm (M3+)', 'EOR{S} Rd, Rn, #imm (M3+)'],
       d: 'Różnica symetryczna (XOR): odwraca bity tam, gdzie maska ma 1.',
       c: 'rd = rn ^ rm;',
-      ex: 'eor r0, r0, r1',
+      ex: 'eors r0, r1   @ r0 ^= r1',
       f: 'N, Z (z S)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
@@ -294,10 +305,10 @@
       m: 'BIC',
       g: 'Logika i bity',
       isa: 'v6m',
-      syn: ['BIC{S} Rd, Rn, Rm', 'BIC Rd, Rn, #imm'],
+      syn: ['BICS Rdn, Rm (16-bit)', 'BIC{S} Rd, Rn, Rm (M3+)', 'BIC{S} Rd, Rn, #imm (M3+)'],
       d: 'Kasuje bity wskazane maską (AND z negacją maski).',
       c: 'rd = rn & ~rm;',
-      ex: 'bic r0, r0, #0x0F',
+      ex: 'movs r1, #0x0F\nbics r0, r1   @ skasuj 4 dolne bity (M3+: bic r0, r0, #0x0F)',
       f: 'N, Z (z S)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
@@ -315,10 +326,10 @@
       m: 'LSL',
       g: 'Przesunięcia',
       isa: 'v6m',
-      syn: ['LSL{S} Rd, Rm, #n', 'LSL{S} Rd, Rn, Rm'],
+      syn: ['LSLS Rd, Rm, #n (16-bit)', 'LSLS Rdn, Rm (16-bit)', 'LSL{S} Rd, Rm, #n (M3+)', 'LSL{S} Rd, Rn, Rm (M3+)'],
       d: 'Przesunięcie w lewo o n bitów, z prawej wchodzą zera. To mnożenie przez 2ⁿ. W Thumb-2 przesunięcie może być doklejone do drugiego argumentu innej instrukcji za darmo (np. ADD r0, r1, r2, LSL #2).',
       c: 'rd = rm << n;',
-      ex: 'add r0, r0, r1, lsl #2   @ r0 += r1*4 (indeks tablicy int)',
+      ex: 'lsls r1, r1, #2\nadds r0, r0, r1   @ r0 += r1*4 (M3+: add r0, r0, r1, lsl #2)',
       f: 'N, Z, C (z S)',
       cy: {
         m0: '1',
@@ -331,7 +342,7 @@
       m: 'LSR',
       g: 'Przesunięcia',
       isa: 'v6m',
-      syn: ['LSR{S} Rd, Rm, #n'],
+      syn: ['LSRS Rd, Rm, #n (16-bit)', 'LSRS Rdn, Rm (16-bit)', 'LSR{S} Rd, Rm, #n (M3+)', 'LSR{S} Rd, Rn, Rm (M3+)'],
       d: 'Przesunięcie logiczne w prawo: dzielenie liczby bez znaku przez 2ⁿ (z lewej wchodzą zera).',
       c: 'rd = (uint32_t)rm >> n;',
       ex: 'lsrs r0, r0, #4',
@@ -342,10 +353,10 @@
       m: 'ASR',
       g: 'Przesunięcia',
       isa: 'v6m',
-      syn: ['ASR{S} Rd, Rm, #n'],
+      syn: ['ASRS Rd, Rm, #n (16-bit)', 'ASRS Rdn, Rm (16-bit)', 'ASR{S} Rd, Rm, #n (M3+)', 'ASR{S} Rd, Rn, Rm (M3+)'],
       d: 'Przesunięcie arytmetyczne w prawo: zachowuje znak (z lewej powielany bit znaku). Dzielenie liczby ze znakiem przez 2ⁿ, zaokrąglone w dół. W Q15/Q31 służy do skalowania.',
       c: 'rd = (int32_t)rm >> n;',
-      ex: 'asr r0, r0, #15   @ powrót z Q30 do Q15',
+      ex: 'asrs r0, r0, #15   @ powrót z Q30 do Q15',
       f: 'N, Z, C (z S)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
@@ -353,10 +364,15 @@
       m: 'ROR',
       g: 'Przesunięcia',
       isa: 'v6m',
-      syn: ['ROR{S} Rd, Rm, #n', 'RRX Rd, Rm'],
+      syn: [
+        'RORS Rdn, Rm (16-bit, o liczbę z rejestru)',
+        'ROR{S} Rd, Rm, #n (M3+)',
+        'ROR{S} Rd, Rn, Rm (M3+)',
+        'RRX{S} Rd, Rm (M3+)',
+      ],
       d: 'Obrót bitów w prawo: to, co wypada z prawej, wchodzi z lewej. RRX obraca o 1 przez flagę C.',
       c: 'rd = (rm >> n) | (rm << (32 - n));',
-      ex: 'ror r0, r0, #8',
+      ex: 'movs r1, #8\nrors r0, r1   @ obrót o 8 (M3+: ror r0, r0, #8)',
       f: 'N, Z, C (z S)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
@@ -438,36 +454,42 @@
       syn: [
         'LDR Rt, [Rn, #off]',
         'LDR Rt, [Rn, Rm, LSL #n]',
-        'LDR Rt, [Rn], #off (post-inkrementacja)',
-        'LDR Rt, [Rn, #off]! (pre-inkrementacja)',
+        'LDR Rt, [Rn], #off (post-inkrementacja, M3+)',
+        'LDR Rt, [Rn, #off]! (pre-inkrementacja, M3+)',
         'LDR Rt, =stała (pseudoinstrukcja)',
       ],
       d: 'Wczytuje 32-bitowe słowo z pamięci do rejestru. Adres to rejestr bazowy plus przesunięcie. Wersje z „!” i po nawiasie od razu przesuwają wskaźnik, co zastępuje osobne dodawanie w pętli.',
       c: 'rt = *p;  /* LDR rt, [p], #4: rt = *p++; */',
-      ex: 'ldr r3, [r0], #4   @ x = *px++',
+      ex: 'ldr r3, [r0, #4]   @ x = px[1] (M3+: ldr r3, [r0], #4 to x = *px++)',
       cy: {
         m0: '2 (1 przez port I/O M0+)',
         m3: '2 (kolejny niezależny: 1)',
         m4: '2 (kolejny niezależny: 1)',
         m7: '1 (wynik po 2)',
       },
-      n: 'Na M3/M4 kilka LDR pod rząd kosztuje 1 cykl każdy po pierwszym, dopóki kolejny nie liczy adresu z wyniku poprzedniego. Na M7 dwa odczyty nie idą w parze, a użycie wyniku zaraz po LDR czeka na niego.',
+      n: 'LDRT/STRT to dostęp z uprawnieniami trybu nieuprzywilejowanego (dla kodu jądra sprawdzającego wskaźniki od aplikacji). Na M3/M4 kilka LDR pod rząd kosztuje 1 cykl każdy po pierwszym, dopóki kolejny nie liczy adresu z wyniku poprzedniego. Na M7 dwa odczyty nie idą w parze, a użycie wyniku zaraz po LDR czeka na niego.',
     },
     {
       m: 'LDRB',
       g: 'Pamięć',
       isa: 'v6m',
-      syn: ['LDRB Rt, [Rn, #off]', 'LDRH Rt, [Rn, #off]', 'LDRSB Rt, [Rn, Rm]', 'LDRSH Rt, [Rn, Rm]'],
+      syn: [
+        'LDRB Rt, [Rn, #off]',
+        'LDRH Rt, [Rn, #off]',
+        'LDRSB Rt, [Rn, Rm]',
+        'LDRSH Rt, [Rn, Rm]',
+        'LDRSB/LDRSH Rt, [Rn, #off] (M3+)',
+      ],
       d: 'Wczytuje bajt (B) albo połowę słowa (H) i rozszerza do 32 bitów: bez znaku zerami, w wersji S ze znakiem. LDRSH to typowy odczyt próbki q15/int16.',
       c: 'rt = *(int16_t *)p;  /* LDRSH */',
-      ex: 'ldrsh r3, [r0], #2   @ próbka q15',
+      ex: 'ldrsh r3, [r0, r1]   @ próbka q15: x = p[i], r1 = 2·i',
       cy: { m0: '2', m3: '2', m4: '2', m7: '1 (2)' },
     },
     {
       m: 'LDRD',
       g: 'Pamięć',
       isa: 'v7m',
-      syn: ['LDRD Rt, Rt2, [Rn, #off]'],
+      syn: ['LDRD Rt, Rt2, [Rn, #off]{!}', 'STRD Rt, Rt2, [Rn, #off]{!}', 'LDRD Rt, Rt2, [Rn], #off'],
       d: 'Wczytuje dwa słowa (8 bajtów) do dwóch rejestrów jedną instrukcją, np. liczbę 64-bitową albo dwie sąsiednie próbki float.',
       c: 'rt = p[0]; rt2 = p[1];',
       ex: 'ldrd r2, r3, [r0], #8',
@@ -477,10 +499,15 @@
       m: 'STR',
       g: 'Pamięć',
       isa: 'v6m',
-      syn: ['STR Rt, [Rn, #off]', 'STRB', 'STRH', 'STRD Rt, Rt2, [Rn]'],
+      syn: [
+        'STR Rt, [Rn, #off]',
+        'STR Rt, [Rn, Rm]',
+        'STRB / STRH Rt, [Rn, #off]',
+        'STR Rt, [Rn], #off (post-inkrementacja, M3+)',
+      ],
       d: 'Zapisuje rejestr do pamięci (słowo, bajt, połowę słowa, dwa słowa). Zapis z przesunięciem stałym jest zwykle tańszy niż odczyt, bo procesor nie czeka na wynik.',
       c: '*p = rt;',
-      ex: 'str r5, [r1], #4   @ *py++ = y',
+      ex: 'str r5, [r1, #4]   @ py[1] = y (M3+: str r5, [r1], #4 to *py++ = y)',
       cy: { m0: '2', m3: '1 (z przesunięciem rejestrem: 2)', m4: '1 (z przesunięciem rejestrem: 2)', m7: '1' },
     },
     {
@@ -527,21 +554,38 @@
       m: 'LDREX',
       g: 'Pamięć',
       isa: 'v7m',
-      syn: ['LDREX Rt, [Rn]', 'STREX Rd, Rt, [Rn]', 'CLREX'],
+      syn: [
+        'LDREX Rt, [Rn{, #off}]',
+        'LDREXB / LDREXH Rt, [Rn]',
+        'STREX Rd, Rt, [Rn{, #off}]',
+        'STREXB / STREXH Rd, Rt, [Rn]',
+        'CLREX',
+      ],
       d: 'Para do operacji atomowych bez blokowania przerwań: LDREX czyta i zaznacza adres, STREX zapisuje tylko wtedy, gdy w międzyczasie nic nie przerwało (Rd = 0 sukces, 1 trzeba powtórzyć).',
       c: 'do { v = __LDREXW(p); } while (__STREXW(v + 1, p));',
-      ex: 'retry: ldrex r1, [r0]\nadds r1, #1\nstrex r2, r1, [r0]\ncbnz r2, retry',
+      ex: 'retry: ldrex r1, [r0]\nadds r1, #1\nstrex r2, r1, [r0]\ncmp r2, #0\nbne retry   @ CBNZ skacze tylko do przodu',
+      n: 'Przerwanie (wejście i powrót z wyjątku) i CLREX kasują zaznaczenie, więc STREX po przerwaniu zawsze zwraca 1. Adres musi być wyrównany do rozmiaru dostępu, inaczej UsageFault.',
       cy: { m3: '2', m4: '2', m7: '2' },
     },
     {
       m: 'PLD',
       g: 'Pamięć',
       isa: 'v7m',
-      syn: ['PLD [Rn, #off]'],
+      syn: ['PLD [Rn, #off]', 'PLI [Rn, #off] (podpowiedź dla kodu)'],
       d: 'Podpowiedź dla pamięci: „za chwilę przeczytam ten adres”. Na M7 z cache może wcześniej pobrać linię. Na M3/M4 nie robi nic.',
       c: '__builtin_prefetch(p + 16);',
       ex: 'pld [r0, #64]',
       cy: { m3: '1', m4: '1', m7: '1' },
+    },
+    {
+      m: 'LDA',
+      g: 'Pamięć',
+      isa: 'v8m',
+      syn: ['LDA{B|H} Rt, [Rn]', 'STL{B|H} Rt, [Rn]', 'LDAEX{B|H} Rt, [Rn]', 'STLEX{B|H} Rd, Rt, [Rn]'],
+      d: 'Odczyt z porządkiem „acquire” i zapis z porządkiem „release” (ARMv8-M). Żaden późniejszy dostęp do pamięci nie wyprzedzi LDA, a wszystkie wcześniejsze kończą się przed STL. To lżejszy zamiennik pary DMB + LDR/STR, używany przez kompilator dla atomic_load/atomic_store z C11. Wersje EX działają dodatkowo z monitorem wyłączności jak LDREX/STREX. Tylko adres [Rn] bez przesunięcia, wyrównany do rozmiaru dostępu.',
+      c: 'v = atomic_load_explicit(&flaga, memory_order_acquire);',
+      ex: 'lda r1, [r0]\nstl r2, [r3]',
+      cy: { m33: 'jak LDR/STR (założenie)', m55: 'jak LDR/STR (założenie)' },
     },
     // ------------------------------------------------------------ skoki
     {
@@ -612,6 +656,16 @@
       n: 'Instrukcja z niespełnionym warunkiem i tak zajmuje cykl, ale to taniej niż skok.',
     },
     // ------------------------------------------------------------ nasycanie i DSP
+    {
+      m: 'BF',
+      g: 'Skoki',
+      isa: 'v81m',
+      syn: ['BF punkt, cel', 'BFL punkt, cel', 'BFX punkt, Rn', 'BFLX punkt, Rn', 'BFCSEL punkt, cel, inaczej, <cond>'],
+      d: 'Branch Future: zapowiedź, że instrukcja w miejscu „punkt” (kilka instrukcji dalej) to skok do „cel”. Rdzeń, który zapamiętuje takie zapowiedzi, skacze w punkcie bez pobierania tamtej instrukcji. Architektura pozwala zapowiedź pominąć, dlatego w punkcie zawsze stoi właściwy skok i program działa tak samo w obu przypadkach. Emulator traktuje BF jak NOP.',
+      c: '/* brak odpowiednika w C */',
+      ex: 'bf 1f, cel\nadds r0, #1\n1: b cel',
+      cy: { m55: '1 (w modelu jak NOP)' },
+    },
     {
       m: 'SSAT',
       g: 'Nasycanie',
@@ -947,8 +1001,8 @@
       m: 'LETP',
       g: 'Pętle sprzętowe',
       isa: 'mve',
-      syn: ['DLSTP.<8|16|32|64> LR, Rn', 'WLSTP.<8|16|32|64> LR, Rn, koniec', 'LETP LR, początek'],
-      d: 'Pętla wektorowa z predykacją ogona. Rn to liczba elementów, nie iteracji. W ostatniej iteracji rdzeń sam wyłącza elementy poza końcem tablicy, więc nie trzeba osobnej pętli dla reszty.',
+      syn: ['DLSTP.<8|16|32|64> LR, Rn', 'WLSTP.<8|16|32|64> LR, Rn, koniec', 'LETP LR, początek', 'LCTP'],
+      d: 'Pętla wektorowa z predykacją ogona. Rn to liczba elementów, nie iteracji. W ostatniej iteracji rdzeń sam wyłącza elementy poza końcem tablicy, więc nie trzeba osobnej pętli dla reszty. LCTP wyłącza predykację ogona, gdy pętlę opuszcza się skokiem.',
       c: 'for (int i = 0; i < n; i += 4) { /* ostatnia iteracja: tylko n % 4 elementów */ }',
       ex: 'dlstp.32 lr, r2\n1: vldrw.u32 q0, [r0], #16\nvaddva.s32 r4, q0\nletp lr, 1b',
       cy: { m55: 'jak DLS/LE' },
@@ -972,7 +1026,7 @@
     {
       m: 'ASRL',
       g: 'Przesunięcia',
-      isa: 'v81m',
+      isa: 'mve',
       syn: [
         'ASRL RdaLo, RdaHi, #imm',
         'LSLL RdaLo, RdaHi, Rm',
@@ -981,7 +1035,7 @@
         'UQSHLL RdaLo, RdaHi, #imm',
         'SQRSHR Rda, Rm',
       ],
-      d: 'Przesunięcia liczb 64-bitowych trzymanych w parze rejestrów, także z zaokrągleniem i nasyceniem (SQ…, UQ…, SR…, UR…). Zastępują kilka instrukcji, których potrzebowało (int64_t)x >> n na starszych rdzeniach.',
+      d: 'Przesunięcia liczb 64-bitowych trzymanych w parze rejestrów, także z zaokrągleniem i nasyceniem (SQ…, UQ…, SR…, UR…). Zastępują kilka instrukcji, których potrzebowało (int64_t)x >> n na starszych rdzeniach. Należą do rozszerzenia MVE, więc wymagają rdzenia z Helium.',
       c: 'int64_t y = x >> 3;',
       ex: 'asrl r0, r1, #3',
       cy: { m55: '1 (2)' },
@@ -1000,8 +1054,14 @@
       m: 'VPT',
       g: 'Helium (MVE)',
       isa: 'mve',
-      syn: ['VPT<T|E>….<dt> <cond>, Qn, Qm|Rm', 'VPST<T|E>…'],
-      d: 'Blok predykacji wektorowej, odpowiednik IT dla wektorów: porównuje elementy i do 4 następnych instrukcji wykonuje tylko dla elementów, gdzie warunek jest prawdziwy (T) albo fałszywy (E). Wyłączone elementy wyniku zostają bez zmian, odczyty dają 0, zapisy są pomijane. Predykat działa na bajtach.',
+      syn: [
+        'VPT<T|E>….<dt> <cond>, Qn, Qm|Rm',
+        'VPST<T|E>…',
+        'VCMP.<dt> <cond>, Qn, Qm|Rm',
+        'VPSEL Qd, Qn, Qm',
+        'VPNOT',
+      ],
+      d: 'Blok predykacji wektorowej, odpowiednik IT dla wektorów: porównuje elementy i do 4 następnych instrukcji wykonuje tylko dla elementów, gdzie warunek jest prawdziwy (T) albo fałszywy (E). Wyłączone elementy wyniku zostają bez zmian, odczyty dają 0, zapisy są pomijane. Predykat działa na bajtach. Samo VCMP zapisuje predykat bez otwierania bloku, VPSEL wybiera elementy z dwóch wektorów według predykatu, VPNOT go odwraca.',
       c: 'r = vaddq_m_s32(r, a, b, vcmpgtq_s32(a, b));',
       ex: 'vpt.s32 gt, q0, q1\nvaddt.i32 q2, q0, q1',
       cy: { m55: '1 (predykat gotowy po 2)' },
@@ -1014,24 +1074,30 @@
         'VLDR<B|H|W>.<dt> Qd, [Rn, #imm]{!}',
         'VSTR<B|H|W>.<dt> Qd, [Rn], #imm',
         'VLDRW.U32 Qd, [Rn, Qm, UXTW #2]',
-        'VLD2/VLD4, VST2/VST4',
+        'VLD2<0|1>.<8|16|32> {Qd, Qd+1}, [Rn]{!}',
+        'VLD4<0…3>.<8|16|32> {Qd…Qd+3}, [Rn]{!}',
+        'VST2<0|1> / VST4<0…3> (zapis z przeplotem)',
       ],
       d: 'Odczyt i zapis wektora 128-bit (4 × 32, 8 × 16 albo 16 × 8 bitów), także z rozszerzeniem (VLDRB.S16), z zapisem adresu (post-increment) i w wersji gather/scatter, gdzie każdy element ma własny adres z wektora offsetów. VLD2/VLD4 rozdzielają dane przeplecione (np. stereo, liczby zespolone).',
       c: 'int32x4_t v = vldrwq_s32(p);',
       ex: 'vldrw.u32 q0, [r0], #16\nvstrw.32 q0, [r1], #16',
       cy: { m55: '2 (2 takty po 64 bity); gather: 1 element / cykl' },
+      n: 'VLD2 i VLD4 występują w seriach (VLD20 + VLD21, VLD40…VLD43): każda instrukcja przenosi inną część danych i dopiero cała seria daje pełne, rozdzielone wektory. Adres każdego elementu musi być wyrównany do jego rozmiaru.',
     },
     {
       m: 'VMLADAV',
       g: 'Helium (MVE)',
       isa: 'mve',
       syn: [
+        'VMLAV{A}.<dt> Rda, Qn, Qm',
         'VMLADAV{A}{X}.<dt> Rda, Qn, Qm',
-        'VMLALDAV{A}.<dt> RdaLo, RdaHi, Qn, Qm',
+        'VMLSDAV{A}{X}.<dt> Rda, Qn, Qm',
+        'VMLALDAV{A}{X}.<dt> RdaLo, RdaHi, Qn, Qm',
+        'VRMLALDAVH{A}{X}.<dt> RdaLo, RdaHi, Qn, Qm',
         'VADDV{A}.<dt> Rda, Qm',
-        'VMAXV.<dt> Rda, Qm',
+        'VADDLV{A}.<dt> RdaLo, RdaHi, Qm',
       ],
-      d: 'Redukcje wektora do skalara: suma iloczynów elementów (iloczyn skalarny), suma elementów, maksimum. Wersja A dodaje do akumulatora, L daje wynik 64-bitowy, X mnoży elementy na krzyż (liczby zespolone).',
+      d: 'Redukcje wektora do skalara: suma iloczynów elementów (iloczyn skalarny) albo suma elementów. Wersja A dodaje do akumulatora, L daje wynik 64-bitowy, S odejmuje co drugi iloczyn, X mnoży elementy na krzyż (liczby zespolone), RH zostawia górne bity 72-bitowej sumy z zaokrągleniem. Maksimum i minimum wektora: VMAXV, VMINV.',
       c: 'acc = vmladavaq_s32(acc, a, b);',
       ex: 'vmladava.s32 r4, q0, q1',
       cy: { m55: '2 (akumulator → akumulator: 2; wynik dla skalara 3)' },
@@ -1043,8 +1109,10 @@
       syn: [
         'VFMA.F32 Qda, Qn, Qm',
         'VFMA.F32 Qda, Qn, Rm',
-        'VADD/VSUB/VMUL.<I|F><32|16> Qd, Qn, Qm',
-        'VCMUL/VCMLA.F32 Qd, Qn, Qm, #rot',
+        'VFMAS.F32 Qda, Qn, Rm',
+        'VADD/VSUB/VMUL.F<32|16> Qd, Qn, Qm|Rm',
+        'VABS/VNEG/VRINT<N|A|M|P|Z|X>.F<32|16> Qd, Qm',
+        'VCVT.<typ>.<typ> Qd, Qm{, #ułamek}',
       ],
       d: 'Działania na 4 floatach (albo 8 liczbach F16) naraz. FMA liczy a·b + c z jednym zaokrągleniem. Pojedyncza precyzja w Helium zawsze zeruje liczby subnormalne (flush-to-zero), co może dać inne bity niż wersja skalarna.',
       c: 'acc = vfmaq_f32(acc, a, b);',
@@ -1052,6 +1120,151 @@
       cy: { m55: '2 (wynik po 2 taktach + 2)' },
     },
     // ------------------------------------------------------------ system
+    {
+      m: 'VADD.I (wektor)',
+      g: 'Helium (MVE)',
+      isa: 'mve',
+      syn: [
+        'VADD/VSUB/VMUL.I<8|16|32> Qd, Qn, Qm|Rm',
+        'VMLA/VMLAS.<dt> Qda, Qn, Rm',
+        'VMULH/VRMULH.<dt> Qd, Qn, Qm',
+        'VMULLB/VMULLT.<dt> Qd, Qn, Qm',
+        'VABS/VNEG/VCLZ/VCLS.<dt> Qd, Qm',
+        'VADC{I}/VSBC{I}.I32 Qd, Qn, Qm',
+      ],
+      d: 'Arytmetyka całkowita na wszystkich elementach wektora naraz (16 × 8, 8 × 16 albo 4 × 32 bity), z zawijaniem jak w C. Drugim argumentem może być rejestr ogólny: jego wartość działa wtedy na każdy element. VMULH zostawia górną połowę iloczynu, VMULLB/T mnożą elementy parzyste (B) albo nieparzyste (T) do podwójnej szerokości. VADC/VSBC przekazują przeniesienie z elementu do elementu przez flagę C w FPSCR, co daje dodawanie liczb dłuższych niż 32 bity.',
+      c: 'int32x4_t r = vaddq_s32(a, b);',
+      ex: 'vadd.i32 q0, q1, q2\nvmul.i16 q3, q3, r2',
+      cy: { m55: '2 (2 takty po 64 bity); mnożenia: potok F, latencja 2' },
+    },
+    {
+      m: 'VQADD (wektor)',
+      g: 'Helium (MVE)',
+      isa: 'mve',
+      syn: [
+        'VQADD/VQSUB.<dt> Qd, Qn, Qm|Rm',
+        'VHADD/VHSUB/VRHADD.<dt> Qd, Qn, Qm',
+        'VQABS/VQNEG.S<dt> Qd, Qm',
+        'VQDMULH/VQRDMULH.S<dt> Qd, Qn, Qm|Rm',
+        'VQDMULLB/VQDMULLT.S<dt> Qd, Qn, Qm|Rm',
+        'VQ{R}DMLAH/VQ{R}DMLASH.S<dt> Qda, Qn, Rm',
+        'VQ{R}DMLADH{X}/VQ{R}DMLSDH{X}.S<dt> Qd, Qn, Qm',
+      ],
+      d: 'Arytmetyka z nasyceniem i połowieniem. Q obcina wynik do zakresu typu zamiast go zawijać (127 + 1 = 127 dla int8). H dzieli wynik przez 2 bez przepełnienia, R dodatkowo zaokrągla. VQDMULH i VQRDMULH mnożą ułamki Q7/Q15/Q31: górna połowa 2·a·b z nasyceniem. To podstawa filtrów stałoprzecinkowych w CMSIS-DSP.',
+      c: 'q15x8_t y = vqrdmulhq_s16(x, k);',
+      ex: 'vqadd.s16 q0, q0, q1\nvqrdmulh.s32 q2, q2, r3',
+      cy: { m55: '2 (2 takty); mnożenia: potok F, latencja 2' },
+    },
+    {
+      m: 'VSHL (wektor)',
+      g: 'Helium (MVE)',
+      isa: 'mve',
+      syn: [
+        'VSHL/VSHR.<dt> Qd, Qm, #n',
+        'VSHL.<dt> Qd, Qm, Qn',
+        'VSHL.<dt> Qda, Rm',
+        'VRSHR/VRSHL/VQSHL/VQRSHL/VQSHLU.<dt>',
+        'VSLI/VSRI.<8|16|32> Qd, Qm, #n',
+        'VSHLC Qda, Rdm, #n',
+        'VBRSR.<8|16|32> Qd, Qn, Rm',
+      ],
+      d: 'Przesunięcia każdego elementu: o stałą, o wartość z rejestru ogólnego albo o osobną liczbę dla każdego elementu (ujemna przesuwa w prawo). R zaokrągla, Q nasyca, VSLI/VSRI wstawiają przesunięte bity bez ruszania pozostałych. VSHLC przesuwa cały 128-bitowy wektor, a wysunięte bity oddaje przez rejestr ogólny. VBRSR odwraca kolejność bitów (adresowanie w FFT).',
+      c: 'y = vshrq_n_s32(x, 4);',
+      ex: 'vshr.s32 q0, q1, #4\nvqshl.s16 q2, r0',
+      cy: { m55: '2 (2 takty)' },
+    },
+    {
+      m: 'VSHRN (zawężanie)',
+      g: 'Helium (MVE)',
+      isa: 'mve',
+      syn: [
+        'VSHRNB/VSHRNT.I<16|32> Qd, Qm, #n',
+        'VRSHRN, VQSHRN, VQRSHRN, VQSHRUN, VQRSHRUN <B|T>',
+        'VMOVNB/VMOVNT, VQMOVNB/T, VQMOVUNB/T.<dt> Qd, Qm',
+        'VMOVLB/VMOVLT.<dt> Qd, Qm',
+        'VSHLLB/VSHLLT.<dt> Qd, Qm, #n',
+      ],
+      d: 'Zmiana szerokości elementów. Wersje N zawężają do połowy (np. 32 → 16 bitów) i zapisują wynik do elementów parzystych (B, bottom) albo nieparzystych (T, top); reszta rejestru zostaje. Para B i T składa jeden pełny wektor z dwóch. VMOVL i VSHLL rozszerzają elementy parzyste albo nieparzyste do podwójnej szerokości.',
+      c: 'int16x8_t y = vqmovntq_s32(vqmovnbq_s32(y, a), b);',
+      ex: 'vqmovnb.s32 q0, q1\nvqmovnt.s32 q0, q2',
+      cy: { m55: '2 (2 takty)' },
+    },
+    {
+      m: 'VAND (wektor)',
+      g: 'Helium (MVE)',
+      isa: 'mve',
+      syn: [
+        'VAND/VORR/VEOR/VBIC/VORN Qd, Qn, Qm',
+        'VMVN Qd, Qm',
+        'VORR/VBIC.I<16|32> Qd, #imm',
+        'VMOV.I<8|16|32|64> Qd, #imm',
+        'VMOV Qd, Qm (= VORR Qd, Qm, Qm)',
+      ],
+      d: 'Operacje bitowe na całym rejestrze 128-bit, bez podziału na elementy. Kopiowanie wektora (VMOV Qd, Qm) to w rzeczywistości VORR z tym samym rejestrem podanym dwa razy.',
+      c: 'm = vandq_u32(a, b);',
+      ex: 'vand q0, q1, q2\nvmov.i32 q3, #0',
+      cy: { m55: '2 (2 takty)' },
+    },
+    {
+      m: 'VMAX (wektor)',
+      g: 'Helium (MVE)',
+      isa: 'mve',
+      syn: [
+        'VMAX/VMIN.<dt> Qd, Qn, Qm',
+        'VMAXA/VMINA.S<dt> Qda, Qm',
+        'VMAXNM/VMINNM{A}.F<32|16> Qd, Qn, Qm',
+        'VABD.<dt> Qd, Qn, Qm',
+        'VMAXV/VMINV/VMAXAV/VMINAV.<dt> Rda, Qm',
+        'VMAXNMV/VMINNMV{A}.F<32|16> Rda, Qm',
+        'VABAV.<dt> Rda, Qn, Qm',
+      ],
+      d: 'Maksimum i minimum element po elemencie; wersje A porównują wartości bezwzględne, VABD liczy |a − b|. Wersje zakończone na V redukują cały wektor do jednej liczby w rejestrze ogólnym. Ten rejestr też bierze udział w porównaniu, więc przed pierwszym użyciem trzeba w nim ustawić skrajną wartość. VABAV dodaje do rejestru sumę |a − b| wszystkich elementów (np. porównywanie bloków obrazu).',
+      c: 'int32_t m = vmaxvq_s32(INT32_MIN, v);',
+      ex: 'mov r0, #0x80000000\nvmaxv.s32 r0, q0',
+      cy: { m55: '2 (2 takty); VMAXV i podobne: 64 / rozmiar elementu taktów (np. 8 dla .S8)' },
+    },
+    {
+      m: 'VDUP (wektor)',
+      g: 'Helium (MVE)',
+      isa: 'mve',
+      syn: [
+        'VDUP.<8|16|32> Qd, Rt',
+        'VMOV.<dt> Rt, Qn[i]',
+        'VMOV.<8|16|32> Qd[i], Rt',
+        'VMOV Rt, Rt2, Qd[2], Qd[0]',
+        'VREV16/VREV32/VREV64.<8|16|32> Qd, Qm',
+        'VMOVX / VINS.F16 Sd, Sm',
+      ],
+      d: 'Przenoszenie danych między rejestrami ogólnymi a wektorem. VDUP kopiuje jedną wartość do wszystkich elementów, VMOV z indeksem czyta albo zapisuje jeden element (wersja z dwoma rejestrami przenosi dwa 32-bitowe naraz). VREV odwraca kolejność elementów w grupach 16, 32 albo 64 bitów. VMOVX i VINS przenoszą górną połowę rejestru S z liczbą F16.',
+      c: 'int32x4_t v = vdupq_n_s32(x);',
+      ex: 'vdup.32 q0, r1\nvmov.32 r2, q0[3]',
+      cy: { m55: '1–2' },
+    },
+    {
+      m: 'VIDUP (wektor)',
+      g: 'Helium (MVE)',
+      isa: 'mve',
+      syn: ['VIDUP/VDDUP.U<8|16|32> Qd, Rn, #1|2|4|8', 'VIWDUP/VDWDUP.U<8|16|32> Qd, Rn, Rm, #1|2|4|8'],
+      d: 'Tworzy wektor kolejnych liczb: od Rn w górę (VIDUP) albo w dół (VDDUP) z podanym krokiem, i zapisuje do Rn wartość, od której zacznie następna instrukcja. Wersje W zawijają licznik przy Rm, co daje indeksy bufora kołowego do odczytu gather.',
+      c: 'uint32x4_t i = vidupq_wb_u32(&start, 1);',
+      ex: 'vidup.u32 q0, r0, #1',
+      cy: { m55: '2 (2 takty)' },
+    },
+    {
+      m: 'VCADD (zespolone)',
+      g: 'Helium (MVE)',
+      isa: 'mve',
+      syn: [
+        'VCADD.<I|F><dt> Qd, Qn, Qm, #90|#270',
+        'VHCADD.S<dt> Qd, Qn, Qm, #90|#270',
+        'VCMUL.F<32|16> Qd, Qn, Qm, #0|#90|#180|#270',
+        'VCMLA.F<32|16> Qda, Qn, Qm, #0|#90|#180|#270',
+      ],
+      d: 'Arytmetyka zespolona na parach (część rzeczywista, część urojona) w sąsiednich elementach. VCADD dodaje drugi argument obrócony o 90° albo 270°, czyli pomnożony przez i albo −i. VCMUL i VCMLA mnożą przez składową obróconą o podany kąt: para z kątami #0 i #90 daje pełny iloczyn zespolony, a VCMLA dodaje go do akumulatora.',
+      c: 'y = vcmlaq_rot90_f32(vcmulq_f32(a, b), a, b);',
+      ex: 'vcmul.f32 q2, q0, q1, #0\nvcmla.f32 q2, q0, q1, #90',
+      cy: { m55: '2 (2 takty, potok F)' },
+    },
     {
       m: 'NOP',
       g: 'System',
@@ -1096,8 +1309,8 @@
       m: 'BKPT',
       g: 'System',
       isa: 'v6m',
-      syn: ['BKPT #imm8'],
-      d: 'Punkt przerwania dla debuggera. CortexLab używa BKPT do komunikacji harnessu z symulatorem (koszt 0 cykli w modelu).',
+      syn: ['BKPT #imm8', 'UDF #imm (zawsze niezdefiniowana)'],
+      d: 'Punkt przerwania dla debuggera. CortexLab używa BKPT do komunikacji harnessu z symulatorem (koszt 0 cykli w modelu). UDF to instrukcja celowo niezdefiniowana: zawsze kończy się wyjątkiem UsageFault (HardFault na M0), np. jako pułapka w miejscu, do którego program nie powinien dojść.',
       c: '__BKPT(0);',
       ex: 'bkpt #0x10',
       cy: { m0: '—', m3: '—', m4: '—', m7: '—' },
@@ -1116,11 +1329,21 @@
       m: 'SG',
       g: 'System',
       isa: 'v8m',
-      syn: ['SG', 'BXNS Rm', 'BLXNS Rm', 'TT Rd, Rn'],
-      d: 'TrustZone (ARMv8-M, Cortex-M33): SG to brama wejścia z kodu niezaufanego do zaufanego, BXNS/BLXNS przechodzą do świata niezabezpieczonego, TT sprawdza, do której strefy należy adres.',
+      syn: ['SG', 'BXNS Rm', 'BLXNS Rm', 'TT{T}{A} Rd, Rn', 'VLSTM / VLLDM Rn'],
+      d: 'TrustZone (ARMv8-M: Cortex-M33 i M55): SG to brama wejścia z kodu niezaufanego do zaufanego, BXNS/BLXNS przechodzą do świata niezabezpieczonego, TT sprawdza, do której strefy należy adres. VLSTM/VLLDM zapisują i odtwarzają rejestry FPU przy wywołaniu kodu niezabezpieczonego.',
       c: '/* funkcje __attribute__((cmse_nonsecure_entry)) */',
       ex: 'sg',
       cy: { m33: 'brak danych ARM' },
+    },
+    {
+      m: 'CLRM',
+      g: 'System',
+      isa: 'v81m',
+      syn: ['CLRM {r0-r3, r12, APSR}', 'VSCCLRM {s0-s15, VPR}'],
+      d: 'Zeruje naraz wybrane rejestry ogólne i flagi APSR. VSCCLRM robi to samo z rejestrami FPU i predykatem VPR. Kompilator wstawia je przy wyjściu z funkcji bezpiecznej TrustZone (-mcmse), żeby nie zostawić w rejestrach danych dla kodu niezaufanego.',
+      c: '/* funkcje __attribute__((cmse_nonsecure_entry)) przy -mcmse */',
+      ex: 'clrm {r0, r1, r2, r3, r12, apsr}',
+      cy: { m55: '⌊(N+1)/2⌋' },
     },
   ];
 
@@ -1309,7 +1532,7 @@
     ldrsb: 'ldrb',
     strb: 'str',
     strh: 'str',
-    strd: 'str',
+    strd: 'ldrd',
     vsub: 'vadd',
     vnmul: 'vmul',
     vneg: 'vabs',
@@ -1339,37 +1562,100 @@
     yield: 'nop',
     mls: 'mls',
   };
-  const CONDS = 'eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al';
-  function lookup(mn) {
-    if (!mn) return null;
-    const m = String(mn)
-      .toLowerCase()
-      .split(/\s/)[0]
-      .replace(/\.(w|n)$/, '');
-    const base = m.split('.')[0];
-    const tries = [base];
-    const cs = base.replace(new RegExp('(' + CONDS + ')$'), '');
-    if (cs !== base) tries.push(cs);
-    for (const t of tries.slice()) {
-      if (t.endsWith('s') && t.length > 2) tries.push(t.slice(0, -1));
-    }
-    for (const t of tries.slice()) {
-      const v = t.match(/^(vrint|vcvt)[anpmrzx]?/);
-      if (v) tries.push(v[1] === 'vrint' ? 'vrint' : t.length > 4 && 'anpm'.includes(t[4]) ? 'vcvta' : 'vcvt');
-    }
-    for (const t of tries.slice()) {
-      if (/^vsel/.test(t)) tries.push('vsel');
-      if (/^smla[bt][bt]$|^smul[bt][bt]$|^smlaw|^smulw/.test(t)) tries.push('smulbb');
-      if (/^smlal[bt][bt]$|^smlsld|^smlald/.test(t)) tries.push('smlald');
-      if (/^(s|u|q|sh|uh|uq)(add|sub|asx|sax)(8|16)$/.test(t)) tries.push(/^q/.test(t) ? 'qadd16' : 'sadd16');
-      if (/^(s|u)xta[bh]|^(s|u)xtb16|^uxtab16/.test(t)) tries.push('sxtah');
-      if (/^b(l|x)?$/.test(t)) tries.push(t);
-    }
-    for (const t of tries) {
-      const e = IDX.get(ALIAS[t] || t);
-      if (e) return e;
-    }
+  const CONDS = new RegExp('(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)$');
+  // rodziny mnemoników bez własnego wpisu → klucz wpisu w IDX
+  const FAM = [
+    [/^it[te]{0,3}$/, 'it'],
+    [/^vps?t[te]{0,3}$|^vp(sel|not)$/, 'vpt'],
+    [/^v(ldr|str)[bhwd]$|^v(ld|st)[24][0-3]$/, 'vldrw'],
+    [/^v(ldm|stm)db$/, 'vldm'],
+    [/^(ldr|str)ex[bh]$/, 'ldrex'],
+    [/^(lda|stl)(ex)?[bh]?$/, 'lda'],
+    [/^ldr(s?[bh])?t$/, 'ldr'],
+    [/^str[bh]?t$/, 'str'],
+    [/^pli$/, 'pld'],
+    [/^(vsc)?clrm$/, 'clrm'],
+    [/^(dls|wls)tp$|^lctp$/, 'letp'],
+    [/^bf(l|x|lx|csel)?$/, 'bf'],
+    [/^smm(ul|la|ls)r$/, 'smmul'],
+    [/^c(inc|inv|neg|setm)$/, 'csel'],
+    [/^(sq|uq|sr|ur)r?sh[lr]l?$/, 'asrl'],
+    [/^tta?t?$|^vl(st|ld)m$/, 'sg'],
+    [/^udf$/, 'bkpt'],
+    [/^v(r?ml[as]l?d?a?vh?a?x?|addl?va?)$/, 'vmladav'],
+    [/^v(q?r?shru?n|q?movu?n|movl|shll)[bt]$/, 'vshrn (zawężanie)'],
+    [/^v(q?r?sh[lr]u?|sli|sri|shlc|brsr)$/, 'vshl (wektor)'],
+    [/^vh?cadd$|^vcm(ul|la)$/, 'vcadd (zespolone)'],
+    [/^vqr?dm|^vq(add|sub|abs|neg)$|^vr?h(add|sub)$/, 'vqadd (wektor)'],
+    [/^vm(ax|in)(nma?v?|a?v?)$|^vm(ax|in)nmav$|^vab(d|av)$/, 'vmax (wektor)'],
+    [/^v(and|orr|eor|bic|orn|mvn)$/, 'vand (wektor)'],
+    [/^v(dup|rev(16|32|64)|movx|ins)$/, 'vdup (wektor)'],
+    [/^v[id]w?dup$/, 'vidup (wektor)'],
+    [/^v(adc|sbc)i?$|^vcl[zs]$|^vr?mulh$|^vmull[bt]$|^vmlas$/, 'vadd.i (wektor)'],
+    [/^vfmas$/, 'vfma (wektor)'],
+  ];
+  // te same nazwy w FPU (skalar) i w Helium (wektor): wektor, gdy argumentami są rejestry Q albo typ elementu
+  // jest całkowity (vadd.i32; skalarne FPU zna tylko .f16/.f32/.f64)
+  const VI = 'vadd.i (wektor)',
+    VF = 'vfma (wektor)';
+  function vecKey(t, vec, dt) {
+    const int = /^[isu]?\d/.test(dt);
+    if (/^v(add|sub|mul|abs|neg)$/.test(t)) return int ? VI : vec ? VF : null;
+    if (t === 'vmla') return int || vec ? VI : null;
+    if (t === 'vcmp') return int || vec ? 'vpt' : null;
+    if (!vec) return null;
+    if (/^v(fma|fms)$|^vcvt|^vrint/.test(t)) return VF;
+    if (/^vm(ax|in)nm$/.test(t)) return 'vmax (wektor)';
     return null;
+  }
+  // vmov: element wektora albo para rejestrów → VDUP, wektor/stała → VAND, reszta → skalarne VMOV
+  function vmovKey(ops, dt) {
+    if (/\bq\d\s*\[/.test(ops)) return 'vdup (wektor)';
+    if (/\bq\d\b/.test(ops) || /^i\d/.test(dt)) return 'vand (wektor)';
+    return null;
+  }
+  function keys(t, vec, dt, ops) {
+    const out = [];
+    const v = t === 'vmov' ? vmovKey(ops, dt) : vecKey(t, vec, dt);
+    if (v) out.push(v);
+    out.push(ALIAS[t] || t);
+    for (const [re, k] of FAM) if (re.test(t)) out.push(k);
+    const cv = t.match(/^(vrint|vcvt)[anpmrzx]?/);
+    if (cv) out.push(cv[1] === 'vrint' ? 'vrint' : t.length > 4 && 'anpm'.includes(t[4]) ? 'vcvta' : 'vcvt');
+    if (/^vsel/.test(t)) out.push('vsel');
+    if (/^smla[bt][bt]$|^smul[bt][bt]$|^smlaw|^smulw/.test(t)) out.push('smulbb');
+    if (/^smlal[bt][bt]$|^smlsld|^smlald/.test(t)) out.push('smlald');
+    if (/^(sml[as]|smu[as])dx$/.test(t)) out.push(ALIAS[t.slice(0, -1)] || t.slice(0, -1));
+    if (/^(s|u|q|sh|uh|uq)((add|sub)(8|16)|asx|sax)$/.test(t)) out.push(/^q/.test(t) ? 'qadd16' : 'sadd16');
+    if (/^(s|u)xta[bh]|^(s|u)xtb16|^uxtab16/.test(t)) out.push('sxtah');
+    return out;
+  }
+  function find(base, vec, dt, ops) {
+    const tries = [base];
+    const cs = base.replace(CONDS, '');
+    if (cs !== base && cs) tries.push(cs);
+    for (const t of tries.slice()) if (t.endsWith('s') && t.length > 2) tries.push(t.slice(0, -1));
+    for (const t of tries)
+      for (const k of keys(t, vec, dt, ops)) {
+        const e = IDX.get(k);
+        if (e) return e;
+      }
+    return null;
+  }
+  /** Wpis dla mnemonika albo całej linii deasemblacji („vadd.i32 q0, q1, q2”): argumenty rozstrzygają,
+   *  czy chodzi o skalarne FPU, czy o Helium. Sufiks t/e instrukcji w bloku VPT jest zdejmowany na końcu. */
+  function lookup(text) {
+    if (!text) return null;
+    const s = String(text).toLowerCase().trim();
+    const sp = s.search(/\s/);
+    const m = (sp < 0 ? s : s.slice(0, sp)).replace(/\.(w|n)$/, '');
+    const ops = sp < 0 ? '' : s.slice(sp + 1);
+    const parts = m.split('.');
+    const base = parts[0],
+      dt = parts[1] || '';
+    if (!base) return null;
+    const vec = /\bq\d\b/.test(ops);
+    return find(base, vec, dt, ops) || (/^v.+[te]$/.test(base) && find(base.slice(0, -1), true, dt, ops)) || null;
   }
   function cores(e) {
     return ISA_CORES[e.isa] || [];

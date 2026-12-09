@@ -85,20 +85,28 @@
       if (t) t.scrollIntoView({ block: 'start' });
     }
   };
-  // podpowiedź po najechaniu na mnemonik w deasemblacji (delegacja zdarzeń w całej aplikacji)
-  function isaTip(mn) {
-    const e = CL.ISA && CL.ISA.lookup(mn);
+  // podpowiedź po najechaniu na instrukcję w deasemblacji (delegacja zdarzeń w całej aplikacji). Dostaje całą
+  // linię, bo dopiero argumenty (q0…) odróżniają Helium od skalarnego FPU.
+  function isaTip(line) {
+    const e = CL.ISA && CL.ISA.lookup(line);
     if (!e) return null;
     return `<b>${esc(e.m)}</b> · ${esc(e.g)}<br>${esc(e.d)}<br><code>${esc(e.c)}</code>`;
   }
   CL.isaTip = isaTip;
   if (typeof document !== 'undefined')
     document.addEventListener('mouseover', (ev) => {
-      const t = ev.target.closest && ev.target.closest('.pi, .hins, .lasm');
+      // .pi: diagram potoku, .hi: mapa cieplna (Potok, ELF), .lasm: lekcje
+      const t = ev.target.closest && ev.target.closest('.pi, .hi, .lasm');
       if (!t || t.dataset.tip) return;
-      const mn = (t.textContent || '').replace(/^∥\s*/, '').trim().split(/\s+/)[0];
-      const tip = isaTip(mn);
-      if (tip) t.dataset.tip = tip;
+      const line = (t.textContent || '')
+        .replace(/∥/g, '')
+        .replace(/\s→.*$/, '')
+        .trim();
+      const tip = isaTip(line);
+      if (!tip) return;
+      // wiersz mapy cieplnej ma już własną podpowiedź (wykonania, cykle): opis instrukcji dochodzi pod nią
+      const row = t.parentElement && t.parentElement.closest('[data-tip]');
+      t.dataset.tip = row ? row.getAttribute('data-tip') + '<hr>' + tip : tip;
     });
 
   // =================================================================== PRZERWANIA

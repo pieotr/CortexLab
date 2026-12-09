@@ -44,6 +44,10 @@ class OptFlags(unittest.TestCase):
             ["-O2", "-flto", "-funroll-loops", "-DX=1"],
         )
 
+    def test_unbalanced_quote_is_a_clear_error(self):
+        with self.assertRaisesRegex(RuntimeError, "Niepoprawne dodatkowe flagi"):
+            opt_flags({"opt": "O2", "flags": '-DX="a'}, GCC)
+
 
 class ProjectFlags(unittest.TestCase):
     def test_keeps_includes_and_defines_only(self):

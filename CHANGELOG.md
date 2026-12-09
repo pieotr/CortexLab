@@ -3,6 +3,48 @@
 Format według [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracja według
 [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [2.3.1] - 2026-12-09
+
+Emulator zgodny z dokumentacją Arm także w przypadkach brzegowych (sprawdzony różnicowo z QEMU), szybszy
+o połowę, z opisem każdej instrukcji, którą pokazuje deasemblacja.
+
+### Dodane
+
+- Instrukcje Armv8-M LDA/STL/LDAEX/STLEX (także wersje B i H) oraz LDREXB/LDREXH/STREXB/STREXH.
+- Opis instrukcji: 12 nowych wpisów (Helium: arytmetyka całkowita, nasycanie, przesunięcia, zawężanie, logika,
+  max/min, przenoszenie danych, VIDUP, liczby zespolone; LDA/STL, BF, CLRM). Podpowiedź rozpoznaje każdy mnemonik
+  z deasemblacji (bloki IT i VPT z dowolną maską, sufiksy predykacji t/e, warianty B/H/T…) i odróżnia skalarne FPU
+  od Helium po argumentach (`vadd.f32 s0, …` i `vadd.f32 q0, …`).
+- Testy: przypadki brzegowe FPU, wyrównania i monitora wyłączności z wartościami sprawdzonymi w QEMU
+  (`tests/js/fpu.test.js`), pokrycie opisów instrukcji, składanie przykładów z opisu dla deklarowanego poziomu ISA.
+
+### Zmienione
+
+- Emulator ok. dwa razy szybszy (stronicowana pamięć podręczna dekodera, stałe kształty obiektów instrukcji,
+  liczniki modelu czasowego w tablicach): długi przebieg na M0 7,4 → 11 mln instrukcji/s, zestaw testów JS
+  35 → 21 s.
+
+### Poprawione
+
+- VFMA/VFMS/VFNMA/VFNMS na double liczyły jak osobne mnożenie i dodawanie; teraz z jednym zaokrągleniem, a na float
+  bez błędu podwójnego zaokrąglenia. VMLA/VMLS zostają z dwoma zaokrągleniami, jak w sprzęcie.
+- NaN jak w sprzęcie: sygnalizujący NaN ma pierwszeństwo i jest wyciszany, ładunek zostaje, ∞ − ∞ i 0 × ∞ dają
+  domyślny NaN; także w FP16, VCVT, VMAXNM/VMINNM i VRINT. VABS/VNEG zmieniają tylko bit znaku.
+- VRINT zachowuje znak zera (−0,4 → −0). VCVT między double a liczbą stałoprzecinkową (wcześniej tylko float).
+- Wyrównanie: LDM/STM, LDRD/STRD, LDREX/STREX, LDA/STL, VLDR/VSTR/VLDM/VSTM i dostępy Helium pod niewyrównany
+  adres zatrzymują program z komunikatem (UsageFault) na każdym rdzeniu, nie tylko na M0.
+- STREX zapisywał zawsze. Teraz zapisuje tylko po LDREX z tego samego adresu, a CLREX, wejście do przerwania
+  i powrót z niego kasują zaznaczenie, więc pętla atomowa przerwana przez ISR powtarza próbę.
+- UBFX/SBFX z lsb + width > 32 (UNPREDICTABLE) zatrzymują program zamiast zwracać przypadkowy wynik.
+- Helium: zapis wektora adresów po VLDRD/VSTRD z zapisem bazy zerował górne słowo elementu.
+- Opis instrukcji: przykłady wpisów oznaczonych „ARMv6-M (wszystkie)” używały form Thumb-2, których M0 nie ma
+  (`and r0, r0, #0xFF`, post-inkrementacja, `msr basepri`); formy dostępne od M3 są oznaczone. Przykład LDREX
+  skakał wstecz przez CBNZ, co jest niemożliwe. ASRL/LSLL należą do MVE.
+- Podpowiedź z opisem instrukcji nie pojawiała się w mapie cieplnej (Potok, ELF).
+- Serwer: na Windows druga kopia CortexLab mogła zająć port działającej (`SO_REUSEADDR`); nazwy `.` i `..` jako
+  nazwa wariantu albo pliku wychodziły z katalogu zadania; niezamknięty cudzysłów w dodatkowych flagach daje
+  czytelny błąd; automatyczne stuby projektu pomijają symbole, które nie są identyfikatorami C.
+
 ## [2.3.0] - 2026-12-09
 
 Cortex-M55 z Helium, automatyczne porównanie wyjść wszystkich buildów bez pisania testów i projekty zapamiętywane

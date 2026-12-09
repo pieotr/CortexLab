@@ -298,6 +298,167 @@
     if (a < b) return 0x8; // N
     return 0x2; // C
   }
+
+  // ---- NaN results. Scalar FP runs with FPSCR.DN = 0 (the reset value): a NaN operand propagates (signalling
+  // NaNs first, quietened), an invalid operation (inf - inf, 0 * inf, sqrt(-1)) gives the default NaN. JS does
+  // not define NaN bit patterns, so NaN results are rebuilt from the operand encodings (BigInt: rare path only).
+  const NANF = {
+    16: { sign: 0x8000n, inf: 0x7c00n, q: 0x200n, fb: 10 },
+    32: { sign: 0x80000000n, inf: 0x7f800000n, q: 0x400000n, fb: 23 },
+    64: { sign: 0x8000000000000000n, inf: 0x7ff0000000000000n, q: 0x8000000000000n, fb: 52 },
+  };
+  const nanIs = (F, x) => (x & (F.sign - 1n)) > F.inf;
+  const nanIsS = (F, x) => nanIs(F, x) && !(x & F.q);
+  const nanInf = (F, x) => (x & (F.sign - 1n)) === F.inf;
+  const nanZero = (F, x) => (x & (F.sign - 1n)) === 0n;
+  /** FPProcessNaNs: first signalling NaN (quietened), else first quiet NaN, else the default NaN. */
+  function nanPick(F, ops) {
+    for (const x of ops) if (nanIsS(F, x)) return x | F.q;
+    for (const x of ops) if (nanIs(F, x)) return x;
+    return F.inf | F.q;
+  }
+  /** NaN result of addend + op1 * op2 (VFMA family, operands already negated as the instruction requires). */
+  function nanFused(F, a, x, y) {
+    const infZero = (nanInf(F, x) && nanZero(F, y)) || (nanZero(F, x) && nanInf(F, y));
+    if (nanIs(F, a) && !nanIsS(F, a) && infZero) return F.inf | F.q;
+    return nanPick(F, [a, x, y]);
+  }
+  /** NaN result of (+/-)d + (+/-)round(n * m) (VMLA family, not fused). */
+  function nanChained(F, n, m, d, negP, negD) {
+    let p = 0n;
+    if (nanIs(F, n) || nanIs(F, m)) p = nanPick(F, [n, m]);
+    else if ((nanInf(F, n) && nanZero(F, m)) || (nanZero(F, n) && nanInf(F, m))) p = F.inf | F.q;
+    if (negP) p ^= F.sign;
+    return nanPick(F, [negD ? d ^ F.sign : d, p]);
+  }
+  /** VMAXNM/VMINNM: a quiet NaN loses against a number; signalling NaNs propagate. null = no NaN involved. */
+  function nanMinMax(F, a, b) {
+    const na = nanIs(F, a),
+      nb = nanIs(F, b);
+    if (!na && !nb) return null;
+    if (na && !nanIsS(F, a) && !nb) return b;
+    if (nb && !nanIsS(F, b) && !na) return a;
+    return nanPick(F, [a, b]);
+  }
+  /** FPConvertNaN between formats (payload kept, quiet bit set). */
+  function nanConvert(from, to, x) {
+    const A = NANF[from],
+      B = NANF[to];
+    let frac = x & (A.q * 2n - 1n);
+    const df = B.fb - A.fb;
+    frac = df >= 0 ? frac << BigInt(df) : frac >> BigInt(-df);
+    return (x & A.sign ? B.sign : 0n) | B.inf | B.q | frac;
+  }
+  const encS = (c, i) => BigInt(c.s[i]);
+  const encD = (c, i) => (BigInt(c.s[2 * i + 1]) << 32n) | BigInt(c.s[2 * i]);
+  function putD(c, i, x) {
+    c.s[2 * i] = Number(x & 0xffffffffn);
+    c.s[2 * i + 1] = Number(x >> 32n);
+  }
+  /** Result with zero sign fixed: rounding a negative value to zero gives -0. */
+  const keepSign = (r, x) => (r === 0 && (x < 0 || Object.is(x, -0)) ? -0 : r);
+
+  // ---- fused multiply-add
+  const FMA_D = new Float64Array(1),
+    FMA_W = new Uint32Array(FMA_D.buffer);
+  /** x + y rounded to odd: a later rounding to a narrower format gives the correctly rounded sum. */
+  function addOdd(x, y) {
+    const s = x + y;
+    if (!Number.isFinite(s)) return s;
+    const bb = s - x,
+      err = x - (s - bb) + (y - bb);
+    if (err === 0) return s;
+    FMA_D[0] = s;
+    if (FMA_W[0] & 1) return s;
+    // s is even and inexact: the odd neighbour lies towards the exact value
+    if (s > 0 === err > 0) {
+      FMA_W[0] = (FMA_W[0] + 1) >>> 0;
+      if (FMA_W[0] === 0) FMA_W[1]++;
+    } else {
+      if (FMA_W[0] === 0) FMA_W[1]--;
+      FMA_W[0] = (FMA_W[0] - 1) >>> 0;
+    }
+    return FMA_D[0];
+  }
+  /** a*b + c for f32/f16 operands (the product is exact in a double), rounded to odd. */
+  function fmaOdd(a, b, c) {
+    return addOdd(a * b, c);
+  }
+  const SPLIT = 134217729; // 2^27 + 1 (Veltkamp)
+  /** Correctly rounded fused a*b + c in double precision. */
+  function fma64(a, b, c) {
+    const p = a * b;
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return p + c;
+    if (!Number.isFinite(c)) return c;
+    if (a === 0 || b === 0) return p + c; // the product is exact (a signed zero)
+    if (c === 0) {
+      if (Number.isFinite(p) && Math.abs(p) >= 2 ** -969) return p;
+      return fma64Big(a, b, c);
+    }
+    const ap = Math.abs(p);
+    if (
+      !(ap >= 2 ** -969 && ap < 2 ** 1000) ||
+      Math.abs(a) > 2 ** 995 ||
+      Math.abs(b) > 2 ** 995 ||
+      Math.abs(c) > 2 ** 1020
+    )
+      return fma64Big(a, b, c);
+    // Boldo & Melquiond: exact product (p, e), TwoSum(c, p), the low parts added with rounding to odd
+    let t = SPLIT * a;
+    const ah = t - (t - a),
+      al = a - ah;
+    t = SPLIT * b;
+    const bh = t - (t - b),
+      bl = b - bh;
+    const e = ah * bh - p + ah * bl + al * bh + al * bl;
+    const th = c + p,
+      bb = th - c,
+      tl = c - (th - bb) + (p - bb);
+    return th + addOdd(tl, e);
+  }
+  function decompose(x) {
+    FMA_D[0] = x;
+    const hi = FMA_W[1],
+      be = (hi >>> 20) & 0x7ff;
+    let m = (BigInt(hi & 0xfffff) << 32n) | BigInt(FMA_W[0]);
+    if (be) m |= 1n << 52n;
+    return [hi >>> 31 ? -m : m, be ? be - 1075 : -1074];
+  }
+  /** Exact fallback (overflowing or subnormal intermediates): a, b finite and non-zero, c finite. */
+  function fma64Big(a, b, c) {
+    const [ma, ea] = decompose(a),
+      [mb, eb] = decompose(b);
+    let m = ma * mb,
+      e = ea + eb;
+    if (c !== 0) {
+      const [mc, ec] = decompose(c),
+        e0 = Math.min(e, ec);
+      m = (m << BigInt(e - e0)) + (mc << BigInt(ec - e0));
+      e = e0;
+    }
+    if (m === 0n) return 0;
+    const neg = m < 0n;
+    if (neg) m = -m;
+    let shift = m.toString(2).length - 53;
+    if (e + shift < -1074) shift = -1074 - e;
+    if (shift > 0) {
+      const sh = BigInt(shift),
+        q = m >> sh,
+        r = m - (q << sh),
+        half = 1n << (sh - 1n);
+      m = q + (r > half || (r === half && q & 1n) ? 1n : 0n);
+      e += shift;
+    }
+    const x = Number(m),
+      res = e > 1023 ? x * 2 ** (e - 1023) * 2 ** 1023 : x * 2 ** e;
+    return neg ? -res : res;
+  }
+
+  // ---- alignment and the exclusive monitor
+  /** LDM/STM, LDRD/STRD, LDREX/STREX, LDA/STL and FP/vector loads need aligned addresses on every Cortex-M. */
+  function needAlign(c, a, n) {
+    if (a & (n - 1)) c.alignFault(a, n, true);
+  }
   function sname(i) {
     return 's' + i;
   }
@@ -334,6 +495,34 @@
     this.mem = '';
     this.isIT = false;
     this.x = null;
+    // optional fields, declared here so that every decoded instruction has the same shape (fast property
+    // access in the emulator and the timing models)
+    this.itc = -1;
+    this.vpc = '';
+    this.rec = '';
+    this.vec = false;
+    this.vpred = false;
+    this.vptMk = 0;
+    this.gather = false;
+    this.ileave = false;
+    this.fused = false;
+    this.csel = false;
+    this._jt = false;
+    // set by annotate()
+    this._ann = false;
+    this.fp = false;
+    this.shift = false;
+    this.long = false;
+    this.mla = false;
+    this.iacc = -1;
+    this.iaccs = null;
+    this.accFrom = -1;
+    this.shr = -1;
+    // timing model caches: per-address statistics (Timer.stat), class index, memory class
+    this._st = null;
+    this._stT = null;
+    this._ci = -1;
+    this._mem = null;
   }
   function undef(ins, why) {
     ins.mn = '.inst';
@@ -760,6 +949,7 @@
           ins.x = (c) => {
             let ad = c.r[n];
             c.ea = ad;
+            needAlign(c, ad, 4);
             for (let i = 0; i < cnt; i++) {
               c.r[regs[i]] = c.mem.r32(ad);
               ad = (ad + 4) >>> 0;
@@ -772,6 +962,7 @@
           ins.x = (c) => {
             let ad = c.r[n];
             c.ea = ad;
+            needAlign(c, ad, 4);
             for (let i = 0; i < cnt; i++) {
               c.mem.w32(ad, c.r[regs[i]]);
               ad = (ad + 4) >>> 0;
@@ -1239,6 +1430,7 @@
         let ad = ia ? c.r[n] : (c.r[n] - 4 * cnt) >>> 0;
         const start = ad;
         c.ea = ad;
+        needAlign(c, ad, 4);
         for (let i = 0; i < cnt; i++) {
           const v = c.mem.r32(ad);
           ad = (ad + 4) >>> 0;
@@ -1257,6 +1449,7 @@
         let ad = ia ? c.r[n] : (c.r[n] - 4 * cnt) >>> 0;
         const start = ad;
         c.ea = ad;
+        needAlign(c, ad, 4);
         for (let i = 0; i < cnt; i++) {
           c.mem.w32(ad, c.r[regs[i]]);
           ad = (ad + 4) >>> 0;
@@ -1287,8 +1480,14 @@
       ins.ar = [n];
       ins.mem = 'w';
       ins.x = (c) => {
-        STw(c, (c.r[n] + imm) >>> 0, c.r[t]);
-        c.r[d] = 0;
+        const ad = (c.r[n] + imm) >>> 0;
+        needAlign(c, ad, 4);
+        c.ea = ad;
+        if (c.excl === ad) {
+          c.mem.w32(ad, c.r[t]);
+          c.r[d] = 0;
+        } else c.r[d] = 1;
+        c.excl = -1;
       };
       return ins;
     }
@@ -1302,7 +1501,10 @@
       ins.ar = [n];
       ins.mem = 'w';
       ins.x = (c) => {
-        c.r[t] = LDw(c, (c.r[n] + imm) >>> 0);
+        const ad = (c.r[n] + imm) >>> 0;
+        needAlign(c, ad, 4);
+        c.r[t] = LDw(c, ad);
+        c.excl = ad;
       };
       return ins;
     }
@@ -1350,6 +1552,7 @@
           oa = (base + off) >>> 0,
           ad = P ? oa : base;
         c.ea = ad;
+        needAlign(c, ad, 4);
         if (L) {
           c.r[t] = c.mem.r32(ad);
           c.r[t2] = c.mem.r32((ad + 4) >>> 0);
@@ -1380,33 +1583,51 @@
       };
       return ins;
     }
-    if (op1 === 1 && op2 === 0 && (op3 === 4 || op3 === 5)) {
-      const d = hw2 & 15,
-        h = op3 === 5;
-      ins.mn = h ? 'strexh' : 'strexb';
-      ins.ops = REG[d] + ', ' + REG[t] + ', [' + REG[n] + ']';
+    // STREXB/H, STL*, STLEX* (op3 4/5: exclusive, 8-10: release, 12-14: release exclusive; byte/half/word)
+    if (op1 === 1 && op3 & 0xc && op3 !== 7 && op3 !== 11 && op3 !== 15) {
+      const L = op2 === 1,
+        sz = op3 & 3,
+        excl = op3 < 8 || op3 >= 12,
+        bytes = 1 << sz,
+        d = hw2 & 15,
+        name = ['b', 'h', ''][sz];
+      if (op2 > 1 || (op3 < 8 && sz > 1)) return undef(ins);
+      ins.mem = ['b', 'h', 'w'][sz];
+      ins.ar = [n];
+      if (L) {
+        ins.mn = (op3 < 8 ? 'ldrex' : excl ? 'ldaex' : 'lda') + name;
+        ins.ops = REG[t] + ', [' + REG[n] + ']';
+        ins.cls = 'load';
+        ins.ri = [n];
+        ins.wi = [t];
+        ins.x = (c) => {
+          const ad = c.r[n];
+          needAlign(c, ad, bytes);
+          c.r[t] = bytes === 4 ? LDw(c, ad) : bytes === 2 ? LDh(c, ad) : LDb(c, ad);
+          if (excl) c.excl = ad;
+        };
+        return ins;
+      }
+      ins.mn = (op3 < 8 ? 'strex' : excl ? 'stlex' : 'stl') + name;
+      ins.ops = (excl ? REG[d] + ', ' : '') + REG[t] + ', [' + REG[n] + ']';
       ins.cls = 'store';
       ins.ri = [t, n];
-      ins.wi = [d];
-      ins.ar = [n];
-      ins.mem = h ? 'h' : 'b';
+      ins.wi = excl ? [d] : E;
       ins.x = (c) => {
-        (h ? STh : STb)(c, c.r[n], c.r[t]);
-        c.r[d] = 0;
-      };
-      return ins;
-    }
-    if (op1 === 1 && op2 === 1 && (op3 === 4 || op3 === 5)) {
-      const h = op3 === 5;
-      ins.mn = h ? 'ldrexh' : 'ldrexb';
-      ins.ops = REG[t] + ', [' + REG[n] + ']';
-      ins.cls = 'load';
-      ins.ri = [n];
-      ins.wi = [t];
-      ins.ar = [n];
-      ins.mem = h ? 'h' : 'b';
-      ins.x = (c) => {
-        c.r[t] = (h ? LDh : LDb)(c, c.r[n]);
+        const ad = c.r[n];
+        needAlign(c, ad, bytes);
+        if (excl) {
+          const ok = c.excl === ad;
+          c.excl = -1;
+          c.r[d] = ok ? 0 : 1;
+          if (!ok) {
+            c.ea = ad;
+            return;
+          }
+        }
+        if (bytes === 4) STw(c, ad, c.r[t]);
+        else if (bytes === 2) STh(c, ad, c.r[t]);
+        else STb(c, ad, c.r[t]);
       };
       return ins;
     }
@@ -1901,6 +2122,7 @@
         const lsb = (imm3 << 2) | imm2,
           w = lo5 + 1,
           uns = op === 28;
+        if (lsb + w > 32) return undef(ins, 'UNPREDICTABLE: lsb + width > 32');
         ins.mn = uns ? 'ubfx' : 'sbfx';
         ins.ops = REG[d] + ', ' + REG[n] + ', #' + lsb + ', #' + w;
         ins.ri = [n];
@@ -2010,7 +2232,12 @@
         ins.mn = { 2: 'clrex', 4: 'dsb', 5: 'dmb', 6: 'isb' }[o] || 'nop';
         ins.ops = o >= 4 ? 'sy' : '';
         ins.cls = 'alu';
-        ins.x = (c) => {};
+        ins.x =
+          o === 2
+            ? (c) => {
+                c.excl = -1;
+              }
+            : (c) => {};
         return ins;
       }
       if ((op & 0x7e) === 0x3e) {
@@ -2963,6 +3190,7 @@
         ins.x = (c) => {
           const ad = (c.r[n] + off) >>> 0;
           c.ea = ad;
+          needAlign(c, ad, 4);
           c.s[first] = c.mem.r32(ad);
           if (sz) c.s[first + 1] = c.mem.r32((ad + 4) >>> 0);
         };
@@ -2972,6 +3200,7 @@
         ins.x = (c) => {
           const ad = (c.r[n] + off) >>> 0;
           c.ea = ad;
+          needAlign(c, ad, 4);
           c.mem.w32(ad, c.s[first]);
           if (sz) c.mem.w32((ad + 4) >>> 0, c.s[first + 1]);
         };
@@ -3007,6 +3236,7 @@
         let ad = ia ? c.r[n] : (c.r[n] - 4 * words) >>> 0;
         const start = ad;
         c.ea = ad;
+        needAlign(c, ad, 4);
         for (let i = 0; i < words; i++) {
           if (L) c.s[first + i] = c.mem.r32(ad);
           else c.mem.w32(ad, c.s[first + i]);
@@ -3046,7 +3276,12 @@
       ins.ws = sreg(dd);
     };
     if (opc1 !== 7) {
-      let fn = null;
+      let fn = null,
+        nan = null;
+      const F = sz ? NANF[64] : NANF[32],
+        enc = sz ? encD : encS;
+      // FMA: f32 via a double rounded to odd, f64 exactly
+      const fma = sz ? fma64 : fmaOdd;
       switch (opc1) {
         case 0:
           set3(op ? 'vmls' : 'vmla', 'fpmac');
@@ -3055,6 +3290,7 @@
           fn = op
             ? (x, y, z) => z - (sz ? x * y : Math.fround(x * y))
             : (x, y, z) => z + (sz ? x * y : Math.fround(x * y));
+          nan = (c) => nanChained(F, enc(c, dn), enc(c, dm), enc(c, dd), op, 0);
           break;
         case 1:
           set3(op ? 'vnmla' : 'vnmls', 'fpmac');
@@ -3063,41 +3299,51 @@
           fn = op
             ? (x, y, z) => -z - (sz ? x * y : Math.fround(x * y))
             : (x, y, z) => -z + (sz ? x * y : Math.fround(x * y));
+          nan = (c) => nanChained(F, enc(c, dn), enc(c, dm), enc(c, dd), op, 1);
           break;
         case 2:
           set3(op ? 'vnmul' : 'vmul', 'fpmul');
           fn = op ? (x, y) => -(sz ? x * y : Math.fround(x * y)) : (x, y) => x * y;
+          nan = op ? (c) => nanPick(F, [enc(c, dn), enc(c, dm)]) ^ F.sign : (c) => nanPick(F, [enc(c, dn), enc(c, dm)]);
           break;
         case 3:
           set3(op ? 'vsub' : 'vadd', 'fpadd');
           fn = op ? (x, y) => x - y : (x, y) => x + y;
+          nan = (c) => nanPick(F, [enc(c, dn), enc(c, dm)]);
           break;
         case 4:
           if (op) return undef(ins);
           set3('vdiv', 'fpdiv');
           fn = (x, y) => x / y;
+          nan = (c) => nanPick(F, [enc(c, dn), enc(c, dm)]);
           break;
         case 5:
           set3(op ? 'vfnma' : 'vfnms', 'fpmac');
           ins.acc = sz ? 2 * dd : dd;
           ins.rs = ins.rs.concat(sreg(dd));
-          fn = op ? (x, y, z) => -z - x * y : (x, y, z) => -z + x * y;
+          fn = op ? (x, y, z) => fma(-x, y, -z) : (x, y, z) => fma(x, y, -z);
+          nan = (c) => nanFused(F, enc(c, dd) ^ F.sign, op ? enc(c, dn) ^ F.sign : enc(c, dn), enc(c, dm));
           break;
         case 6:
           set3(op ? 'vfms' : 'vfma', 'fpmac');
           ins.acc = sz ? 2 * dd : dd;
           ins.rs = ins.rs.concat(sreg(dd));
-          fn = op ? (x, y, z) => z - x * y : (x, y, z) => z + x * y;
+          fn = op ? (x, y, z) => fma(-x, y, z) : (x, y, z) => fma(x, y, z);
+          nan = (c) => nanFused(F, enc(c, dd), op ? enc(c, dn) ^ F.sign : enc(c, dn), enc(c, dm));
           break;
       }
       if (opc1 === 6 || opc1 === 5) ins.fused = true;
       if (sz)
         ins.x = (c) => {
-          c.d[dd] = fn(c.d[dn], c.d[dm], c.d[dd]);
+          const r = fn(c.d[dn], c.d[dm], c.d[dd]);
+          if (!Number.isNaN(r)) c.d[dd] = r;
+          else putD(c, dd, nan(c));
         };
       else
         ins.x = (c) => {
-          c.f[dd] = fn(c.f[dn], c.f[dm], c.f[dd]);
+          const r = fn(c.f[dn], c.f[dm], c.f[dd]);
+          if (!Number.isNaN(r)) c.f[dd] = r;
+          else c.s[dd] = Number(nan(c));
         };
       return ins;
     }
@@ -3128,6 +3374,7 @@
       }
       return ins;
     }
+    // one-operand arithmetic: a NaN operand comes back quietened, an invalid operation gives the default NaN
     const un = (mn, cls, f) => {
       ins.mn = mn + ty;
       ins.ops = nmR(dd) + ', ' + nmR(dm);
@@ -3136,10 +3383,31 @@
       ins.ws = sreg(dd);
       ins.x = sz
         ? (c) => {
-            c.d[dd] = f(c.d[dm]);
+            const r = f(c.d[dm]);
+            if (!Number.isNaN(r)) c.d[dd] = r;
+            else putD(c, dd, nanPick(NANF[64], [encD(c, dm)]));
           }
         : (c) => {
-            c.f[dd] = f(c.f[dm]);
+            const r = f(c.f[dm]);
+            if (!Number.isNaN(r)) c.f[dd] = r;
+            else c.s[dd] = Number(nanPick(NANF[32], [encS(c, dm)]));
+          };
+      return ins;
+    };
+    // VABS/VNEG only change the sign bit (NaN payloads, signalling NaNs included, pass through)
+    const signOp = (mn, abs) => {
+      ins.mn = mn + ty;
+      ins.ops = nmR(dd) + ', ' + nmR(dm);
+      ins.cls = 'fparith';
+      ins.rs = sreg(dm);
+      ins.ws = sreg(dd);
+      ins.x = sz
+        ? (c) => {
+            c.s[2 * dd] = c.s[2 * dm];
+            c.s[2 * dd + 1] = abs ? c.s[2 * dm + 1] & 0x7fffffff : c.s[2 * dm + 1] ^ 0x80000000;
+          }
+        : (c) => {
+            c.s[dd] = abs ? c.s[dm] & 0x7fffffff : c.s[dm] ^ 0x80000000;
           };
       return ins;
     };
@@ -3161,9 +3429,9 @@
               };
           return ins;
         }
-        return un('vabs', 'fparith', Math.abs);
+        return signOp('vabs', true);
       case 1:
-        if (opc3 === 1) return un('vneg', 'fparith', (v) => -v);
+        if (opc3 === 1) return signOp('vneg', false);
         return un('vsqrt', 'fpdiv', Math.sqrt);
       case 4:
       case 5: {
@@ -3199,7 +3467,9 @@
             ins.rs = [2 * dm, 2 * dm + 1];
             ins.ws = [sd];
             ins.x = (c) => {
-              c.f[sd] = c.d[dm];
+              const v = c.d[dm];
+              if (!Number.isNaN(v)) c.f[sd] = v;
+              else c.s[sd] = Number(nanConvert(64, 32, encD(c, dm)));
             };
           } else {
             const ddd = (D << 4) | vd;
@@ -3209,7 +3479,9 @@
             ins.rs = [dm];
             ins.ws = [2 * ddd, 2 * ddd + 1];
             ins.x = (c) => {
-              c.d[ddd] = c.f[dm];
+              const v = c.f[dm];
+              if (!Number.isNaN(v)) c.d[ddd] = v;
+              else putD(c, ddd, nanConvert(32, 64, encS(c, dm)));
             };
           }
           ins.dp = true;
@@ -3271,22 +3543,28 @@
         ins.rs = sreg(dd);
         ins.ws = sreg(dd);
         const scale = 2 ** fb;
-        if (sz) return undef(ins, 'vcvt fixed f64');
-        ins.x = (c) => {
-          if (toFixed) {
-            let v = Math.trunc(c.f[dd] * scale);
-            const mx = U ? 2 ** size - 1 : 2 ** (size - 1) - 1,
-              mn = U ? 0 : -(2 ** (size - 1));
-            if (Number.isNaN(v)) v = 0;
-            v = Math.max(mn, Math.min(mx, v));
-            c.s[dd] = v >>> 0;
-          } else {
-            let raw = c.s[dd];
-            if (size === 16) raw = U ? raw & 0xffff : S16(raw);
-            else raw = U ? raw >>> 0 : raw | 0;
-            c.f[dd] = raw / scale;
-          }
+        // to fixed: rounds towards zero and saturates; the result is sign/zero-extended to the register size
+        const fix = (x) => {
+          let v = Math.trunc(x * scale);
+          const mx = U ? 2 ** size - 1 : 2 ** (size - 1) - 1,
+            mn = U ? 0 : -(2 ** (size - 1));
+          if (Number.isNaN(v)) v = 0;
+          return Math.max(mn, Math.min(mx, v));
         };
+        const raw = (r) => (size === 16 ? (U ? r & 0xffff : S16(r)) : U ? r >>> 0 : r | 0);
+        if (sz)
+          ins.x = (c) => {
+            if (toFixed) {
+              const v = fix(c.d[dd]);
+              c.s[2 * dd] = v >>> 0;
+              c.s[2 * dd + 1] = v < 0 ? 0xffffffff : 0;
+            } else c.d[dd] = raw(c.s[2 * dd]) / scale;
+          };
+        else
+          ins.x = (c) => {
+            if (toFixed) c.s[dd] = fix(c.f[dd]) >>> 0;
+            else c.f[dd] = raw(c.s[dd]) / scale;
+          };
         return ins;
       }
     }
@@ -3295,12 +3573,11 @@
 
   // ---- FPv5 (ARMv8-M / Cortex-M7, M33): VSEL, VMAXNM/VMINNM, VRINTA/N/P/M, VCVTA/N/P/M
   function rintEven(x) {
-    if (!isFinite(x)) return x;
+    if (!isFinite(x) || Math.abs(x) >= 2 ** 52) return x;
     const f = Math.floor(x),
       d = x - f;
-    if (d > 0.5) return f + 1;
-    if (d < 0.5) return f === 0 && x < 0 ? -0 : f;
-    return f % 2 === 0 ? f : f + 1;
+    // -0.5 < x < 0 (or x = -0.5) rounds to -0
+    return keepSign(d > 0.5 ? f + 1 : d < 0.5 ? f : f % 2 === 0 ? f : f + 1, x);
   }
   function rintAway(x) {
     if (!isFinite(x)) return x;
@@ -3366,10 +3643,16 @@
       const f = op ? minnm : maxnm;
       ins.x = sz
         ? (c) => {
-            c.d[dd] = f(c.d[dn], c.d[dm]);
+            const a = c.d[dn],
+              b = c.d[dm];
+            if (!Number.isNaN(a) && !Number.isNaN(b)) c.d[dd] = f(a, b);
+            else putD(c, dd, nanMinMax(NANF[64], encD(c, dn), encD(c, dm)));
           }
         : (c) => {
-            c.f[dd] = f(c.f[dn], c.f[dm]);
+            const a = c.f[dn],
+              b = c.f[dm];
+            if (!Number.isNaN(a) && !Number.isNaN(b)) c.f[dd] = f(a, b);
+            else c.s[dd] = Number(nanMinMax(NANF[32], encS(c, dn), encS(c, dm)));
           };
       return ins;
     }
@@ -3386,10 +3669,14 @@
         const f = RINT[rm];
         ins.x = sz
           ? (c) => {
-              c.d[dd] = f(c.d[dm]);
+              const r = f(c.d[dm]);
+              if (!Number.isNaN(r)) c.d[dd] = r;
+              else putD(c, dd, nanPick(NANF[64], [encD(c, dm)]));
             }
           : (c) => {
-              c.f[dd] = f(c.f[dm]);
+              const r = f(c.f[dm]);
+              if (!Number.isNaN(r)) c.f[dd] = r;
+              else c.s[dd] = Number(nanPick(NANF[32], [encS(c, dm)]));
             };
         return ins;
       }
@@ -3614,6 +3901,7 @@
       this.Q = 0;
       this.GE = 0;
       this.fpscr = 0;
+      this.excl = -1; // exclusive monitor: address tagged by LDREX/LDAEX (-1 = open)
       // MVE (Cortex-M55): VPR.P0 predicate (bit per byte lane), VPT block mask, LTPSIZE as elements per vector
       this.p0 = 0;
       this.vptMask = 0;
@@ -3638,7 +3926,10 @@
       this.ea = 0;
       this.halted = null;
       this.icount = 0;
+      // decoded instructions: 4 KiB pages (Map page -> array indexed by halfword), last page cached
       this.cache = new Map();
+      this._pgN = -1;
+      this._pg = null;
       this.onBkpt = null;
       this.timer = null;
       this.divA = 0;
@@ -3652,13 +3943,15 @@
     fault(msg) {
       this.halted = { kind: 'fault', msg, pc: this.pc };
     }
-    alignFault(a, n) {
+    alignFault(a, n, always) {
       throw new MemFault(
         'UsageFault: niewyrównany dostęp ' +
           n +
           '-bajtowy @' +
           hx(a) +
-          ' (ARMv6-M nie obsługuje niewyrównanych dostępów)',
+          (always
+            ? ' (LDM/STM, LDRD/STRD, LDREX/STREX, VLDR/VSTR i ładowania wektorowe wymagają wyrównania na każdym Cortex-M)'
+            : ' (ARMv6-M nie obsługuje niewyrównanych dostępów)'),
       );
     }
     msr(sysm, v) {
@@ -3715,13 +4008,22 @@
       else this.halted = { kind: 'bkpt', imm, pc: this.pc };
     }
     decodeAt(a, inIT) {
-      let ins = this.cache.get(a);
-      if (ins) return ins;
+      const pn = a >>> 12;
+      let pg = this._pg;
+      if (pn !== this._pgN) {
+        pg = this.cache.get(pn);
+        if (!pg) this.cache.set(pn, (pg = new Array(2048).fill(null)));
+        this._pg = pg;
+        this._pgN = pn;
+      }
+      const k = (a & 0xfff) >>> 1;
+      let ins = pg[k];
+      if (ins !== null) return ins;
       const hw = this.mem.r16(a);
       if (hw >>> 11 >= 0x1d) ins = d32(hw, this.mem.r16(a + 2), a, inIT);
       else ins = d16(hw, a, inIT);
       annotate(ins);
-      this.cache.set(a, ins);
+      pg[k] = ins;
       return ins;
     }
     step() {
@@ -3829,5 +4131,23 @@
     return mn + (ins.ops ? ' ' + ins.ops : '');
   }
 
-  CL.Thumb = { CPU, Memory, MemFault, disasm, insText, REG, CC, hx, MAGIC_RET, f32bits, bitsf32, d16, d32, annotate };
+  CL.Thumb = {
+    CPU,
+    Memory,
+    MemFault,
+    disasm,
+    insText,
+    REG,
+    CC,
+    hx,
+    MAGIC_RET,
+    f32bits,
+    bitsf32,
+    d16,
+    d32,
+    annotate,
+    // shared with mve.js (FP16 scalar instructions, vector loads)
+    fp: { NANF, nanPick, nanFused, nanChained, nanMinMax, nanConvert, fmaOdd, fma64, keepSign },
+    needAlign,
+  };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

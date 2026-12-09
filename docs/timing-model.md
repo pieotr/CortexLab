@@ -26,7 +26,9 @@ Model to scoreboard:
    14 cykli, w tym czasie mogą wykonywać się instrukcje całkowite.
 
 M0 i M0+ nie nakładają odczytów (każdy LDR 2 cykle), skok kosztuje 3 (M0) albo 2 (M0+) cykle, BL 4 albo 3.
-Niewyrównany dostęp na ARMv6-M kończy się HardFaultem (emulator zatrzymuje program z komunikatem).
+Niewyrównany dostęp na ARMv6-M kończy się HardFaultem (emulator zatrzymuje program z komunikatem). Na każdym rdzeniu
+wyrównania do rozmiaru dostępu wymagają LDM/STM, LDRD/STRD, LDREX/STREX, LDA/STL, VLDR/VSTR/VLDM/VSTM i odczyty
+oraz zapisy Helium (w sprzęcie UsageFault); zwykłe LDR/STR/LDRH/STRH od M3 mogą być niewyrównane.
 
 **M33**: ARM nie publikuje czasów instrukcji. Model używa wartości M4 (ten sam trzyetapowy potok, jednocyklowy MAC)
 i FPv5 zamiast FPv4.
@@ -116,6 +118,8 @@ SysTick, SVC i PendSV, rejestry ISER/ICER/ISPR/ICPR/IPR/STIR/SHPR/ICSR/VTOR/FPCC
 - **Ramka FPU**: gdy przerwany kod używał FPU, ramka ma 26 słów (S0–S15, FPSCR); rejestry są naprawdę zapisywane
   i odtwarzane. Przy leniwym odkładaniu (domyślnie włączone) koszt zapisu jest doliczany dopiero przy pierwszej
   instrukcji FPU w procedurze.
+- **Monitor wyłączności**: wejście do procedury obsługi i powrót z niej kasują zaznaczenie LDREX, więc STREX
+  przerwany przez przerwanie zwraca 1 i pętla atomowa powtarza próbę.
 - **Tail-chaining** (6 cykli), **wywłaszczanie** przez wyższy priorytet, **WFI** (czas bezczynności do następnego
   zdarzenia), zgubione zgłoszenia (NVIC pamięta jedno oczekujące zgłoszenie na przerwanie).
 - **Wyjście**: zdjęcie ramki; koszt równy wejściu (założenie).
@@ -129,5 +133,12 @@ przeciążony.
   przełączanie kontekstu RTOS przez PSP.
 - Peryferia: odczyty z obszaru 0x4000_0000–0x5FFF_FFFF zwracają 0, zapisy są ignorowane i liczone.
 - Rywalizacja o magistralę (DMA, drugi rdzeń), stany uśpienia głębsze niż WFI.
+- Skalarne FPU zaokrągla zawsze do najbliższej (FPSCR.RMode uwzględnia tylko VCVTR), nie stosuje bitów FZ i DN
+  i nie ustawia skumulowanych flag wyjątków (IOC, DZC, OFC, UFC, IXC). NaN zachowują się jak w sprzęcie po resecie
+  (DN = 0): sygnalizujący NaN ma pierwszeństwo i jest wyciszany, ładunek zostaje. VFMA/VFMS/VFNMA/VFNMS mają jedno
+  zaokrąglenie także dla double.
+- Kodowania, które Arm opisuje jako UNPREDICTABLE, nie naśladują konkretnego układu: część zatrzymuje program
+  (np. UBFX z lsb + width > 32), część liczy wynik tak, jakby ograniczenia nie było (np. VQDMULLT z Qd = Qn). Kompilatory ich
+  nie generują.
 - Dokładne czasy funkcji bibliotecznych zależą od użytej biblioteki: GCC linkuje newlib-nano i libgcc, clang
   uproszczony runtime z `runtime/clang`.

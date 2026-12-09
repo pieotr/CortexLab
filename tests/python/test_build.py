@@ -43,3 +43,15 @@ class FloatPrintf(unittest.TestCase):
     def test_ignores_integer_printf_and_percent_in_comments(self):
         self.assertFalse(build.uses_float_printf(['printf("%d %u %x\\n", a, b, c);']))
         self.assertFalse(build.uses_float_printf(["int x; /* 50% faster */"]))
+
+
+class Stubs(unittest.TestCase):
+    def test_handles_become_arrays_and_functions_return_zero(self):
+        src = build.make_stubs(["huart2", "HAL_Delay"])
+        self.assertIn("uint32_t huart2[64];", src)
+        self.assertIn("uint32_t HAL_Delay(void) { return 0; }", src)
+
+    def test_names_that_are_not_c_identifiers_are_skipped(self):
+        src = build.make_stubs(["foo.part.0", "ok_name"])
+        self.assertNotIn("foo.part", src)
+        self.assertIn("ok_name", src)

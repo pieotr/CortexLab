@@ -432,6 +432,29 @@
       return false;
     }
   }
+  // instruction classes as small integers (per-class cycle totals are summed in a typed array)
+  const CLS_NAMES = [],
+    CLS_IDX = new Map();
+  function clsIndex(ins) {
+    let i = ins._ci;
+    if (i >= 0) return i;
+    i = CLS_IDX.get(ins.cls);
+    if (i === undefined) {
+      i = CLS_NAMES.length;
+      CLS_NAMES.push(ins.cls);
+      CLS_IDX.set(ins.cls, i);
+    }
+    if (ins._ci !== undefined || Object.isExtensible(ins)) ins._ci = i;
+    return i;
+  }
+  /** Memory instruction? (cached on the decoded instruction) */
+  function isMemIns(ins) {
+    let m = ins._mem;
+    if (m === true || m === false) return m;
+    m = MEMCLS.has(ins.cls);
+    if (ins._mem !== undefined || Object.isExtensible(ins)) ins._mem = m;
+    return m;
+  }
   const MEMCLS = new Set([
     'load',
     'store',
@@ -708,7 +731,7 @@
       this.prevBranch = false;
       this.stats = new Map();
       this.reasonTotals = {};
-      this.classTotals = {};
+      this.clsAcc = new Float64Array(256);
       this.trace = null;
       this.traceLimit = 4000;
       this.lastCost = 0;
@@ -751,6 +774,12 @@
     }
     now() {
       return this.p.dual ? Math.max(this.cyc + 1, this.busy + 1) : this.exFree;
+    }
+    /** Cycles per instruction class ({cls: cycles}). */
+    get classTotals() {
+      const o = {};
+      for (let i = 0; i < CLS_NAMES.length; i++) if (this.clsAcc[i]) o[CLS_NAMES[i]] = this.clsAcc[i];
+      return o;
     }
     startTrace(limit) {
       this.trace = [];
@@ -1232,7 +1261,7 @@
         this.branchCycles += bpen;
         this.reasonTotals.branch = (this.reasonTotals.branch || 0) + bpen;
       }
-      this.classTotals[ins.cls] = (this.classTotals[ins.cls] || 0) + ex;
+      this.clsAcc[clsIndex(ins)] += ex;
       this.stat(ins, stall, bpen, why, paired);
       if (this.trace && this.trace.length < this.traceLimit)
         this.trace.push({ a: ins.addr, ins, s: start, st: stall + fpen, ex, bp: bpen, why, pair: paired });
@@ -1251,7 +1280,7 @@
         why = 'fetch';
       }
       const isFP = cls.charCodeAt(0) === 102 && cls.charCodeAt(1) === 112;
-      const isMem = MEMCLS.has(cls);
+      const isMem = isMemIns(ins);
       if (!pass) {
         this.finish(ins, need, need - free, why, 1, 0, false, fpen);
         this.exFree = need + 1;
@@ -1519,7 +1548,7 @@
         this.branchCycles += bpen;
         this.reasonTotals.branch = (this.reasonTotals.branch || 0) + bpen;
       }
-      this.classTotals[ins.cls] = (this.classTotals[ins.cls] || 0) + ex;
+      this.clsAcc[clsIndex(ins)] += ex;
       this.stat(ins, stall, bpen, why, false);
       if (this.trace && this.trace.length < this.traceLimit)
         this.trace.push({
@@ -1533,10 +1562,15 @@
         });
     }
     stat(ins, stall, bpen, why, paired) {
-      let s = this.stats.get(ins.addr);
-      if (!s) {
-        s = { n: 0, cyc: 0, stall: 0, br: 0, why: {}, pair: 0 };
-        this.stats.set(ins.addr, s);
+      let s = ins._st;
+      if (s === null || s === undefined || ins._stT !== this) {
+        s = this.stats.get(ins.addr);
+        if (!s) {
+          s = { n: 0, cyc: 0, stall: 0, br: 0, why: {}, pair: 0 };
+          this.stats.set(ins.addr, s);
+        }
+        ins._st = s;
+        ins._stT = this;
       }
       s.n++;
       s.cyc += this.lastCost;
@@ -1551,7 +1585,7 @@
       const P = this.p,
         cls = ins.cls;
       const isFP = cls.charCodeAt(0) === 102 && cls.charCodeAt(1) === 112;
-      const isMem = MEMCLS.has(cls);
+      const isMem = isMemIns(ins);
       const before = this.now();
       let need = 0,
         why = '';
@@ -1795,7 +1829,7 @@
         const k = bpen >= P.bpMispredict ? 'mispredict' : 'branch';
         this.reasonTotals[k] = (this.reasonTotals[k] || 0) + bpen;
       }
-      this.classTotals[cls] = (this.classTotals[cls] || 0) + Math.max(occ, 1);
+      this.clsAcc[clsIndex(ins)] += Math.max(occ, 1);
       this.stat(ins, stall, bpen, why, canPair);
       if (this.trace && this.trace.length < this.traceLimit)
         this.trace.push({

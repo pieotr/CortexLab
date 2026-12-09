@@ -81,6 +81,8 @@ def _split_windows(line: str) -> list[str]:
 def sanitize_name(text: str) -> str:
     """Turn arbitrary text into a safe file name; long names get a hash suffix to stay unique."""
     name = re.sub(r"[^A-Za-z0-9_.-]+", "_", text) or "x"
+    if not name.strip("."):  # "." i ".." wskazywałyby katalog bieżący albo nadrzędny
+        name = name.replace(".", "_")
     if len(name) > 60:
         name = name[:51] + "_" + hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
     return name

@@ -204,6 +204,7 @@
       const pendT = this.pendAt[num] >= 0 ? this.pendAt[num] : this.now();
       this.pending[num] = 0;
       this.pendAt[num] = -1;
+      cpu.excl = -1; // exception entry clears the local exclusive monitor
       let frame = null;
       if (!tail) {
         const fpFrame = !!(cpu.fpca && P.hasFPU);
@@ -317,6 +318,7 @@
         P = this.p,
         mem = this.mem;
       const top = this.active.pop();
+      cpu.excl = -1;
       if (!top) {
         cpu.halted = { kind: 'fault', msg: 'EXC_RETURN poza trybem obsługi wyjątku', pc: cpu.pc };
         return;

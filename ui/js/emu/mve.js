@@ -460,6 +460,7 @@
     return FBf[0];
   }
   function f2b(x) {
+    if (Number.isNaN(x)) return 0x7fc00000;
     FBf[0] = x;
     return FBu[0];
   }
@@ -500,6 +501,7 @@
   }
   function setf(v, q, e, es, x) {
     if (es === 16) v.u16[q * 8 + e] = f2h(x);
+    else if (Number.isNaN(x)) v.u32[q * 4 + e] = 0x7fc00000;
     else v.f32[q * 4 + e] = x !== 0 && x > -F32_MIN && x < F32_MIN ? (x < 0 ? -0 : 0) : x;
   }
   /** Rounds a double result to the element format (for chained operations). */
@@ -678,7 +680,9 @@
   }
 
   // ---- memory
+  // vector loads and stores need addresses aligned to the access size (UsageFault otherwise)
   function ld(c, a, n) {
+    if (a & (n - 1)) c.alignFault(a, n, true);
     if (c.ea === undefined || c._eaSet !== c.icount) {
       c.ea = a;
       c._eaSet = c.icount;
@@ -686,6 +690,7 @@
     return n === 1 ? c.mem.r8(a) : n === 2 ? c.mem.r16(a) : c.mem.r32(a);
   }
   function st(c, a, n, v) {
+    if (a & (n - 1)) c.alignFault(a, n, true);
     if (c._eaSet !== c.icount) {
       c.ea = a;
       c._eaSet = c.icount;
@@ -1056,10 +1061,9 @@
       }
       if (wb)
         for (let i = 0; i < n; i++) {
-          if (es === 64) {
-            v.u32[ad.qb * 4 + 2 * i] = addrs[i];
-            v.u32[ad.qb * 4 + 2 * i + 1] = 0;
-          } else v.u32[ad.qb * 4 + i] = addrs[i];
+          // 64-bit elements: only the low word holds the address (the high word is kept)
+          if (es === 64) v.u32[ad.qb * 4 + 2 * i] = addrs[i];
+          else v.u32[ad.qb * 4 + i] = addrs[i];
         }
     };
   }
@@ -1274,42 +1278,65 @@
     const W = (c, s, x) => {
       c.s[s] = f2h(x);
     };
+    // scalar half precision follows FPSCR.DN = 0: NaN results are rebuilt from the operands (see thumb.js)
+    const FP = CL.Thumb.fp,
+      F = FP.NANF[16];
+    const e16 = (c, s) => BigInt(c.s[s] & 0xffff);
     ins.cls = 'fparith';
-    const bin = (fn, cls) => {
+    const bin = (fn, cls, nan) => {
       ins.cls = cls;
-      return (c) => W(c, sd, fn(H(c, sn), H(c, sm), H(c, sd)));
+      return (c) => {
+        const r = fn(H(c, sn), H(c, sm), H(c, sd));
+        if (!Number.isNaN(r)) W(c, sd, r);
+        else c.s[sd] = Number(nan(c));
+      };
     };
+    const n2 = (c) => FP.nanPick(F, [e16(c, sn), e16(c, sm)]);
+    const neg = (x) => x ^ F.sign;
+    const chained = (negP, negD) => (c) => FP.nanChained(F, e16(c, sn), e16(c, sm), e16(c, sd), negP, negD);
+    const fused = (negN, negD) => (c) =>
+      FP.nanFused(F, negD ? neg(e16(c, sd)) : e16(c, sd), negN ? neg(e16(c, sn)) : e16(c, sn), e16(c, sm));
+    const fma = FP.fmaOdd;
     switch (name) {
       case 'VADDH':
-        return bin((a, b) => a + b, 'fpadd');
+        return bin((a, b) => a + b, 'fpadd', n2);
       case 'VSUBH':
-        return bin((a, b) => a - b, 'fpadd');
+        return bin((a, b) => a - b, 'fpadd', n2);
       case 'VMULH':
-        return bin((a, b) => a * b, 'fpmul');
+        return bin((a, b) => a * b, 'fpmul', n2);
       case 'VNMULH':
-        return bin((a, b) => -rnd(a * b, 16), 'fpmul');
+        return bin(
+          (a, b) => -rnd(a * b, 16),
+          'fpmul',
+          (c) => neg(n2(c)),
+        );
       case 'VDIVH':
-        return bin((a, b) => a / b, 'fpdiv');
+        return bin((a, b) => a / b, 'fpdiv', n2);
       case 'VFMAH':
-        return bin((a, b, d) => d + a * b, 'fpmac');
+        return bin((a, b, d) => fma(a, b, d), 'fpmac', fused(0, 0));
       case 'VFMSH':
-        return bin((a, b, d) => d - a * b, 'fpmac');
+        return bin((a, b, d) => fma(-a, b, d), 'fpmac', fused(1, 0));
       case 'VFNMAH':
-        return bin((a, b, d) => -d - a * b, 'fpmac');
+        return bin((a, b, d) => fma(-a, b, -d), 'fpmac', fused(1, 1));
       case 'VFNMSH':
-        return bin((a, b, d) => -d + a * b, 'fpmac');
+        return bin((a, b, d) => fma(a, b, -d), 'fpmac', fused(0, 1));
       case 'VMLAH':
-        return bin((a, b, d) => d + rnd(a * b, 16), 'fpmac');
+        return bin((a, b, d) => d + rnd(a * b, 16), 'fpmac', chained(0, 0));
       case 'VMLSH':
-        return bin((a, b, d) => d - rnd(a * b, 16), 'fpmac');
+        return bin((a, b, d) => d - rnd(a * b, 16), 'fpmac', chained(1, 0));
       case 'VNMLAH':
-        return bin((a, b, d) => -d - rnd(a * b, 16), 'fpmac');
+        return bin((a, b, d) => -d - rnd(a * b, 16), 'fpmac', chained(1, 1));
       case 'VNMLSH':
-        return bin((a, b, d) => -d + rnd(a * b, 16), 'fpmac');
+        return bin((a, b, d) => -d + rnd(a * b, 16), 'fpmac', chained(0, 1));
       case 'VFP_VMAXNMH':
-        return bin(maxnm, 'fparith');
-      case 'VFP_VMINNMH':
-        return bin(minnm, 'fparith');
+      case 'VFP_VMINNMH': {
+        const f = name === 'VFP_VMAXNMH' ? maxnm : minnm;
+        return (c) => {
+          const r = FP.nanMinMax(F, e16(c, sn), e16(c, sm));
+          if (r === null) W(c, sd, f(H(c, sn), H(c, sm)));
+          else c.s[sd] = Number(r);
+        };
+      }
       case 'VABSH':
         return (c) => {
           c.s[sd] = c.s[sm] & 0x7fff;
@@ -1320,7 +1347,11 @@
         };
       case 'VSQRTH':
         ins.cls = 'fpdiv';
-        return (c) => W(c, sd, Math.sqrt(H(c, sm)));
+        return (c) => {
+          const r = Math.sqrt(H(c, sm));
+          if (!Number.isNaN(r)) W(c, sd, r);
+          else c.s[sd] = Number(FP.nanPick(F, [e16(c, sm)]));
+        };
       case 'VCMPH':
       case 'VCMPEH':
       case 'VCMPZH':
@@ -1376,6 +1407,7 @@
         return (c) => {
           const a = ((ad.rb === 15 ? (ins.addr + 4) & ~3 : c.r[ad.rb]) + ad.off) >>> 0;
           c.ea = a;
+          if (a & 1) c.alignFault(a, 2, true);
           if (load) c.s[sd] = c.mem.r16(a);
           else c.mem.w16(a, c.s[sd] & 0xffff);
         };
@@ -1384,13 +1416,17 @@
       case 'VCVTTHS':
         ins.cls = 'fpcvt';
         return (c) => {
-          c.f[sd] = h2f(name === 'VCVTTHS' ? c.s[sm] >>> 16 : c.s[sm] & 0xffff);
+          const h = name === 'VCVTTHS' ? c.s[sm] >>> 16 : c.s[sm] & 0xffff,
+            x = h2f(h);
+          if (!Number.isNaN(x)) c.f[sd] = x;
+          else c.s[sd] = Number(FP.nanConvert(16, 32, BigInt(h)));
         };
       case 'VCVTBSH':
       case 'VCVTTSH':
         ins.cls = 'fpcvt';
         return (c) => {
-          const h = f2h(c.f[sm]);
+          const x = c.f[sm],
+            h = !Number.isNaN(x) ? f2h(x) : Number(FP.nanConvert(32, 16, BigInt(c.s[sm])));
           c.s[sd] = name === 'VCVTTSH' ? ((c.s[sd] & 0xffff) | (h << 16)) >>> 0 : ((c.s[sd] & 0xffff0000) | h) >>> 0;
         };
       case 'VCVTBHD':
@@ -1398,14 +1434,24 @@
         ins.cls = 'fpcvt';
         ins.dp = true;
         return (c) => {
-          c.d[f.Dd] = h2f(name === 'VCVTTHD' ? c.s[sm] >>> 16 : c.s[sm] & 0xffff);
+          const h = name === 'VCVTTHD' ? c.s[sm] >>> 16 : c.s[sm] & 0xffff,
+            x = h2f(h);
+          if (!Number.isNaN(x)) c.d[f.Dd] = x;
+          else {
+            const r = FP.nanConvert(16, 64, BigInt(h));
+            c.s[2 * f.Dd] = Number(r & 0xffffffffn);
+            c.s[2 * f.Dd + 1] = Number(r >> 32n);
+          }
         };
       case 'VCVTBDH':
       case 'VCVTTDH':
         ins.cls = 'fpcvt';
         ins.dp = true;
         return (c) => {
-          const h = f2h(c.d[f.Dm]);
+          const x = c.d[f.Dm],
+            h = !Number.isNaN(x)
+              ? f2h(x)
+              : Number(FP.nanConvert(64, 16, (BigInt(c.s[2 * f.Dm + 1]) << 32n) | BigInt(c.s[2 * f.Dm])));
           c.s[sd] = name === 'VCVTTDH' ? ((c.s[sd] & 0xffff) | (h << 16)) >>> 0 : ((c.s[sd] & 0xffff0000) | h) >>> 0;
         };
       case 'VSITOH':
@@ -1442,7 +1488,9 @@
       const k = m[1].toLowerCase();
       return (c) => {
         const fn = k === 'r' || k === 'x' ? RINT[['n', 'p', 'm', 'z'][(c.fpscr >>> 22) & 3]] : RINT[k];
-        W(c, sd, fn(H(c, sm)));
+        const r = fn(H(c, sm));
+        if (!Number.isNaN(r)) W(c, sd, r);
+        else c.s[sd] = Number(CL.Thumb.fp.nanPick(CL.Thumb.fp.NANF[16], [BigInt(c.s[sm] & 0xffff)]));
       };
     }
     if ((m = name.match(/^VSEL(EQ|GE|GT|VS)H$/))) {
@@ -1528,6 +1576,7 @@
       const base = c.r[rb],
         a = (post ? base : base + ad.off) >>> 0;
       c.ea = a;
+      if (a & 3) c.alignFault(a, 4, true);
       if (load) wr(c, c.mem.r32(a));
       else c.mem.w32(a, rd(c));
       if (pre || post) c.r[rb] = (base + ad.off) >>> 0;

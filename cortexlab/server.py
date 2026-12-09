@@ -226,7 +226,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # Windows: SO_REUSEADDR pozwala zająć port używany przez inny proces (druga kopia CortexLab
+    # dostawałaby część żądań), więc tam bind() ma się nie udać i bind() szuka następnego portu.
+    allow_reuse_address = not IS_WIN
 
 
 def bind(port: int, attempts: int = 20) -> Server:

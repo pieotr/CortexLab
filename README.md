@@ -38,7 +38,7 @@ i autooptymalizator.
   kod C z bajtami i cyklami każdej linii; gorące pętle; sugestie z analizy kodu maszynowego (programowy double,
   dzielenie i wywołania w pętli, `-O0`, printf z float, tablice bez `const`). Działa też offline, bez helpera.
 - **Nauka i dokumentacja**: lekcje wspólne i dla poszczególnych rdzeni (asembler z kosztem każdej linii
-  i odpowiednikiem w C), opis 92 grup instrukcji Thumb/Thumb-2/DSP/FPU, katalog ponad 600 funkcji CMSIS-DSP.
+  i odpowiednikiem w C), opis 113 grup instrukcji Thumb/Thumb-2/DSP/FPU/Helium, katalog ponad 600 funkcji CMSIS-DSP.
 
 ## Szybki start
 

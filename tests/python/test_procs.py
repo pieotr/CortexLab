@@ -19,6 +19,11 @@ class SanitizeName(unittest.TestCase):
     def test_safe_characters(self):
         self.assertEqual(procs.sanitize_name("a b/c:d.c"), "a_b_c_d.c")
 
+    def test_dot_names_do_not_escape_the_directory(self):
+        self.assertEqual(procs.sanitize_name(".."), "__")
+        self.assertEqual(procs.sanitize_name("."), "_")
+        self.assertEqual(procs.sanitize_name("../x.c"), ".._x.c")
+
     def test_long_names_stay_unique(self):
         a, b = "x" * 70 + "1", "x" * 70 + "2"
         self.assertNotEqual(procs.sanitize_name(a), procs.sanitize_name(b))

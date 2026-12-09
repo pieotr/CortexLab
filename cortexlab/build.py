@@ -171,6 +171,8 @@ def make_stubs(names: list[str]) -> str:
         "#include <stdint.h>",
     ]
     for name in names:
+        if not re.match(r"^[A-Za-z_]\w*$", name):  # np. foo.part.0 z LTO: nie da się zdefiniować w C
+            continue
         if re.match(r"^h[a-z]+\d*$", name):
             lines.append(f"__attribute__((weak)) uint32_t {name}[64];")
         else:
