@@ -22,7 +22,8 @@
     ['nauka', 'Nauka'],
     ['ustawienia', 'Ustawienia'],
   ];
-  const MODEL_VER = 2;
+  const TAB_GROUP_START = new Set(['cmsis', 'instrukcje', 'ustawienia']);
+  const MODEL_VER = 3; // 3: P skoków M3/M4/M33 (bxP, popPcP, alignP), fpOoo
   const TM = CL.Timing;
   function freshModel(id) {
     return JSON.parse(JSON.stringify(TM.CORES[id] || TM.CORES.m4));
@@ -63,7 +64,7 @@
     S.exId = ex.id;
     S.variants = JSON.parse(JSON.stringify(ex.variants));
     S.tests = ex.tests;
-    S.bench = JSON.parse(JSON.stringify(ex.bench));
+    S.bench = H.migrateSpec(ex.bench);
     S.manualMain = null;
     S.av = 0;
     S.af = 0;
@@ -80,14 +81,17 @@
   }
   const EMPTY_CODE =
     '#include <stdint.h>\n\n/* Wklej tutaj swoją funkcję */\nfloat suma(const float *x, int n)\n{\n    float s = 0.0f;\n    for (int i = 0; i < n; i++) s += x[i];\n    return s;\n}\n';
+  // przykładowy test w komentarzu: wklejony kod bez funkcji suma() nadal się kompiluje (wyniki i tak są porównywane)
   const EMPTY_TESTS =
-    'TEST(przyklad)\n{\n    float x[3] = { 1, 2, 3 };\n    EXPECT_NEAR(suma(x, 3), 6.0f, 1e-6f);\n}\n';
-  /** Pusty projekt: jedna funkcja do wklejenia i przykładowy test. */
+    '/* Testy są opcjonalne: wyniki każdego buildu i tak są porównywane automatycznie (zakładki Testy i Wyjścia).\n' +
+    '   Własny test to TEST(nazwa) { … } ze sprawdzeniami EXPECT_*, np. dla funkcji suma() z szablonu:\n\n' +
+    'TEST(przyklad)\n{\n    float x[3] = { 1, 2, 3 };\n    EXPECT_NEAR(suma(x, 3), 6.0f, 1e-6f);\n}\n*/\n';
+  /** Pusty projekt: jedna funkcja do wklejenia i przykładowy test (w komentarzu). */
   function loadEmpty() {
     S.variants = [{ id: 'A', name: 'Mój kod', files: [{ name: 'kod.c', code: EMPTY_CODE }] }];
     S.tests = EMPTY_TESTS;
     S.exId = '__empty';
-    S.bench = { N: 256, seed: 1, calls: [] };
+    S.bench = H.newSpec(null);
     S.manualMain = null;
     S.av = 0;
     S.af = 0;
@@ -108,7 +112,8 @@
         }
         const fn = s.funcs.find((x) => !x.isStatic && x.name !== 'main');
         if (fn) {
-          S.bench.calls = [H.guessSpec(fn)];
+          // nowa funkcja: ustawienia od zera (format 2), typy parametrów z plików wariantu
+          S.bench = Object.assign(H.newSpec(fn, v.files), { N: (S.bench && S.bench.N) || 256 });
           return true;
         }
       }
@@ -129,7 +134,7 @@
     const ex = EX.byId(S.exId);
     if (!ex) return false;
     // pola z „_” dopisuje generator harnessu (nazwy buforów), nie użytkownik
-    const bench = (b) => JSON.stringify(b, (k, v) => (k.charAt(0) === '_' ? undefined : v));
+    const bench = (b) => JSON.stringify(H.migrateSpec(b), (k, v) => (k.charAt(0) === '_' ? undefined : v));
     return strip(ex.variants) === strip(S.variants) && ex.tests === S.tests && bench(ex.bench) === bench(S.bench);
   }
   /** Stan projektu do zapisu (kod, konfiguracje, model rdzenia, przerwania). */
@@ -147,7 +152,6 @@
       irq: S.irq,
       toolchain: S.toolchain,
       manualMain: S.manualMain,
-      outTol: S.outTol || null,
     };
   }
   function persist() {
@@ -180,6 +184,9 @@
       if (!TM.CORES[S.coreId]) S.coreId = 'm4';
       S.irq = Object.assign({ on: false, sources: [], window: 'bench', lazyFp: true, compare: true }, st.irq || {});
       S.configs = (S.configs || []).map((c) => Object.assign({ core: 'm4' }, c));
+      // zapis sprzed formatu 2: jeden zestaw danych, dawna globalna tolerancja float jako tolerancja wyjść
+      S.bench = H.migrateSpec(S.bench, st.outTol);
+      S.outTol = null;
       return true;
     }
     return false;
@@ -216,10 +223,25 @@
   // ------------------------------------------------------------------ navigation
   function setTab(t) {
     S.tab = t;
-    U.$$('.tabs button').forEach((b) => b.setAttribute('aria-selected', b.dataset.tab === t ? 'true' : 'false'));
+    U.$$('.tabs button').forEach((b) => {
+      const on = b.dataset.tab === t;
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+      b.tabIndex = on ? 0 : -1;
+      // wąskie okno: aktywna zakładka zawsze widoczna na przewijanym pasku
+      if (on && b.scrollIntoView) b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+    const v = U.$('#view');
+    if (v) v.setAttribute('aria-labelledby', 'tab-' + t);
     if (location.hash !== '#' + t) history.replaceState(null, '', '#' + t);
     render();
     window.scrollTo(0, 0);
+  }
+  /** Cień na krawędzi paska zakładek, gdy część zakładek jest poza ekranem (przewijanie w poziomie). */
+  function tabsOverflow() {
+    const nav = U.$('.tabs');
+    if (!nav) return;
+    nav.classList.toggle('ovf-l', nav.scrollLeft > 2);
+    nav.classList.toggle('ovf-r', nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 2);
   }
   function render() {
     const v = U.$('#view');
@@ -230,6 +252,7 @@
       console.error(e);
       v.innerHTML = `<div class="band"><div class="err">Błąd widoku: ${U.esc(e.message)}</div></div>`;
     }
+    U.toastPos(); // inna zakładka: pasek uruchomienia pojawił się albo zniknął
   }
   CL.App.setTab = setTab;
   CL.App.render = render;
@@ -243,7 +266,9 @@
         ? `<span class="dot ${tc.problem ? 'warn' : 'ok'}"></span>${U.esc(tc.kind === 'gcc' ? 'GCC ' : 'clang ')}${U.esc(tc.version)}<small>${tc.problem ? '<button class="lnk" data-go="ustawienia">niekompletny</button>' : U.esc(tc.source)}</small>`
         : `<span class="dot warn"></span>helper działa, brak kompilatora <button class="lnk" data-go="ustawienia">pobierz GCC</button>`;
     } else
-      el.innerHTML = `<span class="dot off"></span>tryb offline<small>dane demo · <button class="lnk" data-go="ustawienia">jak kompilować?</button></small>`;
+      el.innerHTML = `<span class="dot off"></span><button class="lnk plain" data-go="ustawienia" data-tip="Strona działa bez helpera: wyniki pochodzą z gotowych danych demo (przykłady bez zmian). Kliknij, żeby zobaczyć, jak kompilować własny kod.">tryb offline</button><small>dane demo · <button class="lnk" data-go="ustawienia">jak kompilować?</button></small>`;
+    // tryb offline: dopisek „dane demo · jak kompilować?” chowa się przy węższym oknie, żeby zmieściły się zakładki
+    el.classList.toggle('off', !h.online);
   }
   CL.App.renderStatus = renderStatus;
 
@@ -290,6 +315,15 @@
       U.toast('Zaznacz przynajmniej jedną konfigurację', 'err');
       return;
     }
+    // błędy w „Co mierzymy” (wartość spoza typu, zła długość, CSV…): najpierw poprawka, potem kompilacja
+    if (!S.manualMain) {
+      const bl = H.blockers(S.bench, S.variants, S.tests);
+      if (bl.length) {
+        U.toast(`Popraw „Co mierzymy”: ${bl[0].msg}${bl.length > 1 ? ` (i ${bl.length - 1} więcej)` : ''}`, 'err');
+        if (S.tab !== 'kod') setTab('kod');
+        return;
+      }
+    }
     const { vs, problems } = requestVariants();
     if (problems.length && !S.manualMain) {
       U.toast(problems[0], 'err');
@@ -317,16 +351,7 @@
         }
       }
       await analyzeBuilds(res, vs, cfgs, hash, !R.helper.online || !!opts.demo);
-      const total = S.results.order.length;
-      const failed = S.results.order.filter((k) => S.results.builds.get(k).error).length;
-      if (!failed) U.toast(`Gotowe: ${total} buildów`, 'ok');
-      else
-        U.toast(
-          failed === total
-            ? `Żaden z ${total} buildów się nie udał. Błędy kompilatora są pod przyciskiem „Kompiluj i porównaj”.`
-            : `Gotowe: ${total - failed} z ${total} buildów. ${failed} z błędem (szczegóły pod przyciskiem „Kompiluj i porównaj”).`,
-          'err',
-        );
+      runToast();
     } catch (e) {
       console.error(e);
       S.runError = e.message;
@@ -338,6 +363,55 @@
     render();
   }
   CL.App.runAll = runAll;
+
+  /** Podsumowanie przebiegu: przeciążenie przerwaniami (wynik eksperymentu, nie błąd) osobno od błędów buildów. */
+  function runToast() {
+    const r = S.results,
+      total = r.order.length;
+    const over = r.order.filter((k) => irqOverload(r.builds.get(k)));
+    const failed = r.order.filter((k) => r.builds.get(k).error && !over.includes(k)).length;
+    const overMsg = over.length
+      ? `Przeciążenie przerwaniami w ${over.length === 1 ? 'buildzie' : `${over.length} buildach`} ${over.map(buildLabel).join(', ')} — program główny nie kończy pracy (przyczyna w zakładce Przerwania).`
+      : '';
+    if (!failed && !over.length) U.toast(`Gotowe: ${total} buildów`, 'ok');
+    else if (!failed) U.toast(`Gotowe: ${total} buildów. ${overMsg}`, 'warn');
+    else
+      U.toast(
+        failed === total
+          ? `Żaden z ${total} buildów się nie udał. Błędy kompilatora są pod przyciskiem „Kompiluj i porównaj”.`
+          : `Gotowe: ${total - failed} z ${total} buildów. ${failed} z błędem (szczegóły pod przyciskiem „Kompiluj i porównaj”).${overMsg ? ' ' + overMsg : ''}`,
+        'err',
+      );
+  }
+  /** Etykieta buildu jak w tabelach: „A · M0 -O2”. */
+  function buildLabel(k) {
+    const b = S.results.builds.get(k);
+    const c = S.results.configs.find((x) => x.id === b.config) || { id: b.config, label: b.config };
+    return (
+      b.variant + ' · ' + (b.core && b.core !== c.core ? EX.cfgLabel(Object.assign({}, c, { core: b.core })) : c.label)
+    );
+  }
+  /** Przeciążenie przerwaniami w buildzie: procedura o największym obciążeniu, jej czas i okres źródła (w cyklach),
+   *  albo null. */
+  function irqOverload(b) {
+    const q = b && b.run && b.run.irq;
+    if (!q || !q.overload) return null;
+    const top = q.list.slice().sort((x, y) => y.busy - x.busy)[0];
+    const src = top && b.irqOpts && b.irqOpts.sources.find((x) => x.handler === top.name);
+    return { handler: top ? top.name : '', dur: top ? top.durAvg : 0, period: src ? src.period : 0, mhz: q.clockMHz };
+  }
+  /** Przyczyna przeciążenia jednym zdaniem: „TIM2_IRQHandler trwa 469 cykli, a przerwanie przychodzi co 240 cykli”. */
+  function irqOverloadText(b) {
+    const ov = irqOverload(b);
+    if (!ov) return '';
+    return ov.period
+      ? `${ov.handler} trwa ${U.fmt(ov.dur, 0)} cykli, a przerwanie przychodzi co ${U.fmt(ov.period)} cykli (${U.fmtUs(ov.period, ov.mhz)})`
+      : `${ov.handler} zajmuje cały czas procesora`;
+  }
+  CL.App.runToast = runToast;
+  CL.App.irqOverload = irqOverload;
+  CL.App.irqOverloadText = irqOverloadText;
+  CL.App.buildLabel = buildLabel;
 
   async function analyzeBuilds(res, vs, cfgs, hash, demo, extra) {
     const builds = new Map();
@@ -437,10 +511,11 @@
       });
     const r = R.analyze(bytes, core, io ? { irq: io } : null);
     r.core = core.id;
+    r.irqOpts = io; // okresy źródeł w cyklach tego rdzenia (opis przeciążenia)
     if (io && S.irq.compare && r.run) {
       // ten sam build bez przerwań: wpływ przerwań na benchmark
       try {
-        const base = CL.Machine.run(r.elf, { core, maxIns: 40e6 });
+        const base = R.withoutIrq(r.elf, core); // zgrupowane jak r.run.benches (ten sam przebieg reprezentatywny)
         r.noIrq = {
           benches: base.benches.map((b) => ({ id: b.id, name: b.name, cycles: b.cycles })),
           cycles: base.cycles,
@@ -528,13 +603,29 @@
   async function init() {
     U.initTips();
     const nav = U.$('.tabs');
+    // grupy: praca z kodem | narzędzia | materiały | ustawienia (separator przed pierwszą zakładką grupy)
     nav.innerHTML = TABS.map(
-      ([id, l]) => `<button role="tab" data-tab="${id}" aria-selected="false">${l}</button>`,
+      ([id, l]) =>
+        `${TAB_GROUP_START.has(id) ? '<span class="tsep" aria-hidden="true"></span>' : ''}<button role="tab" id="tab-${id}" data-tab="${id}" aria-selected="false" aria-controls="view" tabindex="-1">${l}</button>`,
     ).join('');
+    U.$('#view').setAttribute('role', 'tabpanel');
     nav.addEventListener('click', (e) => {
       const b = e.target.closest('button[data-tab]');
       if (b) setTab(b.dataset.tab);
     });
+    // klawiatura: strzałki, Home i End przechodzą między zakładkami (wzorzec WAI-ARIA „tabs”)
+    nav.addEventListener('keydown', (e) => {
+      const bs = [...nav.querySelectorAll('button[data-tab]')];
+      const i = bs.indexOf(document.activeElement);
+      const keys = { ArrowRight: i + 1, ArrowLeft: i - 1 + bs.length, Home: 0, End: bs.length - 1 };
+      if (i < 0 || !(e.key in keys)) return;
+      e.preventDefault();
+      const b = bs[keys[e.key] % bs.length];
+      setTab(b.dataset.tab);
+      b.focus();
+    });
+    nav.addEventListener('scroll', tabsOverflow, { passive: true });
+    window.addEventListener('resize', tabsOverflow);
     document.addEventListener('click', (e) => {
       const g = e.target.closest('[data-go]');
       if (g) {
@@ -545,6 +636,13 @@
       if (lg) {
         e.preventDefault();
         CL.App.showLog(lg.dataset.log);
+      }
+      // build przeciążony przerwaniami: zakładka Przerwania z tym buildem
+      const iq = e.target.closest('[data-irqsel]');
+      if (iq) {
+        e.preventDefault();
+        S.irqSel = iq.dataset.irqsel;
+        setTab('przerwania');
       }
       if (e.target.closest('[data-close]')) U.$('#modal').classList.remove('show');
     });
@@ -564,6 +662,7 @@
     const h = (location.hash || '').slice(1);
     S.tab = TABS.some((t) => t[0] === h) ? h : 'kod';
     setTab(S.tab);
+    tabsOverflow();
     // otwórz z wynikami: demo dla niezmienionego przykładu
     const { vs } = requestVariants();
     const d = CL.DEMO && CL.DEMO.examples[S.exId];

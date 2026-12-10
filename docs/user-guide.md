@@ -54,9 +54,13 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
   sam projekt jest otwarty w dwóch kartach albo zmieni się w innej karcie, pojawia się ostrzeżenie z wyborem: wczytać
   tamtą wersję, zapisać swoją jako kopię albo zostawić swoją. „Eksportuj” zapisuje projekt do pliku `.json`,
   „Importuj projekt” go wczytuje (można też przeciągnąć plik na edytor).
-- **Przykłady**: wybór przykładu w niezmienionym projekcie po prostu go zastępuje. Gdy kod różni się od przykładu,
-  aplikacja pyta, czy otworzyć przykład jako nowy projekt (domyślnie), czy zastąpić nim bieżący kod. Tak samo przy
-  otwieraniu przykładów z lekcji, z zakładki CMSIS-DSP i przy kopiowaniu kodu z projektu na płytkę.
+- **Projekt i przykład**: nagłówek zakładki to zawsze nazwa projektu, a pod nią widać, skąd jest kod
+  („przykład CortexLab”, „przykład: …” albo „własny kod”) i czy jest „zmieniony”. „Otwórz przykład” w niezmienionym
+  projekcie o nazwie nadanej przez aplikację (tytuł przykładu) po prostu go zastępuje, a nazwa projektu przechodzi na
+  nowy przykład. Gdy kod różni się od przykładu albo projekt ma Twoją nazwę („Zmień nazwę”, „+ nowy projekt”),
+  aplikacja pyta: nowy projekt nazwany od przykładu (domyślnie) albo wczytanie przykładu do bieżącego projektu (Twoja
+  nazwa zostaje). Tak samo przy otwieraniu przykładów z lekcji, z zakładki CMSIS-DSP i przy kopiowaniu kodu
+  z projektu na płytkę.
 - **Import plików**: „importuj” (pliki), „folder” (wszystkie `.c`/`.h`/`.cpp`/`.hpp` z folderu, bez `Debug/`,
   `Release/` i `build/`) albo przeciągnięcie plików na edytor. Przy kilku wariantach wybierasz, czy pliki trafiają do
   wszystkich (wspólne nagłówki i dane), czy tylko do aktywnego (inna wersja algorytmu). Plik o tej samej nazwie
@@ -67,19 +71,60 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
 - **Rdzenie i konfiguracje**: zaznacz rdzenie i konfiguracje kompilatora albo wybierz preset (Standard, Szybkie,
   LTO tak/nie, FPU kontra CPU, Wszystkie rdzenie). Każda konfiguracja to poziom optymalizacji, LTO, tryb FPU i dodatkowe
   flagi.
-- **Co mierzymy**: funkcja benchmarku i jej argumenty. Bufory wypełniane są deterministycznie (sinus, szum, rampa,
-  zera albo własne dane CSV), więc każdy build dostaje te same dane. Parametry o nazwach rozmiaru (`n`, `len`,
-  `n_len`, `blockSize`…) dostają wartość `N`, a liczba współczynników (`taps`, `numTaps`, `c_len`, `h_len`…) 32.
-  Sprawdź te wartości przed pomiarem: dla innych nazw parametr dostaje 1.
-- **Argumenty nieznane kompilatorowi**: domyślnie harness woła funkcję ze stałymi (np. `n = 256`) i osobnymi
-  tablicami globalnymi. Z `-flto` kompilator wstawia wtedy funkcję do `main` i optymalizuje ją pod te stałe (zna
-  długość pętli i wie, że tablice się nie nakładają), czego w prawdziwym programie zwykle nie zrobi. Po zaznaczeniu
-  argumenty przechodzą przez zmienne `volatile`, jak wywołanie z innego modułu w czasie działania.
-- **Powtórzenia**: przy wartości 2 lub większej pierwsze wywołanie mierzy potok „zimny”, kolejne „rozgrzany”
-  (predyktor skoków M7, ART, cache).
+- **Co mierzymy** (panel obok edytora) to konfigurator pomiaru. Po wybraniu funkcji generator sam proponuje kompletną
+  konfigurację z typów parametrów, a wygenerowany program pomiarowy (harness `cl_main.c`) zawsze się kompiluje.
+  Opis poniżej, w części „Co mierzymy”.
 - **Ctrl+Enter** albo „Kompiluj i porównaj” uruchamia wszystkie buildy.
 - **Błędy**: gdy build się nie uda, pod przyciskiem pojawiają się pierwsze komunikaty kompilatora lub linkera
-  (jednakowe błędy wielu konfiguracji są zgrupowane), a „pełny log” pokazuje całe wyjście i polecenia.
+  (jednakowe błędy wielu konfiguracji są zgrupowane), a „pełny log” pokazuje całe wyjście i polecenia. Przeciążenie
+  przerwaniami (zakładka Przerwania) nie jest błędem buildu: ma osobny, żółty panel z przyczyną i przejściem do
+  przerwań tego buildu.
+- **Cykle na linii**: kolumna przy numerach linii pokazuje cykle każdej linii w pomiarze wybranego buildu (lista pod
+  edytorem), pasek to udział względem najdroższej linii, różowy kolor: co najmniej 25% czasu linii to przestoje
+  potoku. Legenda jest pod edytorem, a szczegóły linii po najechaniu na jej numer.
+- **Powiadomienia** pojawiają się w prawym dolnym rogu (na zakładce Kod nad paskiem „Kompiluj i porównaj”); błędy
+  i ostrzeżenia zostają dłużej, każde można zamknąć, a najechanie myszą wstrzymuje znikanie.
+
+### Co mierzymy
+
+- **Funkcja**: lista funkcji z kodu w edytorze (bez `static` i bez `main`). Odświeża się przy każdym otwarciu listy
+  i chwilę po zmianie kodu, bez kompilacji. Pod listą widać sygnaturę wybranej funkcji.
+- **Rozmiar danych N**: długość buforów i wartość parametrów rozmiaru (`n`, `len`, `count`, `blockSize`…); parametry
+  liczby współczynników (`taps`, `numTaps`, `h_len`…) dostają 32, a bufor wejściowy filtra `n + taps - 1`.
+- **Zestawy danych** (domyślnie 3): funkcja jest wywoływana z kilkoma zestawami danych. Zestaw 1 to Twoje ustawienia
+  i to jego czas jest mierzony; zestaw 2 ma losowe dane z zakresu, zestaw 3 wartości skrajne (min, max, 0), dalsze
+  znów losowe. Wyniki każdego zestawu są porównywane między buildami (wyjścia „f → y”, „f → y [zestaw 2]”…).
+- **Wejścia**: każdy argument, który funkcja czyta. Role z typów: `const T *` to wejście, wskaźnik bez `const`
+  z nazwą wyniku (`out`, `dst`, `y`, `res`, `wynik`…) to wyjście, inny wskaźnik bez `const` to we/wy (dostaje dane
+  i jest porównywany), skalar to wartość. Dla bufora liczb wybierasz długość i dane: losowe, sinus (dwa tony, inne
+  w każdym buforze), rampę, stałą albo własne dane CSV, oraz zakres „od–do” (puste = domyślny zakres typu: ±1 dla
+  float, połowa zakresu dla liczb całkowitych, żeby sumy iloczynów się nie przepełniały). Enum: lista stałych
+  z kodu albo „każda stała po kolei” (zestaw 1 pierwsza, zestaw 2 druga…). Skalar może „zmieniać się w zestawach”
+  (zakres od–do); parametr, od którego zależy długość bufora, ma stałą wartość. Struktura (wskaźnik albo wartość)
+  dostaje „pola: typowe wartości”: float od −1 do 1, liczby całkowite 0–15, `bool` 0/1, enum jedną ze stałych,
+  liczniki i indeksy (`count`, `idx`, `len`, `head`…) 0, wskaźniki, pola bitowe i unie zostają zerami. Pojedyncze
+  pole ustalisz w „pola struktury”; zamiast pól można podać bajty (zera, losowe, stała, CSV).
+- **Wyjścia**: wynik funkcji i bufory, które funkcja może zmienić. „Obserwuj” decyduje, czy wyjście jest porównywane
+  między buildami. **Tolerancja** jest osobna dla każdego wyjścia: dokładnie (domyślnie dla liczb całkowitych),
+  względna (domyślnie dla float: 1e-5 największej wartości wyjścia, dla double 1e-12), bezwzględna albo w ULP.
+  Struktury są porównywane bajt po bajcie (bez wypełnienia między polami i bez wskaźników).
+- **Zaawansowane** (zwinięte): **Powtórzenia** (to samo wywołanie na tych samych, przywracanych danych: pierwszy
+  pomiar to zimny start, wynikiem jest najszybszy z kolejnych), **Ziarno danych** (ta sama liczba daje te same dane),
+  **Mierz czas** zestawu 1 albo każdego zestawu (wtedy wynikiem jest mediana), **Ukryj wartości argumentów przed
+  kompilatorem** (domyślnie włączone: argumenty są czytane ze zmiennych `volatile` tuż przed wywołaniem, więc
+  kompilator, także z `-flto`, nie zna ich wartości i nie policzy wyniku z góry; wyłącz, żeby zobaczyć, ile zyskuje,
+  gdy je zna, jak w przykładzie „Pułapka -flto”), **Rola buforów**, **Funkcja referencyjna w C** (funkcja z tą samą
+  sygnaturą w kodzie albo w testy.c, np. prosta wersja algorytmu; dostaje te same dane, a jej wyniki są porównywane
+  z mierzoną funkcją w każdym buildzie; przycisk „szablon w testy.c” dopisuje pustą funkcję) i **Oczekiwane wartości**
+  zestawu 1 (jedna liczba dla wszystkich elementów albo lista).
+- **Błędy konfiguracji** są pokazywane przy polu, zanim cokolwiek się skompiluje: wartość spoza typu (np. 300 dla
+  `int8_t`), nieznana stała, długość, której nie da się policzyć, „od” większe niż „do”, CSV z tekstem albo liczbami
+  spoza typu, tolerancja ULP dla liczb całkowitych, za dużo danych na RAM, funkcja referencyjna, której nie ma.
+  Nagłówek panelu mówi „gotowe” albo ile błędów zostało, a „Kompiluj i porównaj” najpierw prosi o poprawki. Uwagi
+  (np. bufor krótszy niż `n + taps - 1`, CSV krótsze niż bufor) nie blokują kompilacji; przy wielu jest przycisk
+  z poprawką.
+- **Zgodność wstecz**: projekty i przykłady zapisane przed tą wersją otwierają się z jednym zestawem danych
+  i argumentami takimi jak wcześniej; dawna globalna tolerancja ULP staje się tolerancją względną wyjść float.
 
 ### Testy jednostkowe
 
@@ -99,15 +144,21 @@ Ten sam harness (`runtime/cl_harness.h`) skompilowany bez `CL_SIM` działa na p�
 
 ## Zakładka Porównanie
 
-- **Czas kontra rozmiar flash**: każdy punkt to build; linia łączy front Pareto.
+- **Czas kontra rozmiar flash**: każdy punkt to build; linia łączy front Pareto. Etykiety nie nachodzą na siebie ani
+  na punkty; punkt, dla którego zabrakło miejsca, ma przerywaną obwódkę, a nazwę pokazuje podpowiedź.
+- **Wszystkie buildy**: tabela zaraz pod wykresami, z przejściem do Potoku, ELF, różnic i logu każdego buildu.
+  Niżej szczegóły: rozmiar programu, przestoje, tryby potoku i porównanie rdzeni.
 - **Cykle benchmarku**: ranking z kreską bazowego buildu (wybór w prawym górnym rogu).
 - **Tryby potoku**: bez potoku, potok zimny, rozgrzany i ideał. Różnica „bez potoku” – „rozgrzany” to zysk z potoku,
-  „rozgrzany” – „ideał” to zapas do odzyskania. Opis w lekcji „Bez potoku, zimny, rozgrzany, ideał”.
+  „rozgrzany” – „ideał” to zapas do odzyskania. Opis w lekcji „Bez potoku, zimny, rozgrzany, ideał”. Potok rozgrzany
+  istnieje tylko przy powtórzeniach pomiaru („Powtórzenia” ≥ 2 w Co mierzymy → Zaawansowane); bez nich kolumny nie ma.
 - **-flto**: gdy LTO zmienia czas o 30% lub więcej, nad wykresami pojawia się wyjaśnienie. Najczęściej LTO wstawia
-  mierzoną funkcję do `main` z harnessu i optymalizuje ją pod stałe argumenty; opcja „argumenty nieznane kompilatorowi”
-  w zakładce Kod mierzy wariant bez tej wiedzy.
+  mierzoną funkcję do `main` z harnessu; gdy opcja „Ukryj wartości argumentów przed kompilatorem” (Co mierzymy →
+  Zaawansowane) jest wyłączona, optymalizuje ją też pod stałe argumenty.
 - **Porównanie rdzeni w µs** przy taktowaniu z Ustawień, rozmiary sekcji i funkcji (np. klony `.constprop` po LTO),
   przestoje według przyczyny i tabela wszystkich buildów z poleceniami kompilacji.
+- **różnice** w wierszu tabeli buildów: otwiera w zakładce ELF porównanie tego buildu z bazowym (opis niżej, w części
+  „Porównanie dwóch plików”).
 
 ## Zakładka Wyjścia
 
@@ -115,19 +166,28 @@ Każdy build i każdy wariant powinien liczyć to samo, więc aplikacja porównu
 Wyjścia to wartość zwracana i bufory „wyjście” mierzonej funkcji, `CL_OUTPUT_*` z własnego harnessu, tekst
 wypisany przez `printf` (stdout) i pliki zapisane przez `fopen` + `fprintf`/`fwrite`.
 
-- **Klasy różnic** względem buildu referencyjnego (wybór w prawym górnym rogu):
+- **Klasy różnic** względem buildu referencyjnego (wybór w prawym górnym rogu), przy kryterium danego wyjścia
+  (pod nazwą wyjścia, ustawiane w „Co mierzymy” albo w podglądzie, bez ponownej kompilacji):
   - `=`: identyczne bity;
-  - `≈n`: float różni się o n ULP skali wyjścia, w granicach tolerancji (domyślnie 16). To zwykłe zaokrąglenia: VFMA
-    zamiast VMUL + VADD, inna kolejność dodawania, soft-float zamiast FPU;
-  - `≉n`: float poza tolerancją: inny algorytm (np. `arm_sin_f32` z tablicy), `-ffast-math` albo błąd;
-  - `≠`: inne liczby całkowite albo inny tekst. Liczby całkowite muszą się zgadzać bit w bit, więc różnica oznacza
-    zachowanie niezdefiniowane w C (przepełnienie `int`, przesunięcie poza zakres, odczyt poza tablicą,
+  - `≈`: różnica w tolerancji wyjścia. Dla float to zwykłe zaokrąglenia: VFMA zamiast VMUL + VADD, inna kolejność
+    dodawania, soft-float zamiast FPU;
+  - `≉`: float poza tolerancją: inny algorytm (np. `arm_sin_f32` z tablicy), `-ffast-math` albo błąd;
+  - `≠`: inne liczby całkowite albo inny tekst. Liczby całkowite domyślnie muszą się zgadzać bit w bit, więc różnica
+    oznacza zachowanie niezdefiniowane w C (przepełnienie `int`, przesunięcie poza zakres, odczyt poza tablicą,
     niezainicjalizowana zmienna) albo brak `volatile` przy zmiennej zmienianej przez przerwanie;
   - `✗`: brak wyjścia albo inna liczba elementów.
+- **Kryteria**: „dokładnie”, bezwzględna `|Δ| ≤ v`, względna `|Δ| ≤ v × max|ref|` (największa różnica podzielona przez
+  największą wartość bezwzględną wyjścia w referencji, więc elementy bliskie zera nie dają sztucznie wielkich błędów)
+  albo `≤ v ULP` (kroki float, osobno dla każdego elementu). Werdykt, podpowiedź komórki i kolumna „błąd” w podglądzie
+  liczą błąd w tej samej mierze co próg.
+- **Oczekiwane wartości i funkcja referencyjna**: osobna tabela sprawdza w każdym buildzie wynik zestawu 1 z wartością
+  wpisaną w „Co mierzymy” i wyniki każdego zestawu z funkcją referencyjną w C.
 - **Warianty**: tabela pokazuje osobno zgodność konfiguracji jednego wariantu między sobą i wariantu względem
   referencji. Wyjścia wariantów z inną nazwą funkcji są dopasowywane po nazwie parametru, a potem po kolejności.
 - **Podgląd**: kliknij komórkę macierzy. Dla tablic: wykres wartości (referencja przerywaną linią), wykres różnicy
-  build − referencja i tabela różniących się elementów z Δ i ULP; „Pobierz CSV” zapisuje wartości. Dla tekstu i plików:
+  build − referencja i tabela różniących się elementów od największego błędu: numer elementu wyjścia (0 = pierwszy
+  element bufora; to nie jest numer pomiaru ani zestawu), wartości, Δ i błąd w mierze kryterium (wiersze ponad progiem
+  są wyróżnione); „Pobierz CSV” zapisuje wartości. Dla tekstu i plików:
   treść albo różnice linia po linii. Wiersze `CL_LOG` wybranego buildu są pod podglądem.
 - **Tekst w wydrukach**: liczby całkowite muszą się zgadzać, liczby z kropką mogą różnić się o ostatnią wypisaną cyfrę.
   Z GCC (newlib-nano) aplikacja sama dodaje `-u _printf_float`, gdy kod formatuje float. Ostatnia linia bez `\n`
@@ -139,34 +199,73 @@ Testy i pod przyciskiem „Kompiluj i porównaj”.
 
 ## Zakładka Potok
 
-Diagram etapów F/D/E dla wybranego fragmentu wykonania: kolor przestoju oznacza przyczynę (dane z pamięci, wynik
-mnożenia, FPU zajęte, skok…), na M7 symbol ∥ oznacza instrukcję wydaną w parze. Pod diagramem deasemblacja z liczbą
-cykli i przestojów na instrukcję, linie źródła (DWARF) i profil funkcji. Po najechaniu na instrukcję pojawia się
-jej opis z zakładki Instrukcje (w mapie cieplnej pod liczbą wykonań i cykli). Opis rozróżnia skalarne FPU od Helium
-po argumentach: `vadd.f32 s0, s1, s2` to FPU, `vadd.f32 q0, q1, q2` to wektor.
+Widok jednego pomiaru, od góry: co analizuję → liczby pomiaru i wybranego kodu → diagram potoku z kodem C →
+deasemblacja z kosztem → profil i przyczyny przestojów.
+
+- **Co analizuję**: domyślnie cały pomiar (mierzone wywołanie albo, gdy LTO wstawiło funkcję do harnessu, całe okno
+  pomiaru). Z listy można wybrać dowolną funkcję wykonaną w pomiarze (Twoją, z CMSIS-DSP, bibliotek, startupu)
+  i jej n-te wywołanie (‹ › albo numer): ślad zaczyna się na pierwszej instrukcji funkcji i kończy na jej powrocie.
+  Przy LTO lista ma też grupę „Kod wstawiony”: instrukcje, które DWARF przypisuje liniom funkcji z Twojego pliku
+  (np. „fir — wstawiona (fir.c:7–14)”) albo plikowi CMSIS-DSP, choć leżą w innej funkcji. Ślad biegnie wtedy od
+  n-tego wejścia w te instrukcje do końca okna pomiaru, a pozostałe instrukcje są wyszarzone. Zdanie pod listą mówi,
+  co dokładnie jest analizowane.
+- **Liczby**: cykle, instrukcje, przestoje i zakres pomiaru („wywołanie” z narzutem wywołania albo „całe okno”),
+  dla wielu pomiarów min/średnia/maks. albo zimny → rozgrzany; dla wybranej funkcji koszt tego wywołania
+  i koszt w całym pomiarze. Gdy wybrany kod obejmuje prawie cały pomiar (różnica do 2%, np. funkcja wstawiona przez
+  LTO), oba rzędy liczb łączą się w jeden z dopiskiem „= kod wstawiony …”.
+- **Diagram**: etapy F/D/E, kolor przestoju oznacza przyczynę (dane z pamięci, wynik mnożenia, FPU zajęte, skok…),
+  na M7 i M55 symbol ∥ oznacza instrukcję wydaną w parze. Kolumna „kod C” pokazuje plik:linię i tekst linii przy
+  każdej zmianie linii (źródła CMSIS-DSP czyta helper; w trybie demo bez helpera użyte linie CMSIS-DSP i runtime
+  są w danych demo, dla innych plików widać plik:linię i nazwę funkcji). Wiersze „h”
+  (wyszarzone) to ramka harnessu w oknie pomiaru: przygotowanie argumentów, BL i zapis wyniku, poza wynikiem.
+  **Oś czasu** „dopasowana do szerokości” dobiera szerokość cyklu tak, żeby strona 48 wierszy zmieściła się bez
+  przewijania w poziomie (przy wąskich komórkach bez liter F/D/E, kolor i opis po najechaniu zostają);
+  „szczegółowa” to stałe 22 px na cykl.
+  Środkowe iteracje pętli (od 5 iteracji) są zwinięte w jeden wiersz z liczbą iteracji, instrukcji i cyklami na
+  iterację (min/średnio/maks.), a wywołania funkcji bibliotecznych (np. programowy float, memset) w jeden wiersz
+  z ich kosztem; „rozwiń” pokazuje instrukcje. Przyciski: ‹ › strony, ◂ pętla ▸, następne wywołanie, najdroższe
+  miejsce (instrukcja z największą sumą przestojów). Ślad liczony jest na żądanie, do 200 000 wierszy na fragment;
+  dłuższy zakres ma przyciski „następny/poprzedni fragment”. Obliczenie idzie w tle (Web Worker), więc dalekie
+  wywołanie (miliony instrukcji do przeliczenia) nie blokuje strony; w wersji jednoplikowej i z file:// liczy się
+  w oknie jak dawniej.
+- **Deasemblacja i koszt**: instrukcje wybranej funkcji z liczbą wykonań, cyklami i przestojami w zakresie pomiaru
+  (albo w tym śladzie, albo w całym programie), z liniami źródła. Dwuklik na wierszu przewija diagram do pierwszego
+  wykonania tej instrukcji (gdy go nie ma we wczytanym fragmencie, ślad jest liczony od tego adresu). Kliknięcie
+  wiersza diagramu zaznacza instrukcję w tabeli.
+- Po najechaniu na instrukcję pojawia się jej opis z zakładki Instrukcje. Opis rozróżnia skalarne FPU od Helium
+  po argumentach: `vadd.f32 s0, s1, s2` to FPU, `vadd.f32 q0, q1, q2` to wektor.
+
+Pliki CMSIS-DSP są kompilowane z `-g`, więc ich instrukcje mają linie C także po LTO (kod nie zmienia się od `-g`).
 
 ## Zakładka Przerwania
 
 Symulowane źródła przerwań dla funkcji `*_IRQHandler` i `SysTick_Handler` z Twojego kodu: częstotliwość albo okres,
 priorytet (0 = najwyższy), liczba zgłoszeń i jitter. Numery IRQ odpowiadają STM32F4 (np. TIM2 = 28, ADC = 18).
 
-Wyniki: opóźnienie obsługi (min, średnie, maks.), czas procedury, narzut wejścia i wyjścia, tail-chaining,
+Wyniki: opóźnienie obsługi (min, średnie, maks.), czas procedury (średnia z zakończonych wywołań), narzut wejścia
+i wyjścia, tail-chaining,
 wywłaszczenia, zgubione zgłoszenia, obciążenie CPU, wpływ na benchmark (z przerwaniami i bez) oraz oś czasu.
-Gdy procedury zajmują cały czas procesora, build kończy się komunikatem o przeciążeniu.
+Gdy procedura obsługi trwa dłużej niż odstęp między przerwaniami, każdy powrót zastaje kolejne zgłoszenie
+(tail-chaining), część zgłoszeń przepada, a program główny nie dostaje ani jednego cyklu. Emulator rozpoznaje to po
+20 000 kolejnych tail-chainach przerwań ze źródeł okresowych bez limitu liczby i kończy przebieg (zamiast liczyć do
+limitu 40 mln instrukcji). Taki build ma żółty panel „Przeciążenie przerwaniami” z czasem procedury i okresem źródła
+(np. przykład „Przerwania” na M0: `TIM2_IRQHandler` 469 cykli, przerwanie co 240 cykli przy 48 MHz i 200 kHz);
+w zakładce Przerwania lista przeciążonych buildów prowadzi do ich wyników. Limit instrukcji przy lekkich przerwaniach
+to zwykły komunikat o limicie, nie przeciążenie.
 
 Makra harnessu: `CL_IRQ_ENABLE(n)`, `CL_IRQ_DISABLE(n)`, `CL_IRQ_PEND(n)`, `CL_IRQ_PRIO(n, p)`.
 
 ## Zakładka Testy
 
-Macierz test × konfiguracja. Wiersz „wyjścia” to podsumowanie z zakładki Wyjścia: `=` oznacza identyczne bity, `≈n`
-różnicę o n ULP skali wyjścia (np. inna kolejność dodawania przy `-ffast-math` albo VFMA zamiast VMUL+VADD); kliknięcie
-otwiera podgląd wartości. Bez żadnego `TEST(…)` w testy.c tabela ma tylko ten wiersz i nagłówek mówi, że porównywane
-są tylko wyjścia.
+Macierz sprawdzenie × konfiguracja w trzech częściach: testy `TEST(…)` z testy.c (jeśli są), każde wyjście mierzonej
+funkcji w każdym zestawie danych względem buildu referencyjnego (z kryterium pod nazwą; kliknięcie otwiera podgląd
+wartości w zakładce Wyjścia) oraz oczekiwane wartości i funkcja referencyjna w C. Wiersz „wszystkie wyjścia” to
+podsumowanie buildu. Testy są dodatkiem: zgodność wyników CortexLab sprawdza zawsze. Kliknięcie komórki testu
+otwiera pod tabelą panel ze sprawdzeniami `EXPECT_*` tego testu w wybranym buildzie.
 
-ULP to odstęp między sąsiednimi liczbami float32 i rośnie razem z wartością. „ULP skali” dzieli największą różnicę
-|Δ| przez ten odstęp przy największej wartości danego wyjścia. „Max ULP elementu” liczy kroki dla każdej liczby osobno
-i przy wynikach bliskich zera bywa bardzo duży mimo pomijalnej różnicy: w przykładzie FFT prążki bliskie zera dają
-setki milionów ULP elementu, a ULP skali wynosi ok. 5.
+Tabela „Pomiar czasu w każdym buildzie” mówi, skąd jest liczba cykli: jeden pomiar, powtórzenia (pierwszy zimny,
+wynik to najszybszy rozgrzany) albo pomiary z różną liczbą instrukcji (np. „Mierz czas każdego zestawu” albo własna
+pętla w harnessie: wynik to mediana, obok min, średnia i max).
 
 ## Zakładki Sugestie i Optymalizator
 
@@ -183,7 +282,9 @@ i konfigurację. Wymaga helpera i kompilatora.
 
 Przewodnik po najważniejszych grupach funkcji z przykładami „zwykłe C kontra CMSIS” (iloczyn skalarny, FIR, biquad,
 FFT, szybki sinus, q15, statystyka, macierze, PID z transformacjami Clarke i Park) oraz katalog ponad 600 funkcji
-z opisem parametrów. Kod z `#include "arm_math.h"` jest budowany razem z potrzebnymi plikami biblioteki.
+z opisem parametrów. Kod z `#include "arm_math.h"` jest budowany razem z potrzebnymi plikami biblioteki. Spis treści
+u góry prowadzi do sekcji; przewodnik jest rozwinięty, katalog zwinięty (rozwija się sam przy wyszukiwaniu) i pokazuje
+wyniki po 40 („Pokaż kolejne”).
 
 ## Zakładka Projekt
 
@@ -223,9 +324,24 @@ i funkcji o największej liczbie cykli, gorące linie C i pętle, sugestie. Klik
 
 **Cykle: emulator albo szacunek.** Build z Porównania i ELF z harnessem po kliknięciu „profiluj” mają cykle
 z emulatora: dla każdej instrukcji, linii, pętli i funkcji. Pozostałe ELF-y (np. firmware z HAL) dostają szacunek
-statyczny: koszt każdego bloku kodu z modelu potoku, pętle po wybranej liczbie iteracji (pętla w pętli: kwadrat).
-Szacunek mówi, ile kosztuje jedno wywołanie funkcji, ale nie, jak często jest wywoływana, dlatego rankingi cykli
-pokazują wtedy domyślnie tylko Twój kod.
+statyczny jednego wywołania każdej funkcji: koszt każdego bloku kodu z modelu potoku razy liczba jego wykonań.
+Liczbę iteracji pętli szacunek odczytuje z kodu (licznik, granica, krok, także po rozwinięciu i w pętlach Helium):
+stała granica daje dokładną liczbę („8 iteracji z kodu”), granica z argumentu albo z pamięci przyjmuje wybrany
+**rozmiar danych N** („256 iteracji dla rozmiaru 256”). Granica w polu struktury, którą wypełnia funkcja `_init`
+(instancje CMSIS-DSP: `arm_mat_init_f32`, `arm_fir_init_f32`), pochodzi z wywołania tej funkcji, a zmienna globalna,
+do której pisze tylko kod startowy, ma swoją wartość początkową. Pętla zależna od danych (koniec napisu,
+wyszukiwanie, `while` na wartości z pamięci) jest liczona **raz** i oznaczona „zależne od danych, w szacunku 1”
+(z górną granicą z licznika, jeśli jest). Trzecia zagnieżdżona pętla, której liczba iteracji też wynika z N, liczy
+się raz z oznaczeniem „górna granica” (N³ przebiegów byłoby nierealne). Rzadkie ścieżki — wywołanie `abort` czy
+`Error_Handler`, redukcja dużego argumentu w `sinf` (`__kernel_rem_pio2f`) — mają małą wagę i nie przyjmują N.
+Wartość „z wołanymi” dodaje koszt wywoływanych funkcji (np. programowego float `__aeabi_fmul`, bez znanych
+argumentów liczonego dla zwykłych liczb, nie dla zera czy NaN), a wywołanie ze stałymi argumentami
+(`fill(buf, 40)`) liczy się dla tych argumentów. Funkcja rekurencyjna ma oznaczenie
+„rekurencja”: przy znanych argumentach (`fib(12)`) wywołania są śledzone do końca (najwyżej 64 poziomy), w innym
+wypadku wywołanie rekurencyjne liczy się raz. Wywołania przez wskaźnik nie są liczone; podpowiedź przy funkcji to
+mówi. Szacunek nie wie, jak często funkcja jest wywoływana, dlatego rankingi cykli pokazują wtedy domyślnie tylko
+Twój kod. Typowy błąd dla pętli z licznikiem to kilka procent; większy jest, gdy kod rozgałęzia się zależnie od
+danych albo funkcja ma jedno z oznaczeń powyżej.
 
 **Widok funkcji.** Trzy tryby: **C** (kod źródłowy z bajtami i cyklami każdej linii, kliknięcie linii rozwija jej
 instrukcje), **C + asm** (wszystkie linie rozwinięte) i **asm** (sama deasemblacja z kosztem instrukcji). Kod wstawiony
@@ -253,6 +369,49 @@ funkcjami, np. programowym double). Bez profilu wpływ jest oceniany po rodzaju 
 Przy kilku plikach tabela „różnice rozmiaru” zestawia funkcje wszystkich ELF-ów (np. Debug i Release). ELF z harnessem
 CortexLab można też przenieść do porównania przyciskiem „do porównania”.
 
+**Porównanie dwóch plików.** Gdy w zakładce są co najmniej dwa ELF-y, panel „Porównaj dwa pliki” pozwala wybrać
+plik A (przed) i B (po), a przycisk **Co się zmieniło?** zamienia analizę jednego pliku na porównanie. Ten sam widok
+otwiera przycisk **różnice** w tabeli zakładki Porównanie: A to bazowy build, B to build z wiersza. Typowe pary:
+`-O2` i `-O2 -funroll-loops`, `-O2` i `-O3`, build z LTO i bez, GCC i clang, Debug i Release.
+
+- **Najważniejsze zmiany**: podsumowanie zdaniami, od największego wpływu, np. „Pętla w dot (kod.c:5) rozwinięta ×8:
+  1024 → 128 iteracji, skoki −88%, funkcja +206 B, cykle pętli −49%”, „Funkcja helper wstawiona w process”, „Nowe
+  wywołania `__aeabi_fmul` z dot_f32”, „Więcej dostępów do stosu w fir()”. Zmiana dotycząca funkcji ma przycisk
+  „kod obok siebie”.
+- **Rozmiar** (sekcje, flash, RAM, kod z Twoich plików) i **kategorie kodu**.
+- **Funkcje**: nowe, usunięte, zmienione (bajty, instrukcje, cykle, wykonania). Usunięta funkcja jest opisana jako
+  wstawiona (inline) w konkretne funkcje, gdy jej linie C pojawiają się w B w innej funkcji; klony `.constprop`,
+  `.isra`, `.part` i `.cold` są opisane jako klony.
+- **Pętle**: ta sama pętla to pętla z tych samych linii C, także po wstawieniu funkcji w inną. Rodzaj zmiany:
+  rozwinięcie ×k (z liczby iteracji i z ilości pracy na iterację), cofnięte rozwinięcie, wektoryzacja Helium,
+  rozdzielenie na wersje (loop unswitching), pętla rozwinięta całkowicie albo zastąpiona wywołaniem biblioteki, inna
+  liczba iteracji, inny koszt iteracji. Cykle na iterację są liczone na iterację pętli pierwotnej.
+- **Rodzaje instrukcji** (odczyty i zapisy, stos, skoki, wywołania, mnożenie, dzielenie, FPU, DSP, MVE) w Twoim kodzie
+  albo w całym programie, **przestoje potoku** według przyczyny i **wywołania bibliotek** z Twojego kodu.
+- **Funkcja obok siebie**: A i B wyrównane po liniach C (tryby C, C + asm, asm). Dla funkcji wstawionej w B pokazuje
+  instrukcje z jej linii w funkcjach, w które trafiła.
+- Opcje kompilacji: różnice opcji zapisanych przez GCC w informacjach debug (clang ich nie zapisuje).
+
+**Pomiar czy szacunek.** Cykle, iteracje i wykonania są zmierzone tylko wtedy, gdy oba pliki mają profil z emulatora
+(build z Porównania albo ELF z harnessem po „profiluj”). Gdy profil ma jeden plik albo żaden, wszystkie cykle są
+szacunkiem statycznym obu plików (jedno wywołanie każdej funkcji, iteracje z kodu albo z rozmiaru N); rozwinięcie
+jest wtedy rozpoznawane z samego kodu. Gdy oba pliki mają ten sam benchmark (`CL_BENCH_BEGIN`…`CL_BENCH_END`),
+porównanie liczy cykle, iteracje i wykonania **w pomiarze benchmarku**, tak jak tabela Porównania; opis nad wynikami
+mówi, który pomiar.
+Bez wspólnego benchmarku profil obejmuje cały przebieg (testy, rozgrzewka i benchmarki), a iteracje pętli w funkcji
+wstawionej liczą się ze wszystkich wywołań. Przy szacunku nagłówek funkcji w widoku obok siebie ma te same
+oznaczenia co zakładka ELF („rekurencja”, „zależne od danych”, „górna granica”): tam różnica cykli jest mniej pewna.
+
+**Kiedy porównanie jest niemiarodajne.** Nad wynikami pojawia się ostrzeżenie, gdy:
+
+- pliki są na różne rdzenie (różnice w cyklach wynikają wtedy głównie z rdzenia; na Cortex-M0 inny jest też zestaw
+  instrukcji);
+- pliki pochodzą z różnych przebiegów, więc nie wiadomo, czy dostały te same dane wejściowe;
+- pętla wykonała się inną liczbę razy, choć nie jest rozwinięta (inne dane, inny warunek albo inny kod);
+- kod źródłowy A i B jest różny (np. warianty A i B z zakładki Kod): wtedy pętle w zmienionych plikach są dopasowane
+  po kolejności, a nie po liniach C;
+- brakuje informacji o liniach (build bez `-g`), kompilatory są różne albo różni się ABI liczb zmiennoprzecinkowych.
+
 ## Zakładki Instrukcje i Nauka
 
 **Instrukcje**: opis instrukcji Thumb/Thumb-2, DSP, FPU i FPv5 prostym językiem, z odpowiednikiem w C, przykładem,
@@ -265,6 +424,7 @@ oznaczone jako niedostępne na M0/M0+.
 
 ## Zakładka Ustawienia
 
-Kompilatory, parametry modeli rdzeni (z oznaczeniem źródła każdej wartości domyślnej) i model pamięci:
+Kompilatory, parametry modeli rdzeni (z oznaczeniem źródła każdej wartości domyślnej, w grupach: zegar, skoki,
+pamięć i magistrala, mnożenie/dzielenie/ALU, FPU, Helium, przerwania) i model pamięci:
 idealna, flash z wait-state'ami i akceleratorem ART, cache I/D (M7) albo TCM. Zmiana modelu przelicza wyniki
 bez ponownej kompilacji. Opis modeli: [timing-model.md](timing-model.md).

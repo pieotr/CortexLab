@@ -40,6 +40,64 @@
     return e._A;
   }
   const costOf = (Aa, x) => (Aa.dynamic ? x.dyn : x.est);
+  /** Iterations of a loop in the static estimate: from the code, for the assumed size N, or unknown (counted once). */
+  const tripsTxt = (L) => {
+    const t = L.trips;
+    if (!t) return '';
+    if (t.kind === 'unknown') {
+      if (t.capped)
+        return `trzecia zagnieżdżona pętla zależna od rozmiaru: w szacunku 1 (dla rozmiaru ${S.elfOpt.iters} byłoby ${U.fmt(t.capped)} na każde wejście, razem z pętlami wyżej to tylko górna granica)`;
+      return t.max
+        ? `zależne od danych, górna granica ${U.fmt(t.max)}; w szacunku 1`
+        : 'zależne od danych, w szacunku 1';
+    }
+    return `${U.fmt(t.n)} iteracji ${t.kind === 'const' ? 'z kodu' : `dla rozmiaru ${S.elfOpt.iters}`} (szacunek)`;
+  };
+  /** What the static estimate of a function could not count exactly: the tooltip text and short tags. */
+  const estNotes = (f) => {
+    const txt = [],
+      tags = [];
+    if (f.recursive) {
+      txt.push(
+        f.recFollowed
+          ? 'rekurencja: w tym szacunku wywołanie rekurencyjne liczone raz; tam, gdzie argumenty są znane (np. stała z wywołującego), wywołania są śledzone do końca' +
+              (f.recCut ? ', najwyżej 64 poziomy, dalej liczone raz' : '')
+          : 'rekurencja: wywołanie rekurencyjne liczone raz (liczba wywołań zależy od argumentów)',
+      );
+      tags.push([
+        'rekurencja',
+        'Funkcja wywołuje samą siebie (wprost albo przez inne funkcje). ' + txt[txt.length - 1] + '.',
+      ]);
+    }
+    const loops = f.loops || [];
+    const data = loops.filter((L) => L.trips && L.trips.kind === 'unknown' && !L.trips.capped).length;
+    const capped = loops.filter((L) => L.trips && L.trips.capped).length;
+    const upper = loops.filter((L) => L.trips && L.trips.max).length;
+    if (data || f.inclUnknown) {
+      txt.push(
+        data
+          ? 'pętle zależne od danych liczone raz' +
+              (upper ? ` (${upper === 1 ? 'jedna ma' : 'niektóre mają'} górną granicę z licznika)` : '')
+          : 'w wołanych funkcjach pętle zależne od danych liczone raz',
+      );
+      tags.push([
+        'zależne od danych',
+        'Liczba iteracji niektórych pętli zależy od wartości danych (szukanie, warunek na wyniku obliczeń, argument wyliczony w pętli wywołującego). W szacunku każda taka pętla przechodzi raz: rzeczywisty koszt może być wyższy.',
+      ]);
+    }
+    if (capped || f.inclCapped) {
+      txt.push(
+        (capped ? '' : 'w wołanych funkcjach ') +
+          'pętle zagnieżdżone w dwóch innych zależnych od rozmiaru liczone raz (górna granica N³ byłaby nierealna)',
+      );
+      tags.push([
+        'górna granica',
+        `Trzy (lub więcej) zagnieżdżone pętle, których liczby iteracji wynikają z nieznanych rozmiarów: rozmiar ${S.elfOpt.iters} dla każdej dałby ${S.elfOpt.iters}³ przebiegów i więcej. Szacunek liczy dwie zewnętrzne, a głębsze raz.`,
+      ]);
+    }
+    if (f.inclIndirect) txt.push('bez wywołań przez wskaźnik');
+    return { txt, tags };
+  };
   const catOf = (id) => EA.CAT[id] || EA.CAT.unk;
   const catTag = (id) => `<span class="ctag" style="--cc:${catOf(id).color}">${esc(catOf(id).label)}</span>`;
   const short = (p) => (p ? EA.normPath(p).split('/').slice(-2).join('/') : '');
@@ -79,18 +137,31 @@
     const E = S.elfs;
     const ei = Math.min(S.ea || 0, Math.max(0, E.length - 1));
     S.ea = ei;
+    const ED = E.length > 1 ? CL.ElfDiff : null; // porównanie dwóch plików (elfdiff.js)
+    const diffOn = !!(ED && ED.active());
+    // buildy ostatniego porównania: otwarcie bez szukania linku „ELF” w tabeli Porównania
+    const resKeys = S.results ? CL.ViewsHelpers.keysOk().filter((k) => M(k).b.bytes) : [];
+    const cur = E[ei] && E[ei].stamp === (S.results && S.results.stamp) ? E[ei].fromKey : '';
+    const resPick = resKeys.length
+      ? `<div class="row"><label class="fld" data-tip="Build z ostatniego uruchomienia „Kompiluj i porównaj”: cykle z emulatora, źródła z edytora.">Build z porównania <select id="elfRes"><option value="">— wybierz —</option>${resKeys.map((k) => `<option value="${esc(k)}"${k === cur ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div>`
+      : '';
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>Analiza ELF: kod, rozmiar i cykle</h1><p class="lede">Przeciągnij pliki .elf (np. Debug i Release z CubeIDE) razem ze źródłami albo wskaż folder projektu. Rozdzielę funkcje na Twój kod, HAL i biblioteki, pokażę, co zajmuje najwięcej miejsca i cykli, które linie C kosztują najwięcej, i co można poprawić. Build z zakładki Porównanie otworzysz tu przyciskiem „ELF”: wtedy cykle pochodzą z emulatora, a nie z szacunku.</p></div></div>
+    <div class="head2"><div><h1>Analiza ELF: kod, rozmiar i cykle</h1><p class="lede">Przeciągnij pliki .elf (np. Debug i Release z CubeIDE) razem ze źródłami albo wskaż folder projektu. Rozdzielę funkcje na Twój kod, HAL i biblioteki, pokażę, co zajmuje najwięcej miejsca i cykli, które linie C kosztują najwięcej, i co można poprawić. ${resKeys.length ? 'Build z ostatniego porównania wybierzesz z listy obok' : 'Build z zakładki Porównanie otworzysz tu przyciskiem „ELF”'}: wtedy cykle pochodzą z emulatora, a nie z szacunku.</p></div>${resPick}</div>
     <div class="row elfin"><label class="drop grow" id="drop"><input type="file" id="elfIn" multiple><b>Upuść pliki .elf i źródła .c/.h</b> albo kliknij, żeby wybrać</label>
       <div class="srcbox"><label class="btn" for="srcDir">Wskaż folder ze źródłami</label><input type="file" id="srcDir" webkitdirectory multiple hidden>
       <small class="muted">${S.elfSrc.size ? `${S.elfSrc.size} plików źródłowych` : 'Źródła są potrzebne tylko do widoku C'}${R.helper.online ? '. Helper doczyta pliki z dysku sam.' : '.'}</small></div></div>
     ${E.length ? filesPanel(E, ei) : ''}
+    ${ED ? ED.bar(E, ei) : ''}
     <div id="elfMain"></div>
-    ${E.length > 1 ? `<div class="panel"><h2>Funkcje: różnice rozmiaru między plikami</h2><p class="sub">Najpierw funkcje, które zmieniły się najbardziej.</p><div class="scroll tall" id="elfF"></div></div>` : ''}
+    ${E.length > 1 && !diffOn ? `<div class="panel"><h2>Funkcje: różnice rozmiaru między plikami</h2><p class="sub">Najpierw funkcje, które zmieniły się najbardziej.</p><div class="scroll tall" id="elfF"></div></div>` : ''}
   </section>`;
     bindInput(el);
+    const rs = U.$('#elfRes', el);
+    if (rs) rs.onchange = () => rs.value && A.openElf(rs.value);
     if (!E.length) return;
     bindFiles(el, E);
+    if (ED) ED.bind(el, E, ei);
+    if (diffOn) return ED.render(U.$('#elfMain', el));
     if (E.length > 1) diffTable(U.$('#elfF', el), E);
     renderMain(U.$('#elfMain', el), E[ei]);
   };
@@ -261,11 +332,11 @@
     const nSug = Aa.suggestions.length;
     const cyc = Aa.dynamic
       ? `<div class="kpi"><span>Cykle (emulator)</span><b>${fmtK(Aa.totDyn)}</b><small>cały przebieg: benchmarki, testy i start</small></div>`
-      : `<div class="kpi"><span>Cykle</span><b>szacunek</b><small>bez uruchamiania: każda funkcja wywołana raz, pętla ${S.elfOpt.iters} iteracji</small></div>`;
+      : `<div class="kpi"><span>Cykle</span><b>szacunek</b><small>bez uruchamiania: 1 wywołanie funkcji; iteracje z kodu, rozmiar danych ${S.elfOpt.iters}</small></div>`;
     host.innerHTML = `<div class="panel">
       <div class="row between"><h2>${esc(e.name)}</h2>
       <div class="row"><label class="fld">Model rdzenia <select id="eaCore"><option value="">auto: ${esc(CL.Timing.CORES[auto].name)}</option>${coreOpts}</select></label>
-      ${Aa.dynamic ? '' : `<label class="fld" data-tip="Szacunek statyczny: ile razy zakładam, że wykonuje się każda pętla (pętla w pętli: kwadrat).">Pętle <select id="eaIt">${[4, 16, 64, 256].map((n) => `<option${n === S.elfOpt.iters ? ' selected' : ''}>${n}</option>`).join('')}</select></label>`}</div></div>
+      ${Aa.dynamic ? '' : `<label class="fld" data-tip="Szacunek statyczny: rozmiar danych (argument, wartość wczytana przed pętlą), od którego zależy liczba iteracji pętli. Pętle o stałej liczbie iteracji liczę z kodu, a pętle zależne od samych danych (wyszukiwanie, normalizacja) raz.">Rozmiar danych <select id="eaIt">${[4, 16, 64, 256].map((n) => `<option${n === S.elfOpt.iters ? ' selected' : ''}>${n}</option>`).join('')}</select></label>`}</div></div>
       ${coreNote(e, det, Aa)}
       <div class="kpis">
         <div class="kpi"><span>Twój kod</span><b>${U.fmtB(user.size)}</b><small>${U.pct(user.size, Aa.text)} kodu funkcji · ${user.n} funkcji</small></div>
@@ -279,7 +350,7 @@
     </div>
     <div class="grid2">
       <div class="panel"><h2>Największe funkcje</h2><p class="sub">Bajty kodu. Kolor to kategoria.</p><div id="eaBig"></div><div class="more" id="eaBigMore"></div></div>
-      <div class="panel"><h2>${Aa.dynamic ? 'Najwięcej cykli' : 'Najdroższe funkcje (szacunek)'}</h2><p class="sub">${Aa.dynamic ? 'Cykle własne funkcji w całym przebiegu w emulatorze.' : `Cykle jednego wywołania; pętle po ${S.elfOpt.iters} iteracji. Ranking orientacyjny: bez uruchomienia nie wiadomo, jak często funkcja jest wywoływana.`}</p>${Aa.dynamic ? '' : `<label class="ck"><input type="checkbox" id="eaAll"${S.elfOpt.staticAll ? ' checked' : ''}> także biblioteki, HAL i RTOS (tu i w gorących miejscach)</label>`}<div id="eaCyc"></div><div class="more" id="eaCycMore"></div></div>
+      <div class="panel"><h2>${Aa.dynamic ? 'Najwięcej cykli' : 'Najdroższe funkcje (szacunek)'}</h2><p class="sub">${Aa.dynamic ? 'Cykle własne funkcji w całym przebiegu w emulatorze.' : `Szacunek statyczny jednego wywołania: cykle własne funkcji, bez wołanych; iteracje pętli z kodu, a zależne od rozmiaru danych dla rozmiaru ${S.elfOpt.iters}. Ranking orientacyjny: bez uruchomienia nie wiadomo, jak często funkcja jest wywoływana.`}</p>${Aa.dynamic ? '' : `<label class="ck"><input type="checkbox" id="eaAll"${S.elfOpt.staticAll ? ' checked' : ''}> także biblioteki, HAL i RTOS (tu i w gorących miejscach)</label>`}<div id="eaCyc"></div><div class="more" id="eaCycMore"></div></div>
     </div>
     <div class="panel"><h2>Gorące miejsca</h2><p class="sub">${Aa.dynamic ? 'Linie C: cykle własne linii. Pętle: razem z funkcjami, które wywołują (np. programowym double).' : 'Linie C i pętle o największym szacowanym koszcie. Pętle zagnieżdżone ważą więcej.'} Kliknij, żeby zobaczyć kod.</p>
       <div class="grid2 flat"><div><h3>Linie C</h3><div id="eaLines"></div></div><div><h3>Pętle</h3><div id="eaLoops"></div></div></div></div>
@@ -307,9 +378,10 @@
           A.render();
         }),
     );
-    const pick = (name, line) => {
+    const pick = (name, line, hl) => {
       S.eaFn = name;
       S.eaLine = line || 0;
+      S.eaHl = hl && hl.length ? new Set(hl) : null;
       renderFn(U.$('#eaFnPanel', host), e, Aa);
       U.$('#eaFnPanel', host).scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
@@ -367,6 +439,7 @@
         Aa.fns.filter((f) => f.cat === 'user').sort((a, b) => costOf(Aa, b) - costOf(Aa, a))[0] || big[0] || Aa.fns[0];
       S.eaFn = first ? first.name : null;
       S.eaLine = 0;
+      S.eaHl = null;
     }
     renderFn(U.$('#eaFnPanel', host), e, Aa);
   }
@@ -482,7 +555,7 @@
       ? `<div class="hotl">${loops
           .map(({ L, c }) => {
             const rs = Object.entries((Aa.dynamic && L.why) || L.reasons || {}).sort((a, b) => b[1] - a[1]);
-            return `<button class="hl" data-fn="${esc(L.fn.name)}" data-line="${L.line ? L.line.line : 0}" data-tip="${esc(`<b>${esc(L.fn.name)}</b> @0x${(L.addr >>> 0).toString(16)}<br>${L.ins.length} instrukcji${L.perIter ? ', ' + U.fmt(L.perIter, 1) + ' cykli/iterację (model)' : ''}${L.iters ? '<br>' + U.fmt(L.iters) + ' iteracji w przebiegu' : ''}${Aa.dynamic && L.incl > L.dyn + 0.5 ? '<br>z wywołanymi funkcjami: ' + U.fmt(L.incl) + ' cykli' : ''}`)}"><span class="hp">↺ ${esc(L.line ? EA.baseFile(L.line.file) + ':' + L.line.line : '0x' + (L.addr >>> 0).toString(16))}</span><span class="hcode"><code>${esc(L.fn.name)}</code> ${L.perIter ? `<small>${U.fmt(L.perIter, 1)} cyk./iter.</small>` : ''} ${rs
+            return `<button class="hl" data-fn="${esc(L.fn.name)}" data-line="${L.line ? L.line.line : 0}" data-tip="${esc(`<b>${esc(L.fn.name)}</b> @0x${(L.addr >>> 0).toString(16)}<br>${L.ins.length} instrukcji${L.perIter ? ', ' + U.fmt(L.perIter, 1) + ' cykli/iterację (model)' : ''}${L.iters ? '<br>' + U.fmt(L.iters) + ' iteracji w przebiegu' : !Aa.dynamic && L.trips ? '<br>' + tripsTxt(L) : ''}${Aa.dynamic && L.incl > L.dyn + 0.5 ? '<br>z wywołanymi funkcjami: ' + U.fmt(L.incl) + ' cykli' : ''}`)}"><span class="hp">↺ ${esc(L.line ? EA.baseFile(L.line.file) + ':' + L.line.line : '0x' + (L.addr >>> 0).toString(16))}</span><span class="hcode"><code>${esc(L.fn.name)}</code> ${L.perIter ? `<small>${U.fmt(L.perIter, 1)} cyk./iter.</small>` : ''} ${rs
               .slice(0, 2)
               .map(
                 ([k]) =>
@@ -507,15 +580,32 @@
     const e = S.elfs[S.ea];
     host.innerHTML = L.map((s, i) => {
       const txt = s.path && s.line ? (srcText(e, s.path) || '').split('\n')[s.line - 1] : '';
-      return `<article class="sg ${cls[s.impact] || ''}"><header><span class="imp">wpływ: ${esc(s.impact)} · ${esc(s.kind)}</span><h3>${esc(s.title)}</h3>${s.fn ? `<button class="lnk loc" data-sg="${i}">${esc(s.path ? EA.baseFile(s.path) + ':' + s.line : s.fn)}</button>` : ''}</header><div class="why">${s.why}</div>${txt ? `<pre class="sgsrc">${CL.highlightC(txt.trim())}</pre>` : ''}</article>`;
+      const loc = s.path && s.line ? EA.baseFile(s.path) + ':' + s.line : s.fn;
+      return `<article class="sg ${cls[s.impact] || ''}"><header><span class="imp">wpływ: ${esc(s.impact)} · ${esc(s.kind)}</span><h3>${esc(s.title)}</h3>${s.fn ? `<button class="lnk loc" data-sg="${i}" title="Pokaż w funkcji ${esc(s.fn)}">${esc(loc)}</button>` : ''}</header><div class="why">${s.why}</div>${txt ? `<pre class="sgsrc">${CL.highlightC(txt.trim())}</pre>` : ''}${sugAsm(s, i)}</article>`;
     }).join('');
     U.$$('[data-sg]', host).forEach(
       (b) =>
         (b.onclick = () => {
           const s = L[+b.dataset.sg];
-          pick(s.fn, s.line);
+          pick(
+            s.fn,
+            s.line,
+            (s.asm || []).filter((r) => r.hl).map((r) => r.addr),
+          );
         }),
     );
+  }
+  /** Instructions a suggestion is about: address, text with the stack operand marked, C line, note, executions. */
+  function sugAsm(s, i) {
+    if (!s.asm || !s.asm.length) return '';
+    const MAX = 12;
+    const rows = s.asm.slice(0, MAX).map((r) => {
+      let t = esc(r.text);
+      if (r.hl && s.rule === 'loop-stack') t = t.replace(/\[(sp|r7)(, #-?\w+)?\]/, (m) => `<mark>${m}</mark>`);
+      return `<div class="sgi${r.hl ? ' hl' : ''}"><span class="ha">${(r.addr >>> 0).toString(16)}</span><span class="hi">${t}</span><span class="hs">${esc(r.src)}</span><span class="hnote">${esc(r.note)}${r.n ? ` · ${U.fmt(r.n)}×` : ''}</span></div>`;
+    });
+    const more = s.asm.length > MAX ? `<div class="sgi more">… i ${s.asm.length - MAX} więcej</div>` : '';
+    return `<details class="sgasm"${i < 3 ? ' open' : ''}><summary>Instrukcje (${s.asm.length})</summary><div class="sgrows">${rows.join('')}${more}</div></details>`;
   }
 
   // =================================================================== funkcja: C, C + asm, asm
@@ -565,6 +655,7 @@
     ).join('');
     const scope = f.path ? 'plik ' + EA.baseFile(f.path) : f.objFile ? 'plik ' + f.objFile : 'funkcję';
     const tot = Aa.dynamic ? Aa.totDyn : 0;
+    const notes = estNotes(f);
     const lineless = !byLine.size || [...byLine.values()].every((r) => !r.path);
     host.innerHTML = `<div class="row between"><h2>Funkcja <code>${esc(f.name)}</code></h2>
       <div class="row fnpick"><label class="fld">Kategoria <select id="fnCatF">${catF}</select></label>
@@ -584,7 +675,7 @@
         <details class="catfix"><summary>zmień</summary><label class="fld inl">Przenieś ${esc(scope)} do <select id="fnCat">${catSel}</select></label></details>
         <span>${f.path ? `<code>${esc(short(f.path))}:${f.line}</code>` : f.objFile ? `<code>${esc(f.objFile)}</code>${f.objGuess ? ' <span class="muted" data-tip="Funkcja globalna bez informacji debug: plik ustalony z położenia w pamięci (linker układa funkcje plikami).">(z położenia)</span>' : ''}` : '<span class="muted">bez informacji debug</span>'}</span>
         <span>${U.fmt(f.size)} B · ${f.nIns} instrukcji</span>
-        <span>${Aa.dynamic ? `${U.fmt(f.dyn)} cykli${tot ? ' (' + U.pct(f.dyn, tot) + ')' : ''}` : `szacunek ${fmtK(f.est)} cykli na wywołanie`}</span>
+        <span>${Aa.dynamic ? `${U.fmt(f.dyn)} cykli w całym programie${tot ? ' (' + U.pct(f.dyn, tot) + ')' : ''}` : `<span data-tip="${esc(`Szacunek statyczny jednego wywołania, bez uruchamiania. Z wołanymi funkcjami: ${fmtK(f.estIncl != null ? f.estIncl : f.est)} cykli${notes.txt.length ? '; ' + notes.txt.join('; ') : ''}.`)}">szacunek ${fmtK(f.est)} cykli na wywołanie${f.estIncl > f.est + 0.5 ? `, z wołanymi ${fmtK(f.estIncl)}` : ''}</span>`}</span>${Aa.dynamic ? '' : notes.tags.map(([t, tip]) => `<span class="tag" style="--tc:var(--warn)" data-tip="${esc(tip)}">${esc(t)}</span>`).join('')}
         ${f.opt ? `<span class="tag"${f.opt === 'O0' ? ' style="--tc:var(--bad)"' : ''}>-${esc(f.opt)}</span>` : ''}${f.comp ? `<span class="muted">${esc(f.comp)}</span>` : ''}
         ${f.vec ? `<span class="tag" style="--tc:var(--warn)" data-tip="Instrukcje wektorowe Helium (MVE): model rdzenia ich nie zna i liczy po 1 cyklu.">Helium: ${f.vec} instr. poza modelem</span>` : ''}${f.unknown ? `<span class="tag" style="--tc:var(--warn)" data-tip="Instrukcje, których dekoder nie zna: w asemblerze jako .inst, w szacunku po 1 cyklu.">${f.unknown} nieznanych instr.</span>` : ''}</div>
       ${
@@ -635,6 +726,7 @@
     const open = (name) => {
       S.eaFn = name;
       S.eaLine = 0;
+      S.eaHl = null;
       renderFn(host, e, Aa);
     };
     sel.onchange = (ev) => open(ev.target.value);
@@ -675,6 +767,7 @@
           if (!Aa.fns.some((x) => x.name === b.dataset.goFn)) return;
           S.eaFn = b.dataset.goFn;
           S.eaLine = 0;
+          S.eaHl = null;
           renderFn(host, e, Aa);
         }),
     );
@@ -705,10 +798,15 @@
     });
     if (S.eaLine) {
       const row = U.$(`.srow[data-line="${S.eaLine}"]`, host);
-      if (row) {
-        row.classList.add('focus');
+      if (row) row.classList.add('focus');
+      // from a suggestion: scroll to its first instruction, else to the line
+      const to = U.$('.hrow.sghl', host) || row;
+      if (to) {
         const box = U.$('#fnBody', host);
-        box.scrollTop = Math.max(0, row.offsetTop - box.offsetTop - 60);
+        box.scrollTop = Math.max(
+          0,
+          box.scrollTop + to.getBoundingClientRect().top - box.getBoundingClientRect().top - 60,
+        );
       }
     }
   }
@@ -781,7 +879,9 @@
     const has = r && r.ins.length;
     const loop = has && r.ins.some((x) => loopAt.has(x.ins.addr));
     const asm = has ? asmRows(r.ins, f, Aa, loopAt, true) : '';
-    return `<div class="srow${has ? '' : ' cold'}${loop ? ' loop' : ''}"${has ? ` data-toggle="1" title="Kliknij, żeby ${withAsm ? 'zwinąć' : 'rozwinąć'} asembler"` : ''} data-line="${ln}"><span class="sn">${esc(label || String(ln))}</span><span class="st">${code ? CL.highlightC(code) : ''}</span><span class="sbt">${has ? r.bytes : ''}</span>${has ? costCell(r.cost, maxC, fnCost, Aa, r.why) : '<span class="sb"></span><span class="sc"></span><span class="sp"></span>'}</div>${has ? `<div class="sasm"${withAsm ? '' : ' hidden'}>${asm}</div>` : ''}`;
+    // instructions picked from a suggestion stay visible even when the asm of the line is folded
+    const open = withAsm || (has && S.eaHl && r.ins.some((x) => S.eaHl.has(x.ins.addr)));
+    return `<div class="srow${has ? '' : ' cold'}${loop ? ' loop' : ''}"${has ? ` data-toggle="1" title="Kliknij, żeby ${open ? 'zwinąć' : 'rozwinąć'} asembler"` : ''} data-line="${ln}"><span class="sn">${esc(label || String(ln))}</span><span class="st">${code ? CL.highlightC(code) : ''}</span><span class="sbt">${has ? r.bytes : ''}</span>${has ? costCell(r.cost, maxC, fnCost, Aa, r.why) : '<span class="sb"></span><span class="sc"></span><span class="sp"></span>'}</div>${has ? `<div class="sasm"${open ? '' : ' hidden'}>${asm}</div>` : ''}`;
   }
 
   function asmRows(items, f, Aa, loopAt, nested) {
@@ -792,7 +892,7 @@
         const whys = st ? Object.entries(st.why).sort((a, b) => b[1] - a[1]) : [];
         const tip = `<b>${esc(CL.Thumb.insText(ins))}</b><br>${Aa.dynamic ? `wykonań: ${U.fmt(st ? st.n : 0)}, cykli: ${U.fmt(c)}${whys.length ? '<br>przestoje: ' + whys.map(([k, v]) => esc(P.REASON_PL[k] || k) + ' ' + U.fmt(v)).join(', ') : ''}` : `${U.fmt(f.cost[i], 1)} cykli na wykonanie, waga w szacunku ${fmtK(c)}`}`;
         const call = (ins.br === 'bl' || ins.br === 'b') && ins.target >= 0 && Aa.byAddr.get(ins.target);
-        return `<div class="hrow${Aa.dynamic && !(st && st.n) ? ' cold' : ''}${loopAt.has(ins.addr) ? ' loop' : ''}" data-tip="${esc(tip)}"><span class="ha">${(ins.addr >>> 0).toString(16)}</span><span class="hi">${esc(CL.Thumb.insText(ins))}${call ? ` <span class="muted">→ ${esc(call.name)}</span>` : ''}</span><span class="hn">${Aa.dynamic && st && st.n ? U.fmt(st.n) + '×' : ''}</span><span class="hb"><i style="width:${((100 * c) / max).toFixed(1)}%"></i>${whys.length ? `<i class="hs" style="width:${((100 * (st.stall + st.br)) / max).toFixed(1)}%;background:${P.REASON_COL[whys[0][0]] || 'var(--s8)'}"></i>` : ''}</span><span class="hc">${c ? (Aa.dynamic ? U.fmt(c) : U.fmt(c, c < 10 ? 1 : 0)) : ''}</span></div>`;
+        return `<div class="hrow${Aa.dynamic && !(st && st.n) ? ' cold' : ''}${loopAt.has(ins.addr) ? ' loop' : ''}${S.eaHl && S.eaHl.has(ins.addr) ? ' sghl' : ''}" data-addr="${(ins.addr >>> 0).toString(16)}" data-tip="${esc(tip)}"><span class="ha">${(ins.addr >>> 0).toString(16)}</span><span class="hi">${esc(CL.Thumb.insText(ins))}${call ? ` <span class="muted">→ ${esc(call.name)}</span>` : ''}</span><span class="hn">${Aa.dynamic && st && st.n ? U.fmt(st.n) + '×' : ''}</span><span class="hb"><i style="width:${((100 * c) / max).toFixed(1)}%"></i>${whys.length ? `<i class="hs" style="width:${((100 * (st.stall + st.br)) / max).toFixed(1)}%;background:${P.REASON_COL[whys[0][0]] || 'var(--s8)'}"></i>` : ''}</span><span class="hc">${c ? (Aa.dynamic ? U.fmt(c) : U.fmt(c, c < 10 ? 1 : 0)) : ''}</span></div>`;
       })
       .join('')}</div>`;
   }
@@ -802,7 +902,7 @@
     return `<h3 class="mt">Pętle w funkcji (${f.loops.length})</h3><p class="sub">Model potoku dla 4 kolejnych iteracji: skok wstecz wykonany, pozostałe skoki nie. Rozwiń, żeby zobaczyć diagram.</p>${f.loops
       .map((L, i) => {
         const rs = Object.entries(L.reasons || {});
-        return `<details class="loopres"><summary><b>Pętla @0x${(L.addr >>> 0).toString(16)}</b>${L.line ? ` · ${esc(EA.baseFile(L.line.file))}:${L.line.line}` : ''}: ${L.ins.length} instr.${L.perIter ? `, <b>${U.fmt(L.perIter, 1)} cykli/iterację</b>` : ''}${L.iters ? `, ${U.fmt(L.iters)} iteracji w przebiegu` : ''}${L.depth > 1 ? `, zagnieżdżenie ${L.depth}` : ''} ${rs
+        return `<details class="loopres"><summary><b>Pętla @0x${(L.addr >>> 0).toString(16)}</b>${L.line ? ` · ${esc(EA.baseFile(L.line.file))}:${L.line.line}` : ''}: ${L.ins.length} instr.${L.perIter ? `, <b>${U.fmt(L.perIter, 1)} cykli/iterację</b>` : ''}${L.iters ? `, ${U.fmt(L.iters)} iteracji w przebiegu` : !Aa.dynamic && L.trips ? `, ${tripsTxt(L)}` : ''}${L.depth > 1 ? `, zagnieżdżenie ${L.depth}` : ''} ${rs
           .map(
             ([k, v]) =>
               `<span class="tag" style="--tc:${P.REASON_COL[k] || 'var(--s7)'}">${esc(P.REASON_PL[k] || k)} ${U.fmt(v / 4, 1)}/iter</span>`,
@@ -819,8 +919,16 @@
   // =================================================================== z zakładki Porównanie
   /** Opens a build from the comparison in the ELF tab, with the emulator profile and the variant's sources. */
   A.openElf = (key) => {
+    const i = entryFor(key);
+    if (i < 0) return;
+    S.ea = i;
+    S.eaFn = null;
+    A.setTab('elf');
+  };
+  /** Index of the ELF tab entry for a build of the last comparison (added when missing), -1 without the ELF. */
+  function entryFor(key) {
     const m = M(key);
-    if (!m || !m.b.bytes) return;
+    if (!m || !m.b.bytes) return -1;
     const name = `${m.v.id} · ${m.c.label}`;
     let i = S.elfs.findIndex((e) => e.fromKey === key && e.stamp === S.results.stamp);
     if (i < 0) {
@@ -839,11 +947,13 @@
         src,
         fromKey: key,
         stamp: S.results.stamp,
+        variant: m.v.id,
+        cfg: m.c.label,
       });
       i = S.elfs.length - 1;
     }
-    S.ea = i;
-    S.eaFn = null;
-    A.setTab('elf');
-  };
+    return i;
+  }
+  // dla porównania dwóch plików (elfdiff.js)
+  CL.ElfView = { analysisOf, srcText, fetchSrc, entryCore, entryFor };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

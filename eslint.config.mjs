@@ -44,6 +44,8 @@ const browser = Object.fromEntries(
     'queueMicrotask',
     'AbortController',
     'crypto',
+    'Worker',
+    'self',
   ].map((name) => [name, 'readonly']),
 );
 const node = Object.fromEntries(

@@ -3,6 +3,137 @@
 Format według [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracja według
 [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [2.4.0] - 2026-12-10
+
+Pomiar liczy tylko mierzoną funkcję, model cykli i dekoder są sprawdzone z dokumentacją Arm, pomiarami i QEMU,
+testy konfigurują się same z typów funkcji, a Potok pokazuje dowolną funkcję (także CMSIS-DSP i kod wstawiony
+przez LTO) z kodem C obok asemblera.
+
+### Dodane
+
+- Porównanie dwóch ELF-ów („Co się zmieniło?”, zakładka ELF i przycisk „różnice” w Porównaniu): podsumowanie od
+  największego wpływu (rozwinięcie i wektoryzacja pętli, wstawienie funkcji, nowe wywołania programowego float,
+  stos, rozmiar), różnice opcji kompilatora z DWARF, tabele funkcji, pętli, instrukcji i przestojów oraz widok
+  funkcji obok siebie wyrównany po liniach C.
+- Potok: wybór, co analizować — cały pomiar, dowolna funkcja wykonana w pomiarze (także CMSIS-DSP) z wyborem
+  n-tego wywołania albo kod wstawiony przez LTO; ślad całego pomiaru bez limitu 4000 instrukcji; zwijanie
+  powtarzających się iteracji pętli i wywołań bibliotek (cykle na iterację min/śr./maks.); kolumna „kod C”;
+  nawigacja (pętla, wywołanie, najdroższe miejsce); dwuklik w tabeli kosztu przewija diagram do instrukcji.
+- Konfigurator „Co mierzymy” od nowa: propozycja z typów funkcji (wejścia, wyjścia, rozmiary, enum, struktury),
+  zakres i rodzaj danych dla każdego wejścia, kilka zestawów danych (Twoje, losowe, skrajne), „obserwuj” i osobna
+  tolerancja dla każdego wyjścia (dokładnie, bezwzględna, względna, ULP), funkcja referencyjna w C, błędy
+  konfiguracji pokazywane przy polu przed kompilacją. Lista funkcji odświeża się przy otwarciu.
+- Typy w generowanych plikach: `#include`, `typedef`, `enum`, `struct`, `union` i `#define` z Twoich plików trafiają
+  do `cl_user.h`; funkcje z argumentami lub wynikiem typu enum i struktura dają się testować i mierzyć.
+- Zestaw kalibracyjny (`tests/calib`, `docs/calibration.md`): mikrobenchmarki mierzone licznikiem cykli
+  w emulatorze i na płytce STM32, z wynikami oczekiwanymi według modelu.
+- Kalibracja na płytce jednym poleceniem: `python3 tests/calib/board.py` rozpoznaje układ przez ST-LINK
+  (STM32_Programmer_CLI albo GDB), wgrywa program bez CubeIDE (`tests/calib/board`: M0, M0+, M3, M4 z FPU i bez,
+  M33, M7; GCC albo clang), ustawia 0 wait-state'ów według rodziny STM32 (H5 i H7: najpierw niższy zegar), mierzy
+  przebieg zwykły i z ACTLR.DISOOFP / DISFOLD po 5 razy, zapisuje przyczynę HardFault, porównuje wyniki z modelem,
+  proponuje parametry do `--set` i zapisuje raport JSON + Markdown do odesłania. `--simulate` przechodzi całą
+  ścieżkę w emulatorze.
+- Nowe przypadki kalibracji: cień VFMA dla 1–4 instrukcji całkowitych, VSTR wyniku VFMA/VADD po 0–2 instrukcjach,
+  VCMP + VMRS z użyciem flag, pary M33 do dual issue (ADD+ADD, ADD+LDR, LDR+LDR, ADD+STR, MOV+B, ADD+ADD.W),
+  LDR po LDR i skoki do 4n+2; wyniki oczekiwane także dla M7 i dla wariantów `fpOoo=0` i `itFold=0`.
+- Ustawienia modelu: kara skoku przez ALU i przez odczyt, wyrównanie celu skoku, nakładanie instrukcji całkowitych
+  na operacje FPU (ACTLR.DISOOFP).
+- Oznaczenia szacunku statycznego w zakładce ELF i w porównaniu ELF-ów: „rekurencja”, „zależne od danych” (pętla
+  liczona raz, z górną granicą z licznika, jeśli jest) i „górna granica” (trzecia zagnieżdżona pętla zależna od
+  rozmiaru liczona raz zamiast N³), z podpowiedzią, co szacunek pominął.
+- Przejścia między zakładkami: z Kodu do Potoku i ELF najszybszego buildu, z Porównania do tabeli buildów, lista
+  „Build z porównania” w zakładce ELF. Zakładki obsługiwane z klawiatury (strzałki, Home/End).
+- Przeciążenie przerwaniami pokazywane jako wynik, nie błąd buildu: osobny panel i powiadomienie z przyczyną
+  („TIM2_IRQHandler trwa 469 cykli, a przerwanie przychodzi co 240 cykli”), lista przeciążonych buildów
+  w zakładce Przerwania i przejście do nich z Kodu i Porównania.
+- Legenda kolumny cykli w edytorze (co znaczy liczba, pasek i kolor) i podpowiedź z kosztem każdej linii.
+- CMSIS-DSP: spis treści, sekcje zwijane (katalog domyślnie zwinięty) i katalog funkcji w porcjach po 40
+  (strona 7300 → 1900 px).
+
+### Zmienione
+
+- Pomiar benchmarku obejmuje samo wywołanie funkcji (od pierwszej instrukcji do powrotu); BKPT harnessu i ramka
+  wywołania nie są liczone, a funkcja wstawiona przez LTO jest mierzona całym oknem. Potok, koszty linii
+  w edytorze, sugestie i porównanie ELF liczą z okna pomiaru, nie z całego programu (start, kopiowanie danych,
+  testy). Przy pomiarach różnych danych wynikiem jest mediana, a nie najszybszy przebieg.
+- Emulator wykonuje tylko instrukcje wybranego rdzenia: instrukcja spoza jego zestawu (np. SDIV na M0, Helium na
+  M4) zatrzymuje program z komunikatem.
+- CMSIS-DSP jest kompilowane z informacją debug, więc Potok i ELF pokazują linie C biblioteki.
+- Szacunek statyczny w zakładce ELF czyta liczbę iteracji z kodu i dolicza wołane funkcje: mediana błędu dla
+  typowych pętli 87% → 0%, 82% przypadków w ±10% (wcześniej M55 1,5×, pętle rozwinięte przez clang 4×, Helium 10×
+  za dużo).
+- Sugestie dopasowane do rdzenia i zmierzone: nie proponują przeróbek, które na danym rdzeniu spowalniają
+  (`SMLAD` na M0, ręczne MAC na M55, `restrict` przy typach, które nie mogą się aliasować).
+- Przykłady mają trzy zestawy danych, a „Ukryj wartości argumentów przed kompilatorem” jest domyślnie włączone
+  (przykład „lto” wyłącza, żeby pokazać efekt LTO).
+- Potok: oś czasu dopasowana do szerokości okna (strona 48 wierszy bez przewijania w poziomie, z wyborem „szczegółowa”),
+  ślad liczony w tle (Web Worker) z paskiem postępu — daleki fragment długiego śladu nie blokuje strony
+  (1,7 s → 0,06 s), tryb demo pokazuje linie C z CMSIS-DSP i runtime.
+- Układ: pasek zakładek mieści się przy 1440 px (grupy zakładek, także w trybie offline), „Kompiluj i porównaj”
+  zostaje w zasięgu wzroku, wyrównane pola i podpowiedzi w Przerwaniach, Optymalizatorze i Ustawieniach pamięci, stan
+  pusty w Testach mówi, co kliknąć, spójne nazwy wariantów.
+- Projekt i przykład: nagłówek zakładki Kod to zawsze nazwa projektu, pod nią pochodzenie kodu („przykład: …”,
+  „zmieniony”, „własny kod”). Nazwa nadana przez aplikację podąża za wczytanym przykładem, a wczytanie przykładu do
+  projektu ze zmienionym kodem albo z Twoją nazwą jest zawsze pytaniem (domyślnie nowy projekt nazwany od przykładu).
+  Zapisane projekty wczytują się bez zmian.
+- Powiadomienia: stos w prawym dolnym rogu (nad paskiem „Kompiluj i porównaj”), z przyciskiem zamknięcia; błędy
+  i ostrzeżenia zostają dłużej, najechanie wstrzymuje znikanie. Stopka to jedna linia z odsyłaczami do Nauki
+  i parametrów modelu.
+- Porównanie: tabela „Wszystkie buildy” zaraz pod wykresami; etykiety wykresu czas/rozmiar nie nachodzą na siebie ani
+  na punkty (bez miejsca: nazwa w podpowiedzi, punkt z obwódką); kolumna „rozgrzany” tylko przy powtórzeniach pomiaru.
+- Potok: jeden rząd liczb, gdy wybrany kod obejmuje prawie cały pomiar (np. funkcja wstawiona przez LTO). Testy: panel
+  szczegółów testu pojawia się po kliknięciu komórki. Ustawienia: parametry modelu w grupach (skoki, pamięć, FPU,
+  przerwania…). Nauka: kolumna „rdzeń” bez łamania.
+- Przeciążenie przerwaniami rozpoznawane po 20 000 kolejnych tail-chainach przerwań ze źródeł okresowych: przykład
+  „Przerwania” na M0 liczy się 0,55 s zamiast 4,4 s na build.
+
+### Poprawione
+
+- `calib_main.c` z `-DCALIB_DISOOFP=1` ustawiał bit 9 ACTLR także na Cortex-M7, gdzie bit jest zarezerwowany;
+  teraz tylko na M4 i M33 (według CPUID).
+- Model cykli M0/M0+: MRS/MSR i bariery 4 cykle na M0, 3 na M0+ (było 1), WFI 2; jednocyklowy port I/O M0+.
+- Model cykli M3/M4/M33: wykonany skok B/BL/BX LR kosztuje 2 cykle (było 3), skok przez ALU 3, przez odczyt
+  (LDR PC 5, POP {pc}, TBB 6); STREX, niewyrównane zapisy, ISB 3; długie mnożenie na M3 kończy się wcześniej według
+  własnych argumentów; VMOV rejestr rdzenia ↔ FPU 2 cykle. VFMA/VMLA na M4 potwierdzone jako niepotokowane
+  (3 cykle także dla niezależnych akumulatorów).
+- Model cykli M7: parowanie stałej z obrotem, łańcuch akumulatora MLA/SMLA, VFMA/VMLA.F64 (10/11 cykli zamiast 4),
+  LDM po operacji F64. M55: 13 poprawek według Software Optimization Guide (pamięć jednej pętli LE, POP z PC,
+  latencje przesunięć i STREX, nakładanie instrukcji skalarnych i wektorowych, porty zapisu, VABAV, gather bajtowy).
+- Dekoder (porównany z llvm-mc na 14 mln kodowań, 0 niewyjaśnionych różnic): adresy BF/BFCSEL, VMOV linii 8/16 bit
+  Helium, rejestry D16–D31 (nie ma ich w Cortex-M), TT i SG dekodowane jako inne instrukcje, tryby adresowania
+  PLD/PLI, maski MSR, opcje DMB/DSB, kodowania UNPREDICTABLE zatrzymują program jak w QEMU.
+- Wykonanie (sprawdzone różnicowo z QEMU, ok. 330 tys. przypadków): FPSCR.QC tylko z aktywnych linii, VQDMULL,
+  gather 64-bit, VMAXNM/VMINNM z NaN, FPSCR.FZ16 i AHP, konwersje F16, maska zapisu FPSCR, LTPSIZE w pętlach
+  z predykcją ogona, FLDMX/FSTMX. Przerwania: osobne stosy MSP/PSP, wybór stosu z EXC_RETURN, ramka FP, VPR na M55,
+  INVPC, PRIGROUP i BASEPRI.
+- Pomiar: BKPT harnessu liczony do benchmarku (+1 instrukcja w każdym pomiarze), dryf stosu wywołań na Thumb-1,
+  ślad potoku i porównanie „bez przerwań” z innego przebiegu niż wynik, DWT na M7 bez odblokowania (tryb płytki),
+  przy kilku zestawach danych koniec pomiaru na płytce nadpisywał czas.
+- Sugestia o zmiennej na stosie pokazywała inny rejestr niż w asemblerze; numery linii pętli różniły się między
+  listą a sugestią; sugestie wskazywały kod startowy i harness.
+- Informacje debug: funkcje biblioteczne bez linii C dostawały ostatnią linię poprzedniej funkcji.
+- Pętla z testem na dole przy `-O0` liczyła się jako 1025 obrotów zamiast 1024.
+- Szacunek statyczny nie myli się już o rzędy wielkości: granice pętli z pól struktury wypełnianej przez funkcję
+  `_init` (CMSIS-DSP `arm_mat_init_f32`, `arm_fir_init_f32`: było do 3700× za dużo), rzadkie ścieżki (`abort`,
+  `Error_Handler`, redukcja dużego argumentu w `sinf`: było do 490× za dużo) z małą wagą i bez rozmiaru N,
+  rekurencja ze znanymi argumentami śledzona do końca (`fib(12)`: było 500× za mało), zmienna globalna zapisywana
+  tylko przez kod startowy ma wartość początkową, pętle 2D z krokiem wiersza z pamięci, programowy float bez
+  znanych argumentów liczony dla zwykłych liczb (nie dla przypadków specjalnych). Na 2262 pomiarach (6 rdzeni, GCC
+  i clang): mediana błędu 6% → 1%, w ±10% 57% → 78% (pętle z licznikiem 82% → 92%), w ±50% 76% → 96%, poza
+  zakresem 0,1×–10× 194 → 5 przypadków; czas analizy dużego ELF-a bez zmian (ok. 0,4 s na 600 funkcji).
+- Równoległe buildy z LTO mogły podmienić obiekt CMSIS w pamięci podręcznej w trakcie linkowania (błąd `lto1`).
+- clang na M0 z `-Oz`: brak `__aeabi_uread4/uwrite4`; tryb projektu: wygenerowane pliki nie widziały nagłówków
+  dołączanych przez `""` obok źródeł.
+- Dane demo (`ui/js/demo_data.js`) zawierały w tablicach linii bezwzględne ścieżki maszyny, na której je zbudowano
+  (katalog domowy, repozytorium); teraz są to ścieżki względne tej samej długości.
+- Ustawienia przyjmowały 0 cykli dla odczytu, zapisu, mnożenia i dzielenia (np. „LDR po LDR” = 0 dawało darmowe
+  odczyty); te parametry mają teraz minimum 1.
+- Profil emulatora: czas „z wywołanymi” funkcji rekurencyjnej sumował każde zagnieżdżone wywołanie (fib(12) na M0:
+  226 tys. cykli przy 28 tys. całego programu); liczy się teraz tylko najbardziej zewnętrzne.
+- Długi program z lekkimi przerwaniami, który doszedł do limitu instrukcji, był opisywany jako „przeciążenie
+  przerwaniami”; średni czas procedury liczył też wywołanie przerwane końcem programu.
+- Stopka podawała wersję 2.3.
+
 ## [2.3.1] - 2026-12-09
 
 Emulator zgodny z dokumentacją Arm także w przypadkach brzegowych (sprawdzony różnicowo z QEMU), szybszy

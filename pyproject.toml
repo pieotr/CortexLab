@@ -2,7 +2,7 @@
 # because the helper serves ui/, runtime/ and third_party/ from the repository tree.
 [project]
 name = "cortexlab"
-version = "2.3.1"
+version = "2.4.0"
 description = "Cortex-M optimisation lab: compiler option comparison, pipeline model, CMSIS-DSP and interrupt timing"
 readme = "README.md"
 license = { text = "Apache-2.0" }

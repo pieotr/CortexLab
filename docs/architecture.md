@@ -34,6 +34,7 @@ Zwykły JavaScript bez bundlera. Każdy plik to funkcja natychmiastowa, która d
 | | `runner.js` | komunikacja z helperem, dane demo, metryki, porównanie wyjść (dopasowanie, klasy różnic, tekst) |
 | | `harness.js`, `cparse.js` | generowanie `main()` z sygnatury funkcji, lekki parser C |
 | | `views*.js`, `pipeline.js`, `charts.js`, `editor.js` | widoki zakładek |
+| | `trace_worker.js` | Web Worker zakładki Potok: ślad potoku (`R.traceSpanAsync`, `TraceBuf.pack`/`unpack`) liczony w tle; bez wątków (np. `file://`) ślad liczy się synchronicznie (`R.traceSpan`) |
 | | `elfan.js` | analiza ELF bez interfejsu: kategorie funkcji, bloki podstawowe, dominatory i pętle naturalne, koszt bloków z modelu potoku, koszt linii C, reguły sugestii na kodzie maszynowym |
 | | `elfview.js` | zakładka ELF: skład kodu, rankingi, gorące miejsca, widok funkcji w C/asm, źródła z folderu albo helpera |
 | | `lessons.js`, `examples.js`, `suggest.js`, `optimizer.js` | lekcje, przykłady, reguły sugestii, autooptymalizator |
@@ -89,7 +90,9 @@ Wszystkie odpowiedzi to JSON. Zapytania POST muszą mieć nagłówek `X-CortexLa
 
 Benchmark to program z `runtime/cl_startup.c`, `runtime/cl_harness.c`, kodem użytkownika i wygenerowanym `main()`,
 linkowany skryptem `runtime/cl_link.ld` (flash 0x0800_0000, RAM 0x2000_0000). Z `-DCL_SIM=1` makra harnessu
-komunikują się z emulatorem instrukcją `BKPT #kod` z argumentami w R0–R3; emulator nie liczy jej do czasu.
+komunikują się z emulatorem instrukcją `BKPT #kod` z argumentami w R0–R3. Te BKPT nie należą do mierzonego programu
+(na płytce w tym miejscu jest odczyt `DWT->CYCCNT`), więc model czasu ich nie widzi: nie kosztują cykli, nie są
+liczone jako instrukcje (`run.ins` też ich nie zawiera; jest ich `run.bkpts`) i nie zmieniają stanu potoku.
 
 | Kod | Znaczenie |
 |---|---|
@@ -107,6 +110,49 @@ kompilator ma newlib, więc własne `syscalls.c` projektu ma pierwszeństwo, a n
 `--gc-sections`. Emulator zbiera stdout, stderr i zapisane pliki (do 1 MiB każdy) w `run.files`.
 
 Bez `CL_SIM` te same makra mierzą czas licznikiem `DWT->CYCCNT`, więc benchmark można uruchomić na płytce.
+
+### Pomiar benchmarku
+
+Wygenerowany `main()` (`ui/js/app/harness.js`) dla każdej mierzonej funkcji: dane wejściowe są w `.data` (z
+„Powtórzeniami” ≥ 2: wzorzec w `.rodata` kopiowany `memcpy` przed każdym przebiegiem), potem
+`CL_BENCH_BEGIN(i, "funkcja")`, wywołanie, zapis wyniku do zmiennej `volatile`, `CL_BENCH_END(i)`, a po wszystkich
+przebiegach `CL_OUTPUT` wyniku (1 wartość) i buforów wyjściowych (tyle wartości, ile elementów bufora, np. `N`).
+Przy kilku zestawach danych (format `v: 2`, domyślnie 3) wzorce wszystkich zestawów są w `.rodata`, a pętla
+`for (cl_s …)` ładuje zestaw (`cl_<i>_load(cl_s)`), wywołuje funkcję i wysyła wyjścia z nazwą „f → y [zestaw 2]”.
+Mierzony jest zestaw 1 (`if (cl_s == 0)` przy obu znacznikach), a przy „Mierz czas: każdy zestaw” każdy zestaw
+z tym samym `i`. Z „Ukryj wartości argumentów” wskaźniki i skalary są czytane ze zmiennych `volatile` tuż przed
+wywołaniem. Funkcja referencyjna (`ref`) dostaje po pomiarze te same dane, a jej wyjścia mają dopisek „[ref C]”.
+Testy (`cl_run_tests`) wykonują się na końcu, poza pomiarem.
+
+`ui/js/emu/machine.js` daje dla każdej pary BKPT 0x10…0x11 jeden wpis `run.benches`:
+
+- **okno** (`window: {cycles, ins}`): instrukcje wykonane między dwoma BKPT, bez nich samych;
+- **zakres pomiaru** (`scope`): `'call'`, gdy w oknie jest wywołanie (BL/BLX z ramki harnessu) funkcji o nazwie
+  benchmarku (także klonu `.constprop`/`.isra`/`.part` albo aliasu). Wtedy liczby obejmują samo wywołanie: od pierwszej
+  instrukcji funkcji do jej powrotu włącznie, z funkcjami wywoływanymi i przerwaniami w tym czasie; przygotowanie
+  argumentów, BL i zapis wyniku to `overhead`. Gdy takiego wywołania nie ma (LTO wstawiło funkcję do `main`, własny
+  harness mierzy fragment kodu), `scope` = `'window'` i liczy się całe okno;
+- `cycles`, `ins`, `stall`, `branch`, `nonPipe`, `ideal`, `reasons`, `classes`, `irq` (wejścia i wyjścia z przerwań),
+  `idle` (WFI) dotyczą zakresu pomiaru; `profile` to cykle własne funkcji, `stats` (`Map` adres →
+  `{n, cyc, stall, br, why, pair}`, jak `run.stats`) koszt instrukcji, `irqIns` instrukcje procedur przerwań, wszystko
+  w tym samym zakresie. Zachodzi Σ `profile.self` + `irq` + `idle` = `cycles` i Σ `stats.n` = `ins`;
+- `trace` (gdy `traceBench`): ślad okna; wpisy ramki harnessu mają `h: 1`.
+
+Zakładka Potok liczy ślad osobno, na żądanie (`R.traceSpan`, opcja `trace` w `Machine.run`): jeden zakres okna
+pomiaru (całe okno, n-te wywołanie funkcji `fn` do jej powrotu albo n-te wejście w zakresy adresów `ranges` kodu
+wstawionego przez LTO do końca okna), od pozycji `skip` lub adresu `seek`, najwyżej `limit` wierszy. Wynik to
+`res.trace`: `TraceBuf` z tablicami typowanymi (adres, start, przestój, wykonanie, skok, koszt `c` jak w profilu,
+przyczyna, flagi `TF`, głębokość wywołań), więc ślad z setek tysięcy instrukcji mieści się w pamięci. Pomiar się
+nie zmienia; z `halt` program zatrzymuje się zaraz po zapisaniu śladu.
+
+`run.stats` i `run.funcs` dotyczą całego programu (start, dane, testy, wyjścia), a nie benchmarku.
+
+`R.groupBenches` (`ui/js/app/runner.js`) łączy pomiary o tym samym id (surowe zostają w `run.benchRuns`):
+`kind` = `'single'` (1 pomiar), `'repeat'` (powtórzenia: ta sama liczba instrukcji poza procedurami przerwań;
+pierwszy przebieg to potok zimny, reprezentatywny jest najszybszy z kolejnych) albo `'samples'` (pomiary różnią się
+ścieżką programu, np. własny harness mierzy funkcję w pętli po próbkach; reprezentatywny jest pomiar z medianą
+cykli). Wszystkie pola wpisu pochodzą z pomiaru reprezentatywnego (`repIndex`); `runs`, `min`, `avg`, `max` i `total`
+opisują wszystkie pomiary. `R.trace` i `R.withoutIrq` powtarzają przebieg z tymi samymi opcjami co `R.analyze`.
 
 Tablica przerwań urządzenia jest generowana przy kompilacji w sekcji `.isr_vector.irq` (numery IRQ jak w STM32F4);
 emulator mapuje procedury obsługi przez przeszukanie tablicy wektorów.

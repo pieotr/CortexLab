@@ -15,7 +15,7 @@
   <table class="tbl"><thead><tr><th>rdzeń</th><th>etapy</th><th>wydawanie</th><th>koszt wykonanego skoku</th></tr></thead><tbody>
   <tr><td>Cortex-M0</td><td class="n">3</td><td>1 instrukcja / cykl</td><td>3 cykle</td></tr>
   <tr><td>Cortex-M0+</td><td class="n">2</td><td>1 / cykl</td><td>2 cykle</td></tr>
-  <tr><td>Cortex-M3, M4</td><td class="n">3 (+ prefetch)</td><td>1 / cykl</td><td>1 + P (P = 1…3, model przyjmuje 2)</td></tr>
+  <tr><td>Cortex-M3, M4</td><td class="n">3 (+ prefetch)</td><td>1 / cykl</td><td>1 + P (P = 1…3): B, BL, BX LR 2 cykle; BX Rm, MOV PC 3; LDR PC, POP {pc} P = 3</td></tr>
   <tr><td>Cortex-M33</td><td class="n">3</td><td>1 / cykl</td><td>ARM nie publikuje; model przyjmuje jak M4</td></tr>
   <tr><td>Cortex-M7</td><td class="n">6</td><td>do 2 / cykl (dual-issue)</td><td>trafiona predykcja: 1 cykl, skok może iść w parze z inną instrukcją; chybiona: kilka cykli (ARM nie publikuje dokładnej wartości, model przyjmuje 7)</td></tr>
   <tr><td>Cortex-M55</td><td class="n">4</td><td>do 2 / cykl tylko dla par instrukcji 16-bitowych; Helium: wektor 128-bit w 2 taktach</td><td>B: 2 cykle, przewidziany skok wstecz i LE: bez kary (Arm Cortex-M55 Software Optimization Guide)</td></tr></tbody></table>
@@ -133,7 +133,7 @@
   <table class="tbl"><tbody>
   <tr><td><b>bez potoku</b></td><td>Każda instrukcja przechodzi wszystkie etapy, zanim ruszy następna. Tak działałby procesor bez nakładania instrukcji. Punkt odniesienia dla zysku z potoku.</td></tr>
   <tr><td><b>potok zimny</b></td><td>Pierwsze wykonanie funkcji: pusty potok, zimny predyktor skoków (M7), puste ART/cache. Tyle trwa funkcja wołana rzadko, np. w przerwaniu raz na jakiś czas.</td></tr>
-  <tr><td><b>potok rozgrzany</b></td><td>Kolejne wykonania: predyktor zna skoki, ART/cache trzyma kod i dane. Ustaw „Powtórzenia” ≥ 2 w zakładce Kod. Tyle trwa funkcja w pętli przetwarzania sygnału.</td></tr>
+  <tr><td><b>potok rozgrzany</b></td><td>Kolejne wykonania: predyktor zna skoki, ART/cache trzyma kod i dane. Ustaw „Powtórzenia” ≥ 2 (Kod → Co mierzymy → Zaawansowane). Tyle trwa funkcja w pętli przetwarzania sygnału.</td></tr>
   <tr><td><b>ideał</b></td><td>Każda instrukcja w swoim minimalnym czasie, zero przestojów i kar za skoki (na M7: pełne parowanie). Różnica między rozgrzanym a ideałem to <b>wykorzystanie potoku</b>, czyli zapas do odzyskania przeplotem, akumulatorami i rozwinięciem.</td></tr></tbody></table>`,
       widget: {
         variants: [

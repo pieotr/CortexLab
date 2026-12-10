@@ -28,6 +28,20 @@ void __aeabi_memclr(void *d, size_t n) { memset(d, 0, n); }
 void __aeabi_memclr4(void *d, size_t n) { memset(d, 0, n); }
 void __aeabi_memclr8(void *d, size_t n) { memset(d, 0, n); }
 
+/* AEABI: odczyt i zapis 4/8 bajtów pod adresem bez wyrównania (clang -Oz na M0/M0+ zamienia na nie kopie struktur
+ * i memcpy). Dostęp bajt po bajcie przez volatile, żeby kompilator nie złożył go z powrotem w wywołanie tych funkcji. */
+int __aeabi_uread4(void *p)
+{ const volatile uint8_t *b = (const volatile uint8_t *)p;
+  return (int)((uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24)); }
+int __aeabi_uwrite4(int v, void *p)
+{ volatile uint8_t *b = (volatile uint8_t *)p; uint32_t u = (uint32_t)v;
+  b[0] = (uint8_t)u; b[1] = (uint8_t)(u >> 8); b[2] = (uint8_t)(u >> 16); b[3] = (uint8_t)(u >> 24); return v; }
+long long __aeabi_uread8(void *p)
+{ uint32_t lo = (uint32_t)__aeabi_uread4(p), hi = (uint32_t)__aeabi_uread4((uint8_t *)p + 4);
+  return (long long)(((uint64_t)hi << 32) | lo); }
+long long __aeabi_uwrite8(long long v, void *p)
+{ __aeabi_uwrite4((int)(uint32_t)(uint64_t)v, p); __aeabi_uwrite4((int)(uint32_t)((uint64_t)v >> 32), (uint8_t *)p + 4); return v; }
+
 /* ---- matematyka (podstawowa) ---- */
 float sqrtf(float x)
 {

@@ -543,6 +543,18 @@ def project_build(job: Job, req: dict) -> dict:
     return {"toolchain": tc, "project": project, "builds": results}
 
 
+def generated_flags(picked: list[dict], gen_dir: Path) -> list[str]:
+    """Flags of the generated harness files (cl_main.c, testy.c): those of the first chosen source, the generated
+    headers, and -iquote with the folder of every chosen source, so that #include "x.h" copied into cl_user.h
+    finds headers that sit next to the sources (like it does when the source itself is compiled)."""
+    dirs: list[str] = []
+    for s in picked:
+        d = str(Path(s["file"]).parent)
+        if d not in dirs:
+            dirs.append(d)
+    return list(picked[0]["args"]) + ["-I", str(gen_dir)] + [x for d in dirs for x in ("-iquote", d)]
+
+
 def project_bench(job: Job, req: dict) -> dict:
     """Benchmark selected project files with the CortexLab harness (missing symbols become stubs)."""
     info = scan_project(req["path"])
@@ -560,9 +572,9 @@ def project_bench(job: Job, req: dict) -> dict:
         path.write_text(code, encoding="utf-8")
         if path.suffix in (".c", ".cpp"):
             generated.append(path)
-    base_args = picked[0]["args"]
     sources = [{"path": s["file"], "flags": s["args"], "cwd": s["dir"]} for s in picked]
-    sources += [{"path": str(p), "flags": base_args + ["-I", str(gen_dir)], "cwd": picked[0]["dir"]} for p in generated]
+    flags = generated_flags(picked, gen_dir)
+    sources += [{"path": str(p), "flags": flags, "cwd": picked[0]["dir"]} for p in generated]
     job.total = len(req["configs"])
     results, stub_src = [], None
     for cfg in req["configs"]:

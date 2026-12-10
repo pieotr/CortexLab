@@ -137,6 +137,76 @@ test('demo builds: one natural loop per counted loop, hot lines inside it', () =
     assert.ok(!L.ins.some((i) => i.br === 'ret' && i.cond < 0 && !(i.itc >= 0)) || L.ins.length > 2);
 });
 
+test('demo builds: a loop takes the line of its loop statement, also when entered in the middle', () => {
+  // clang and GCC often enter a loop with a jump into its body (the test placed after the first statements);
+  // the head is then the block that dominates the loop, reached by a forward fall-through from the latch
+  const want = { dot: ['kod.c', 4], q15: ['q15.c', 6], clone: ['dsp.c', 4] };
+  for (const [ex, [file, line]] of Object.entries(want))
+    for (const key of Object.keys(CL.DEMO.examples[ex].builds)) {
+      if (!key.startsWith('A|') || key.endsWith('_lto')) continue;
+      const elf = demo(ex, key);
+      const A = EA.analyze(elf, { core: CL.Timing.CORES[EA.coreIdFor(elf)] });
+      const own = A.loops.filter((L) => L.line && path.basename(L.line.file) === file);
+      assert.ok(own.length, `${ex} ${key}: loop found`);
+      for (const L of own) assert.equal(L.line.line, line, `${ex} ${key}: loop at ${L.addr.toString(16)}`);
+      const bodies = own.map((L) => L.ins.map((i) => i.addr).join(','));
+      assert.equal(new Set(bodies).size, bodies.length, `${ex} ${key}: one loop per body`);
+      for (const s of A.suggestions.filter((x) => /^loop-/.test(x.rule) && path.basename(x.path || '') === file))
+        assert.equal(s.line, line, `${ex} ${key}: ${s.rule} at the loop line, as in the loop list`);
+    }
+});
+
+test('demo builds: harness functions stay harness, no suggestion points into the harness', () => {
+  for (const [ex, e] of Object.entries(CL.DEMO.examples))
+    for (const key of Object.keys(e.builds)) {
+      const elf = demo(ex, key);
+      const A = EA.analyze(elf, { core: CL.Timing.CORES[EA.coreIdFor(elf)] });
+      for (const f of A.fns)
+        if (/^(cl_|Reset_Handler$)/.test(f.name)) assert.equal(f.cat, 'harness', `${ex} ${key}: ${f.name}`);
+      for (const s of A.suggestions)
+        assert.doesNotMatch(s.path || '', /cl_harness|cl_startup|cl_main|testy\.c/, `${ex} ${key}: ${s.rule}`);
+    }
+});
+
+test("function file from its own first line row: code inlined at the entry and the previous function's tail do not count", () => {
+  const elf = {
+    symbols: [{ name: 'cl_exit' }],
+    funcs: [
+      { name: 'Reset_Handler', addr: 0x100, size: 0x40 },
+      { name: 'dot', addr: 0x140, size: 0x20 },
+      { name: 'cl_test_a', addr: 0x160, size: 0x20 },
+      { name: 'cl_test_b', addr: 0x180, size: 0x20 },
+    ],
+    lineFiles: ['/w/runtime/cl_startup.c', 'kod.c', 'testy.c'],
+    // [address, file (-2: end of sequence), line, unit]
+    lines: [
+      // -flto: user code inlined at the very entry of Reset_Handler, its row comes last at that address
+      [0x100, 0, 40, 0],
+      [0x100, 1, 7, 0],
+      [0x110, 0, 47, 0],
+      [0x140, 1, 3, 0],
+      [0x15c, 1, 9, 0],
+      // one sequence for the whole program: the previous function's last line repeated at the end address
+      [0x160, 1, 9, 0],
+      [0x160, 2, 1, 0],
+      [0x170, 2, 2, 0],
+      // separate units: the previous unit's sequence ends here and GCC repeats its last row
+      [0x180, -2, 0, 0],
+      [0x180, 1, 9, 0],
+      [0x180, 2, 5, 1],
+      [0x1a0, -2, 0, 1],
+    ],
+    units: [],
+    objects: [],
+  };
+  const fns = EA.classify(elf, {});
+  const f = (n) => fns.find((x) => x.name === n);
+  assert.deepEqual([f('Reset_Handler').cat, f('Reset_Handler').line], ['harness', 40]);
+  assert.deepEqual([f('dot').cat, f('dot').path], ['user', 'kod.c']);
+  assert.deepEqual([f('cl_test_a').cat, f('cl_test_a').path], ['harness', 'testy.c']);
+  assert.deepEqual([f('cl_test_b').cat, f('cl_test_b').line], ['harness', 5]);
+});
+
 test('static estimate without a profile: nested loops weigh more, every function analysed', () => {
   const elf = demo('fir', 'A|O2');
   const A = EA.analyze(elf, { core: CL.Timing.CORES.m4, iters: 16 });
@@ -221,6 +291,95 @@ test(
       core: CL.Timing.CORES.m4,
     });
     assert.ok(!B.suggestions.some((x) => x.rule === 'build-O0'));
+  },
+);
+
+test(
+  'clang -O0: options are not in the ELF, DWARF shows every variable in memory: build rule, no per-loop advice',
+  { skip: !HAVE_CLANG && 'clang/ld.lld not available' },
+  () => {
+    const args = ['--target=arm-none-eabi', '-mcpu=cortex-m4', '-mthumb', '-fuse-ld=lld'];
+    const A = EA.analyze(buildTiny('clang', [...args, '-O0']), { core: CL.Timing.CORES.m4 });
+    const s = A.suggestions.find((x) => x.rule === 'build-O0-guess');
+    assert.ok(s, 'unoptimised code recognised without recorded options');
+    assert.match(s.why, /informacje debug/);
+    assert.ok(!A.suggestions.some((x) => x.rule === 'loop-stack'), 'no stack advice for -O0 loops');
+    const B = EA.analyze(buildTiny('clang', [...args, '-O2']), { core: CL.Timing.CORES.m4 });
+    assert.ok(!B.suggestions.some((x) => x.rule === 'build-O0-guess'));
+  },
+);
+
+// a counter kept on the stack inside a loop (as arm_wt_q15_fwt with GCC -Ofast): every register but SP is
+// clobbered in the loop, so whatever lives across it stays in memory whatever the compiler version
+const SPILL = {
+  'wt/wt.c': `void fwt(const short *src, short *lo, unsigned n, unsigned c_len)
+{
+    for (unsigned k = 0; k < n; k++) {
+        int acc = 0;
+        unsigned cnt_b = c_len >> 2;
+        while (cnt_b) {
+            __asm volatile("" ::: "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "lr", "memory");
+            acc += src[2 * k + cnt_b];
+            cnt_b--;
+        }
+        lo[k] = (short)(acc >> 4);
+    }
+}
+short s[300], l[64];
+int main(void) { fwt(s, l, 64, 16); return l[3]; }
+`,
+};
+function checkSpill(elf) {
+  const A = EA.analyze(elf, { core: CL.Timing.CORES[EA.coreIdFor(elf)] });
+  const L = A.loops.find((x) => x.fn.name === 'fwt' && x.line && x.line.line === 6);
+  assert.ok(L, 'the while loop in the loop list, at its line');
+  const s = A.suggestions.find((x) => x.rule === 'loop-stack' && x.fn === 'fwt' && x.addr === L.addr);
+  assert.ok(s, 'values of the loop kept on the stack');
+  assert.equal(s.line, L.line.line, 'same line as in the loop list');
+  const hl = s.asm.filter((r) => r.hl);
+  assert.ok(hl.length >= 2, 'stack accesses listed');
+  for (const r of hl) {
+    assert.match(r.text, /\[sp(, #\d+)?\]/, 'highlighted rows are the stack accesses: ' + r.text);
+    assert.ok(
+      L.ins.some((i) => i.addr === r.addr),
+      'inside the loop',
+    );
+  }
+  const why = s.why.replace(/<[^>]+>/g, '');
+  assert.match(why, /\[sp(, #\d+)?\]/, 'slots named by their address');
+  assert.match(why, /tu r\d/, 'the temporary registers that carry the values');
+  // a variable is named only where DWARF puts it on the stack
+  const sv = EA.stackVars(
+    elf,
+    A.fns.find((f) => f.name === 'fwt'),
+  );
+  const cnt = sv.vars.find((v) => v.name === 'cnt_b');
+  if (cnt && cnt.locs.some((l) => l.base === 13 || l.base === 'cfa' || l.base === 7)) assert.match(why, /cnt_b w \[sp/);
+  else assert.doesNotMatch(why, /cnt_b/);
+  return why;
+}
+test(
+  'GCC -Ofast: a loop counter on the stack: its accesses, slot and line',
+  { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
+  () => {
+    checkSpill(
+      buildTiny(
+        'arm-none-eabi-gcc',
+        ['-mcpu=cortex-m4', '-mthumb', '-mfloat-abi=hard', '-mfpu=fpv4-sp-d16', '-Ofast'],
+        SPILL,
+      ),
+    );
+    checkSpill(buildTiny('arm-none-eabi-gcc', ['-mcpu=cortex-m0', '-mthumb', '-O2'], SPILL));
+  },
+);
+test(
+  'clang -O2: a loop counter on the stack is named from DWARF',
+  { skip: !HAVE_CLANG && 'clang/ld.lld not available' },
+  () => {
+    const why = checkSpill(
+      buildTiny('clang', ['--target=arm-none-eabi', '-mcpu=cortex-m4', '-mthumb', '-O2', '-fuse-ld=lld'], SPILL),
+    );
+    assert.match(why, /zmieniane w pętli[^;]*cnt_b w \[sp, #\d+\]/, 'the counter changes in every iteration');
   },
 );
 

@@ -27,3 +27,7 @@ node_modules/
 .DS_Store
 Thumbs.db
 /build/
+
+# Calibration firmware builds and board reports (tests/calib/board/build.py, tests/calib/board.py)
+/tests/calib/board/build/
+/tests/calib/out/

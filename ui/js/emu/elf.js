@@ -420,6 +420,7 @@
       const emit = () => {
         rows.push([addr >>> 0, fidx[file] !== undefined ? fidx[file] : -1, line, unitOff]);
       };
+      let seqStart = rows.length; // first row of the current sequence
       while (p < unitEnd) {
         const op = dl[p++];
         if (op >= opBase) {
@@ -436,7 +437,12 @@
             const next = p + len;
             p++;
             if (sub === 1) {
+              // A row at the end address of a sequence describes no instruction (GCC emits one before
+              // DW_LNE_end_sequence): the address belongs to the code that follows, e.g. a library function
+              // without line info, so drop it.
+              while (rows.length > seqStart && rows[rows.length - 1][0] === addr >>> 0) rows.pop();
               rows.push([addr >>> 0, -2, 0, unitOff]);
+              seqStart = rows.length;
               addr = 0;
               file = ver >= 5 ? 0 : 1;
               line = 1;
@@ -487,7 +493,7 @@
       p = unitEnd;
     }
     // sort rows by address, keep end_sequence markers to split
-    rows.sort((a, b) => a[0] - b[0] || (a[1] === -2 ? -1 : 0));
+    rows.sort((a, b) => a[0] - b[0] || (b[1] === -2) - (a[1] === -2));
     elf.lines = rows;
     elf.lineFiles = files;
   }

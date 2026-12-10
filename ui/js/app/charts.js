@@ -36,6 +36,41 @@
   }
 
   /** points: [{x,y,label,series,key,sel,tip,pareto}] */
+  /** Etykiety punktów bez nachodzenia (w kolejności items = priorytet): dla każdej pierwsze wolne z kilku miejsc wokół
+   *  punktu — w granicach box {l, r, t, b}, bez zajętej już etykiety i bez innego punktu z dots [{x, y}].
+   *  Zwraca prostokąty {x, y, w, h} (y = góra) albo null, gdy nie ma miejsca: etykieta zostaje wtedy w podpowiedzi. */
+  function placeLabels(items, box, dots) {
+    const h = 14,
+      R = 7;
+    const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    const placed = [];
+    return items.map((it) => {
+      const w = it.w;
+      const spots = [
+        [10, -17],
+        [10, 3],
+        [-10 - w, -17],
+        [-10 - w, 3],
+        [-w / 2, -24],
+        [-w / 2, 10],
+        [12, -7],
+        [-12 - w, -7],
+      ];
+      for (const [dx, dy] of spots) {
+        // nad i pod punktem etykieta może się przesunąć w poziomie, żeby zmieścić się w wykresie (punkt przy osi)
+        const x = dx === -w / 2 ? Math.max(box.l, Math.min(box.r - w, it.x + dx)) : it.x + dx;
+        const r = { x, y: it.y + dy, w, h };
+        if (r.x < box.l || r.x + w > box.r || r.y < box.t || r.y + h > box.b) continue;
+        if (placed.some((p) => hit(p, r))) continue;
+        if (dots.some((d) => (d.x !== it.x || d.y !== it.y) && hit(r, { x: d.x - R, y: d.y - R, w: 2 * R, h: 2 * R })))
+          continue;
+        placed.push(r);
+        return r;
+      }
+      return null;
+    });
+  }
+
   function scatter(el, pointsAll, o) {
     o = o || {};
     U.mount(el, (W, H) => {
@@ -122,35 +157,29 @@
             : `${out.length} ${out.length === 1 ? 'build' : 'buildy'} poza skalą (najedź)`;
         s += `<text class="tick" x="${W - m.r}" y="${m.t - 14}" text-anchor="end" data-tip="${U.esc(out.map((p) => p.label + ': ' + U.fmt(p.y) + ' cykli, ' + U.fmtB(p.x)).join('<br>'))}">${U.esc(txt)}</text>`;
       }
-      const placed = [];
+      // etykiety: wybrany punkt, potem front Pareto od lewej; bez nachodzenia na siebie i na inne punkty,
+      // a bez miejsca — tylko w podpowiedzi, punkt dostaje obwódkę „etykieta po najechaniu”
+      const labelled = points
+        .filter((p) => p.pareto || p.sel)
+        .sort((a, b) => (b.sel ? 1 : 0) - (a.sel ? 1 : 0) || a.x - b.x);
+      const spots = placeLabels(
+        labelled.map((p) => ({ x: sx(p.x), y: sy(p.y), w: (p.short || p.label).length * 6.6 + 6 })),
+        { l: m.l + 2, r: W - m.r, t: m.t - 8, b: H - m.b },
+        points.map((p) => ({ x: sx(p.x), y: sy(p.y) })),
+      );
+      const hidden = new Set(labelled.filter((p, i) => !spots[i]));
       const order = points.slice().sort((a, b) => (a.sel ? 1 : 0) - (b.sel ? 1 : 0));
       for (const p of order) {
         const x = sx(p.x),
           y = sy(p.y),
           col = SERIES[(p.series || 0) % 8];
-        s += `<g class="pt${p.sel ? ' sel' : ''}" data-key="${U.esc(p.key)}" data-tip="${U.esc(p.tip || p.label)}"><circle cx="${x}" cy="${y}" r="16" class="hit"/><circle cx="${x}" cy="${y}" r="${p.sel ? 7 : 5.5}" fill="${col}"${p.pareto ? ' class="pf"' : ''}/></g>`;
+        s += `<g class="pt${p.sel ? ' sel' : ''}" data-key="${U.esc(p.key)}" data-tip="${U.esc(p.tip || p.label)}"><circle cx="${x}" cy="${y}" r="16" class="hit"/>${hidden.has(p) ? `<circle cx="${x}" cy="${y}" r="10" class="nolab"/>` : ''}<circle cx="${x}" cy="${y}" r="${p.sel ? 7 : 5.5}" fill="${col}"${p.pareto ? ' class="pf"' : ''}/></g>`;
       }
-      // labels: pareto points + selected, avoid overlaps
-      for (const p of points.filter((p) => p.pareto || p.sel).sort((a, b) => a.x - b.x)) {
-        const x = sx(p.x),
-          y = sy(p.y);
-        const lab = p.short || p.label;
-        const w = lab.length * 6.6 + 6;
-        let lx = x + 10,
-          ly = y - 9;
-        if (lx + w > W - m.r) lx = x - 10 - w;
-        let tries = 0;
-        while (
-          placed.some((r) => !(lx + w < r[0] || lx > r[0] + r[2] || ly < r[1] - 14 || ly - 14 > r[1])) &&
-          tries < 6
-        ) {
-          ly += 16;
-          tries++;
-        }
-        if (ly > H - m.b - 4) continue;
-        placed.push([lx, ly, w]);
-        s += `<text class="plab${p.sel ? ' sel' : ''}" x="${lx}" y="${ly}">${U.esc(lab)}</text>`;
-      }
+      labelled.forEach((p, i) => {
+        const r = spots[i];
+        if (r)
+          s += `<text class="plab${p.sel ? ' sel' : ''}" x="${r.x + 3}" y="${r.y + 11}">${U.esc(p.short || p.label)}</text>`;
+      });
       s += '</svg>';
       el.innerHTML = s;
       if (o.onPick)
@@ -276,5 +305,5 @@
     );
   }
 
-  CL.Charts = { scatter, bars, line, legend, SERIES, niceTicks };
+  CL.Charts = { scatter, bars, line, legend, SERIES, niceTicks, placeLabels };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

@@ -37,12 +37,12 @@
       </section>
     </main>
     <footer>
-      CortexLab 2.3 · emulator ARMv6-M/ARMv7E-M/ARMv8-M/ARMv8.1-M (Thumb-2, DSP, FPv4/FPv5, Helium) z modelami potoku
-      Cortex-M0, M0+, M3, M4, M33, M7 i M55, NVIC i CMSIS-DSP. Cykle pochodzą z modelu, wyniki testów i wyjść z
-      wykonania prawdziwego kodu maszynowego.
+      CortexLab 2.4 · emulator Cortex-M0…M55: wyniki z wykonania kodu maszynowego, cykle z modelu potoku ·
+      <button class="lnk" data-go="nauka">jak liczone są cykle</button> ·
+      <button class="lnk" data-go="ustawienia">parametry modelu</button>
     </footer>
     <div class="modal" id="modal"></div>
-    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
     <div class="tip" id="tip"></div>
     <!-- emulator -->
     <script src="js/emu/thumb.js"></script>
@@ -70,6 +70,7 @@
     <script src="js/app/optimizer.js"></script>
     <script src="js/app/views3.js"></script>
     <script src="js/app/elfview.js"></script>
+    <script src="js/app/elfdiff.js"></script>
     <script src="js/app/outputs.js"></script>
     <script src="js/data/isa.js"></script>
     <script src="js/data/cmsis_catalog.js"></script>

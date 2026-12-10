@@ -606,7 +606,7 @@
   }
 
   // ================================================================ 16-bit decoder
-  function d16(hw, a, inIT) {
+  function dec16(hw, a, inIT) {
     const ins = new Ins(a, 2, hw);
     const S = inIT ? '' : 's';
     const top = hw >>> 11;
@@ -772,7 +772,8 @@
           return ins;
         }
         const L = (hw >>> 7) & 1;
-        ins.mn = L ? 'blx' : 'bx';
+        // bit 2 set: BXNS/BLXNS (Armv8-M Security Extension)
+        ins.mn = (L ? 'blx' : 'bx') + ((hw & 7) === 4 ? 'ns' : '');
         ins.ops = REG[m];
         ins.ri = [m];
         ins.cls = L ? 'call' : 'branch';
@@ -937,6 +938,7 @@
           regs = maskRegs(list),
           cnt = regs.length;
         const wb = !L || !(list & (1 << n));
+        if (!list) return undef(ins, 'UNPREDICTABLE: pusta lista rejestrów');
         ins.mn = L ? 'ldmia' : 'stmia';
         ins.ops = REG[n] + (wb ? '!' : '') + ', ' + regList(list);
         ins.cls = L ? 'loadm' : 'storem';
@@ -1225,6 +1227,7 @@
       const list = (hw & 0xff) | (((hw >>> 8) & 1) << 14),
         regs = maskRegs(list),
         cnt = regs.length;
+      if (!list) return undef(ins, 'UNPREDICTABLE: pusta lista rejestrów');
       ins.mn = 'push';
       ins.ops = regList(list);
       ins.cls = 'storem';
@@ -1250,6 +1253,7 @@
         list = (hw & 0xff) | (P << 15),
         regs = maskRegs(list),
         cnt = regs.length;
+      if (!list) return undef(ins, 'UNPREDICTABLE: pusta lista rejestrów');
       ins.mn = 'pop';
       ins.ops = regList(list);
       ins.cls = 'loadm';
@@ -1277,7 +1281,7 @@
       };
       return ins;
     }
-    if (b11_8 === 6) {
+    if (b11_8 === 6 && (hw & 0xe0) === 0x60) {
       // CPS
       const dis = (hw >>> 4) & 1,
         F = hw & 1,
@@ -1333,7 +1337,8 @@
         mask = hw & 15;
       if (mask === 0) {
         const h = (hw >>> 4) & 15;
-        ins.mn = ['nop', 'yield', 'wfe', 'wfi', 'sev'][h] || 'nop';
+        ins.mn = ['nop', 'yield', 'wfe', 'wfi', 'sev'][h] || 'hint';
+        if (h > 4) ins.ops = '#' + h;
         ins.cls = 'nop';
         ins.x =
           h === 2 || h === 3
@@ -1360,21 +1365,140 @@
     return undef(ins);
   }
 
+  // ================================================================ instruction set of a core
+  // The decoder knows every encoding up to Armv8.1-M; isaOf(core parameters) says which of them a core implements.
+  // An encoding the core does not implement is UNDEFINED there (UsageFault UNDEFINSTR, NOCP for FP/MVE without an
+  // FPU), so the emulator stops on it. The Security Extension (TrustZone) is not modelled: BXNS, BLXNS, TTA, VLLDM,
+  // VLSTM, VSCCLRM and the _NS system registers are UNDEFINED as on a core without it, SG is a NOP.
+  const ISA_FULL = Object.freeze({
+    t2: true,
+    dsp: true,
+    v8: true,
+    v81: true,
+    fp: true,
+    dp: true,
+    fpv5: true,
+    mve: true,
+  });
+  function isaOf(p) {
+    if (!p) return ISA_FULL;
+    const fp = !!p.hasFPU;
+    return Object.freeze({
+      t2: p.arch !== 'v6m',
+      dsp: p.arch !== 'v6m' && !!p.hasDSP,
+      v8: p.arch === 'v8mm' || p.arch === 'v81m',
+      v81: p.arch === 'v81m',
+      fp,
+      dp: fp && !!p.hasDP,
+      fpv5: fp && !!p.fpv5,
+      mve: p.arch === 'v81m' && !!p.mve,
+    });
+  }
+  const NEED = {
+    t2: 'instrukcja Thumb-2, brak w ARMv6-M (Cortex-M0/M0+)',
+    dsp: 'rozszerzenie DSP, brak w tym rdzeniu',
+    fp: 'rdzeń bez FPU',
+    dp: 'FPU tylko pojedynczej precyzji',
+    fpv5: 'instrukcja FPv5 (Armv8), brak w FPv4',
+    v8: 'instrukcja Armv8-M, brak w tym rdzeniu',
+    v81: 'instrukcja Armv8.1-M, brak w tym rdzeniu',
+    mve: 'Helium (MVE), brak w tym rdzeniu',
+    sec: 'wymaga rozszerzenia Security (TrustZone), którego emulator nie modeluje',
+  };
+  function gate(ins, keys, isa) {
+    for (const k of keys)
+      if (!isa[k]) return undef(new Ins(ins.addr, ins.size, ins.raw), insText(ins) + ': ' + NEED[k]);
+    return ins;
+  }
+  function need16(hw) {
+    if ((hw & 0xf500) === 0xb100 || ((hw & 0xff00) === 0xbf00 && hw & 15)) return ['t2']; // CBZ/CBNZ, IT
+    if ((hw & 0xff07) === 0x4704) return ['sec']; // BXNS, BLXNS
+    return E;
+  }
+  function isDSP(hw1, hw2) {
+    if ((hw1 & 0xffe0) === 0xeac0) return true; // PKHBT, PKHTB
+    if (((hw1 & 0xfbf0) === 0xf320 || (hw1 & 0xfbf0) === 0xf3a0) && !(hw2 & 0xf0c0)) return true; // SSAT16, USAT16
+    if ((hw1 & 0xff80) === 0xfa00 && hw2 & 0x80) {
+      // extends: the accumulating forms and SXTB16/UXTB16
+      const kind = (hw1 >>> 4) & 7;
+      return (hw1 & 15) !== 15 || kind === 2 || kind === 3;
+    }
+    if ((hw1 & 0xff80) === 0xfa80 && !(hw2 & 0x80)) return true; // parallel add/subtract
+    if ((hw1 & 0xffc0) === 0xfa80 && (hw2 & 0xc0) === 0x80) return !(hw1 & 0x10); // QADD/QSUB/QDADD/QDSUB, SEL
+    if ((hw1 & 0xff80) === 0xfb00) return ((hw1 >>> 4) & 7) !== 0; // all but MUL/MLA/MLS
+    if ((hw1 & 0xff80) === 0xfb80) {
+      const op1 = (hw1 >>> 4) & 7,
+        op2 = (hw2 >>> 4) & 15;
+      return (op1 === 4 && op2 !== 0) || op1 === 5 || (op1 === 6 && op2 === 6); // SMLALxy, SMLALD, SMLSLD, UMAAL
+    }
+    return false;
+  }
+  function need32(ins, hw1, hw2) {
+    const k = [];
+    const r = ins.rec;
+    if (r) {
+      // generated table (mve.js): Armv8.1-M except the half-precision conversions of FPv4/FPv5
+      if (/^VCVT[BT](HS|SH)$/.test(r)) k.push('fp');
+      else if (/^VCVT[BT](HD|DH)$/.test(r)) k.push('fp', 'fpv5', 'dp');
+      else k.push('t2', 'v81', r.startsWith('MVE_') ? 'mve' : 'fp');
+      if (r.startsWith('t2')) k.pop();
+      return k;
+    }
+    const bl = (hw1 & 0xf800) === 0xf000 && (hw2 & 0xd000) === 0xd000,
+      sysreg = ((hw1 & 0xffe0) === 0xf380 || (hw1 & 0xffe0) === 0xf3e0) && (hw2 & 0xd000) === 0x8000,
+      barrier = hw1 === 0xf3bf && (hw2 & 0xff00) === 0x8f00;
+    if (!bl && !sysreg && !barrier) k.push('t2');
+    if (sysreg) {
+      const sysm = hw2 & 0xff;
+      if ([0x88, 0x89, 0x8a, 0x8b, 0x90, 0x91, 0x93, 0x94, 0x98].includes(sysm))
+        k.push('sec'); // *_NS
+      else if (sysm === 10 || sysm === 11) k.push('v8'); // MSPLIM, PSPLIM
+    }
+    if (isDSP(hw1, hw2)) k.push('dsp');
+    if (ins.cls.startsWith('fp')) {
+      k.push('fp');
+      const cdp = (hw1 & 0xef00) === 0xee00 && !(hw2 & 0x10);
+      if (
+        (hw1 & 0xff00) === 0xfe00 ||
+        ((hw1 & 0xffbf) === 0xeeb6 && hw2 & 0x40) ||
+        ((hw1 & 0xffbf) === 0xeeb7 && (hw2 & 0xc0) === 0x40)
+      )
+        k.push('fpv5'); // VSEL, VMAXNM, VMINNM, VRINT*, VCVT{A,N,P,M}
+      if (cdp && ins.dp) k.push('dp');
+    }
+    if ((hw1 & 0xffe0) === 0xe8c0 && hw2 & 0x80) k.push('v8'); // LDA, STL, LDAEX, STLEX
+    if ((hw1 & 0xfff0) === 0xe840 && (hw2 & 0xf000) === 0xf000) k.push('v8', hw2 & 0x80 ? 'sec' : 'v8'); // TT*
+    if (hw1 === 0xe97f && hw2 === 0xe97f) k.push('v8'); // SG
+    if ((hw1 & 0xffe0) === 0xec20 && (hw2 & 0x0f00) === 0x0a00) k.push('sec'); // VLSTM, VLLDM
+    if ((hw1 & 0xff80) === 0xf000 && (hw2 & 0xd001) === 0xc001) k.push('v81'); // low-overhead loops
+    return k;
+  }
+
   // ================================================================ 32-bit decoder
   // Armv8.1-M (Cortex-M55): Helium, FP16, CSEL, CLRM… come from the generated table in mve.js. Encodings that
-  // Armv8-M Mainline leaves UNPREDICTABLE (ORR with Rm = SP/PC, LDM with Rn = PC) are tried there first.
-  function d32(hw1, hw2, a, inIT) {
+  // Armv8-M Mainline leaves UNPREDICTABLE (ORRS with Rm = SP/PC or bit 15 set, LDM with Rn = PC) are tried there
+  // first on every core: on older cores they are UNDEFINED and the message names the Armv8.1-M instruction
+  // (CSEL, LSLL, CLRM…) instead of executing it as ORRS/LDM.
+  function d32(hw1, hw2, a, inIT, isa) {
+    isa = isa || ISA_FULL;
     const M = CL.MVE;
+    const raw = ((hw1 << 16) | hw2) >>> 0;
     if (M && (hw1 === 0xe89f || ((hw1 & 0xfff0) === 0xea50 && (hw2 & 0x8000 || (hw2 & 0xd) === 0xd)))) {
-      const m = M.decode(new Ins(a, 4, ((hw1 << 16) | hw2) >>> 0), ((hw1 << 16) | hw2) >>> 0, a);
-      if (m) return m;
+      const m = M.decode(new Ins(a, 4, raw), raw, a);
+      if (m) return gate(m, need32(m, hw1, hw2), isa);
+      // the Armv8-M meaning (LDM PC, ORR with SP/PC or bit 15 set) is UNPREDICTABLE as well
+      return undef(new Ins(a, 4, raw), 'UNPREDICTABLE');
     }
-    const ins = d32v8(hw1, hw2, a, inIT);
+    let ins = d32v8(hw1, hw2, a, inIT);
     if (ins.cls === 'undef' && M) {
-      const m = M.decode(new Ins(a, 4, ins.raw), ins.raw, a);
-      if (m) return m;
+      const m = M.decode(new Ins(a, 4, raw), raw, a);
+      if (m) ins = m;
     }
-    return ins;
+    return ins.cls === 'undef' ? ins : gate(ins, need32(ins, hw1, hw2), isa);
+  }
+  function d16(hw, a, inIT, isa) {
+    const ins = dec16(hw, a, inIT);
+    return ins.cls === 'undef' ? ins : gate(ins, need16(hw), isa || ISA_FULL);
   }
   function d32v8(hw1, hw2, a, inIT) {
     const ins = new Ins(a, 4, ((hw1 << 16) | hw2) >>> 0);
@@ -1468,6 +1592,30 @@
       n = hw1 & 15;
     const t = (hw2 >>> 12) & 15,
       t2 = (hw2 >>> 8) & 15;
+    if (hw1 === 0xe97f && hw2 === 0xe97f) {
+      // SG (Armv8-M): a NOP without the Security Extension
+      ins.mn = 'sg';
+      ins.cls = 'nop';
+      ins.x = () => {};
+      return ins;
+    }
+    if (op1 === 0 && op2 === 0 && t === 15) {
+      // TT, TTT, TTA, TTAT (Armv8-M; STREX with Rt = PC before). No MPU or SAU is modelled: MRVALID = 0 and the
+      // R/RW bits follow the default memory map, where only the PPB is privileged-only.
+      const d = t2,
+        A = (hw2 >>> 7) & 1,
+        T = (hw2 >>> 6) & 1;
+      if (hw2 & 0x3f) return undef(ins);
+      ins.mn = 'tt' + (A ? 'a' : '') + (T ? 't' : '');
+      ins.ops = REG[d] + ', ' + REG[n];
+      ins.ri = [n];
+      ins.wi = [d];
+      ins.x = (c) => {
+        const unpriv = T || (c.control & 1 && !c.ipsr);
+        c.r[d] = unpriv && c.r[n] >>> 20 === 0xe00 ? 0 : 0x000c0000;
+      };
+      return ins;
+    }
     if (op1 === 0 && op2 === 0) {
       // STREX
       const d = t2,
@@ -1636,6 +1784,7 @@
 
   // ---- data processing, shifted register
   function dpsr32(ins, hw1, hw2) {
+    if (hw2 & 0x8000) return undef(ins, 'UNPREDICTABLE: bit 15 = 1'); // "(0)" in the ARM ARM; CSEL space in v8.1-M
     const op = (hw1 >>> 5) & 15,
       S = (hw1 >>> 4) & 1,
       n = hw1 & 15,
@@ -1782,9 +1931,10 @@
         return ins;
       case 6: {
         const tb = (hw2 >>> 5) & 1;
+        if (S || hw2 & 0x10) return undef(ins);
         ins.mn = tb ? 'pkhtb' : 'pkhbt';
-        ins.ops =
-          REG[d] + ', ' + REG[n] + ', ' + REG[m] + (imm5 ? (tb ? ', asr #' : ', lsl #') + (tb ? sn : imm5) : '');
+        // PKHTB with imm5 = 0 is ASR #32
+        ins.ops = REG[d] + ', ' + REG[n] + ', ' + REG[m] + (tb ? ', asr #' + sn : imm5 ? ', lsl #' + imm5 : '');
         ins.ri = [n, m];
         ins.wi = [d];
         if (tb)
@@ -2140,6 +2290,7 @@
         const lsb = (imm3 << 2) | imm2,
           msb = lo5,
           w = msb - lsb + 1;
+        if (w < 1) return undef(ins, 'UNPREDICTABLE: msb < lsb');
         const mask = (w >= 32 ? 0xffffffff : (2 ** w - 1) * 2 ** lsb) >>> 0;
         if (n === 15) {
           ins.mn = 'bfc';
@@ -2197,7 +2348,8 @@
           sysm = hw2 & 0xff,
           mask = (hw2 >>> 10) & 3;
         ins.mn = 'msr';
-        ins.ops = sysName(sysm) + ', ' + REG[n];
+        // APSR, IAPSR, EAPSR, XPSR: mask<1> writes N, Z, C, V, Q, mask<0> GE
+        ins.ops = sysName(sysm) + (sysm <= 3 ? ['', '_g', '_nzcvq', '_nzcvqg'][mask] : '') + ', ' + REG[n];
         ins.ri = [n];
         ins.wf = sysm <= 3;
         ins.x = (c) => {
@@ -2216,8 +2368,11 @@
         return ins;
       }
       if (op === 0x3a) {
+        // hints; op1 (hw2<10:8>) != 0 would be CPS.W, UNDEFINED in M-profile. Unallocated hints execute as NOP.
+        if (hw2 & 0x700) return undef(ins);
         const h = hw2 & 0xff;
-        ins.mn = ['nop.w', 'yield.w', 'wfe.w', 'wfi.w', 'sev.w'][h] || 'nop.w';
+        ins.mn = ['nop.w', 'yield.w', 'wfe.w', 'wfi.w', 'sev.w'][h] || ((h & 0xf0) === 0xf0 ? 'dbg' : 'hint.w');
+        if (h > 4) ins.ops = '#' + ((h & 0xf0) === 0xf0 ? h & 15 : h);
         ins.cls = 'nop';
         ins.x =
           h === 2 || h === 3
@@ -2228,9 +2383,13 @@
         return ins;
       }
       if (op === 0x3b) {
-        const o = (hw2 >>> 4) & 15;
-        ins.mn = { 2: 'clrex', 4: 'dsb', 5: 'dmb', 6: 'isb' }[o] || 'nop';
-        ins.ops = o >= 4 ? 'sy' : '';
+        const o = (hw2 >>> 4) & 15,
+          opt = hw2 & 15;
+        ins.mn = { 2: 'clrex', 4: 'dsb', 5: 'dmb', 6: 'isb' }[o];
+        if (!ins.mn) return undef(ins);
+        // every option behaves as SY on Cortex-M; the text keeps the encoded one
+        if (o === 6) ins.ops = opt === 15 ? 'sy' : '#' + opt;
+        else if (o >= 4) ins.ops = BARRIER[opt] || '#' + opt;
         ins.cls = 'alu';
         ins.x =
           o === 2
@@ -2291,6 +2450,17 @@
 
   // ---- Armv8.1-M low-overhead loops (Cortex-M55/M85): DLS/WLS start a loop with LR = count, LE closes it.
   // The *TP forms are the tail-predicated variants for Helium: LR counts elements, LETP subtracts a vector's worth.
+  /** FPSCR.LTPSIZE = sz (DLSTP/WLSTP: element size 0-3; LETP at loop end, LCTP: 4). */
+  function setLtp(c, sz) {
+    c.ltp = sz < 4 ? 16 >>> sz : 0;
+    if (c.mve) c.fpscr = ((c.fpscr & ~0x70000) | (sz << 16)) >>> 0;
+  }
+  /** LE without tail predication requires FPSCR.LTPSIZE = 4, otherwise UsageFault (INVSTATE). */
+  function ltpBad(c) {
+    if (!c.mve || ((c.fpscr >>> 16) & 7) === 4) return false;
+    c.fault('UsageFault (INVSTATE): LE przy FPSCR.LTPSIZE ≠ 4 (pętla bez predykcji ogona) @' + hx(c.pc));
+    return true;
+  }
   function lob32(ins, hw1, hw2, a) {
     const n = hw1 & 15,
       lo = hw1 & 0x7f,
@@ -2298,13 +2468,14 @@
       imm = (((hw2 >>> 1) & 0x3ff) << 2) | (((hw2 >>> 11) & 1) << 1),
       size = (lo >>> 4) & 3;
     const elems = (c) => c.ltp || 1;
+    if (n === 15 && lo & 0x40) return undef(ins, 'UNPREDICTABLE: WLS/DLS z PC');
     if (n === 15) {
       if (!label) {
         if (lo !== 0x0f || (hw2 & 0x1ffe) !== 0) return undef(ins);
         ins.mn = 'lctp';
         ins.cls = 'nop';
         ins.x = (c) => {
-          c.ltp = 0;
+          setLtp(c, 4);
         };
         return ins;
       }
@@ -2318,6 +2489,7 @@
         ins.ops = hx(tgt);
         ins.br = 'b';
         ins.x = (c) => {
+          if (ltpBad(c)) return;
           c.nextPC = tgt;
           c.taken = true;
         };
@@ -2330,12 +2502,13 @@
       ins.ri = [14];
       ins.wi = [14];
       ins.x = (c) => {
+        if (!tp && ltpBad(c)) return;
         const step = tp ? elems(c) : 1;
         if (c.r[14] > step) {
           c.r[14] = (c.r[14] - step) >>> 0;
           c.nextPC = tgt;
           c.taken = true;
-        } else if (tp) c.ltp = 0;
+        } else if (tp) setLtp(c, 4);
       };
       return ins;
     }
@@ -2344,17 +2517,21 @@
       tp = !(lo & 0x40);
     if (!wls && !tp) return undef(ins);
     const sfx = tp ? '.' + [8, 16, 32, 64][size] : '';
-    const per = tp ? 16 >>> size : 0;
     ins.ri = [n];
     ins.wi = [14];
     if (!label) {
       if ((hw2 & 0x1ffe) !== 0) return undef(ins);
       ins.mn = (tp ? 'dlstp' : 'dls') + sfx;
       ins.ops = 'lr, ' + REG[n];
-      ins.x = (c) => {
-        c.r[14] = c.r[n];
-        c.ltp = per;
-      };
+      // DLS leaves FPSCR.LTPSIZE as it is, DLSTP sets it to the element size
+      ins.x = tp
+        ? (c) => {
+            c.r[14] = c.r[n];
+            setLtp(c, size);
+          }
+        : (c) => {
+            c.r[14] = c.r[n];
+          };
       return ins;
     }
     const tgt = (a + 4 + imm) >>> 0;
@@ -2369,11 +2546,26 @@
         c.taken = true;
       } else {
         c.r[14] = c.r[n];
-        c.ltp = per;
+        if (tp) setLtp(c, size);
       }
     };
     return ins;
   }
+  // DMB/DSB options (all act as SY on Cortex-M)
+  const BARRIER = {
+    15: 'sy',
+    14: 'st',
+    13: 'ld',
+    11: 'ish',
+    10: 'ishst',
+    9: 'ishld',
+    7: 'nsh',
+    6: 'nshst',
+    5: 'nshld',
+    3: 'osh',
+    2: 'oshst',
+    1: 'oshld',
+  };
   function sysName(s) {
     return (
       {
@@ -2391,6 +2583,17 @@
         18: 'basepri_max',
         19: 'faultmask',
         20: 'control',
+        10: 'msplim',
+        11: 'psplim',
+        0x88: 'msp_ns',
+        0x89: 'psp_ns',
+        0x8a: 'msplim_ns',
+        0x8b: 'psplim_ns',
+        0x90: 'primask_ns',
+        0x91: 'basepri_ns',
+        0x93: 'faultmask_ns',
+        0x94: 'control_ns',
+        0x98: 'sp_ns',
       }[s] || 'sys' + s
     );
   }
@@ -2423,10 +2626,19 @@
           ? 'h'
           : 'w';
     if (!kind) return undef(ins);
-    // preload hints (PLD/PLI): load byte/half to PC
+    // preload hints: byte loads to PC are PLD/PLI, halfword loads to PC unallocated memory hints (NOP); the forms
+    // with writeback and LDRBT/LDRHT to PC are UNPREDICTABLE
     if (L && t === 15 && kind !== 'w') {
-      ins.mn = Sg ? 'pli' : 'pld';
-      ins.ops = '[' + REG[n] + ']';
+      const imm8 = hw2 & 0xff;
+      let addr = null;
+      if (n === 15) addr = '[pc, #' + (A ? '' : '-') + (hw2 & 0xfff) + ']';
+      else if (A) addr = '[' + REG[n] + (hw2 & 0xfff ? ', #' + (hw2 & 0xfff) : '') + ']';
+      else if ((hw2 & 0xf00) === 0xc00) addr = '[' + REG[n] + ', #-' + imm8 + ']';
+      else if (!(hw2 & 0xfc0))
+        addr = '[' + REG[n] + ', ' + REG[hw2 & 15] + ((hw2 >>> 4) & 3 ? ', lsl #' + ((hw2 >>> 4) & 3) : '') + ']';
+      if (addr === null) return undef(ins, 'UNPREDICTABLE: ładowanie do PC');
+      ins.mn = kind === 'b' ? 'pld' : kind === 'sb' ? 'pli' : 'nop.w';
+      ins.ops = kind === 'b' || kind === 'sb' ? addr : '';
       ins.cls = 'nop';
       ins.x = (c) => {};
       return ins;
@@ -2598,6 +2810,7 @@
     if ((op1 & 0xc) === 8 && (op2 & 0xc) === 8) {
       const o1 = op1 & 3,
         o2 = op2 & 3;
+      if (o1 & 1 && n !== m) return undef(ins, 'UNPREDICTABLE: dwa różne pola Rm');
       ins.ri = [n, m];
       ins.wi = [d];
       if (o1 === 0) {
@@ -2743,6 +2956,7 @@
       d = (hw2 >>> 8) & 15,
       op2 = (hw2 >>> 4) & 3,
       m = hw2 & 15;
+    if (hw2 & 0xc0) return undef(ins);
     ins.cls = 'mul';
     ins.wi = [d];
     const acc = ra !== 15;
@@ -2923,6 +3137,8 @@
       ins.ops = R4;
       ins.ri = [n, m];
       ins.x = (c) => {
+        c.mulA = c.r[n] | 0;
+        c.mulB = c.r[m] | 0;
         smul64(c.r[n], c.r[m]);
         c.r[lo] = LO;
         c.r[hi] = HI;
@@ -2934,6 +3150,8 @@
       ins.ops = R4;
       ins.ri = [n, m];
       ins.x = (c) => {
+        c.mulA = c.r[n];
+        c.mulB = c.r[m];
         umul64(c.r[n], c.r[m]);
         c.r[lo] = LO;
         c.r[hi] = HI;
@@ -2946,6 +3164,8 @@
       ins.ops = R4;
       ins.cls = 'mac';
       ins.x = (c) => {
+        c.mulA = c.r[n] | 0;
+        c.mulB = c.r[m] | 0;
         smul64(c.r[n], c.r[m]);
         add64(c.r[hi], c.r[lo], HI, LO);
         c.r[lo] = LO;
@@ -2958,6 +3178,8 @@
       ins.ops = R4;
       ins.cls = 'mac';
       ins.x = (c) => {
+        c.mulA = c.r[n];
+        c.mulB = c.r[m];
         umul64(c.r[n], c.r[m]);
         add64(c.r[hi], c.r[lo], HI, LO);
         c.r[lo] = LO;
@@ -3012,7 +3234,17 @@
   }
 
   // ================================================================ FP (FPv4-SP / FPv5)
+  // Cortex-M FPUs have 16 double registers: an encoding naming D16-D31 is UNDEFINED
+  const HIGH_D = /\bd(1[6-9]|2\d|3[01])\b/;
   function cop32(ins, hw1, hw2, a) {
+    // VLLDM/VLSTM (lazy FP state of the Secure state) are UNDEFINED without the Security Extension
+    if ((hw1 & 0xffe0) === 0xec20 && (hw2 & 0x0e00) === 0x0a00)
+      return undef(ins, (hw1 & 0x10 ? 'vlldm ' : 'vlstm ') + REG[hw1 & 15] + ': ' + NEED.sec);
+    const r = fpCop(ins, hw1, hw2, a);
+    if (r.cls === 'undef' || !HIGH_D.test(r.ops)) return r;
+    return undef(new Ins(a, 4, ins.raw), r.mn + ' ' + r.ops + ': rejestrów D16-D31 nie ma w Cortex-M');
+  }
+  function fpCop(ins, hw1, hw2, a) {
     const cp = (hw2 >>> 9) & 7;
     if (cp !== 5) return undef(ins, 'koprocesor');
     if (hw1 >>> 12 === 0xf) return fpV8(ins, hw1, hw2);
@@ -3021,7 +3253,7 @@
       if (hw2 & 0x10) return fpXfer32(ins, hw1, hw2);
       return fpDP(ins, hw1, hw2);
     }
-    if ((hw1 & 0x0fe0) === 0x0c40) return fpXfer64(ins, hw1, hw2);
+    if ((hw1 & 0x0fe0) === 0x0c40) return (hw2 & 0xd0) === 0x10 ? fpXfer64(ins, hw1, hw2) : undef(ins);
     if ((b118 & 0xe) === 0xc) return fpLS(ins, hw1, hw2, a);
     return undef(ins);
   }
@@ -3116,13 +3348,13 @@
         ins.ri = [t];
         ins.wfp = true;
         ins.x = (c) => {
-          c.fpscr = c.r[t] >>> 0;
+          c.setFpscr(c.r[t]);
         };
       }
       return ins;
     }
-    if (C && (A & 6) === 0) {
-      // VMOV.32 Dd[x], Rt
+    if (C && (A & 6) === 0 && !(hw2 & 0x60)) {
+      // VMOV.32 Dd[x], Rt (8- and 16-bit lanes: MVE)
       const D = N,
         dd = (D << 4) | vn,
         x = A & 1,
@@ -3208,20 +3440,23 @@
       return ins;
     }
     if ((!P && U) || (P && !U && Wb)) {
-      // VLDM/VSTM (incl. VPUSH/VPOP)
+      // VLDM/VSTM (incl. VPUSH/VPOP); an odd imm8 of the D form is FLDMX/FSTMX
       const words = imm8 & ~(sz ? 1 : 0),
         cnt = sz ? imm8 >>> 1 : imm8,
         ia = !P;
+      if (n === 15) return undef(ins, 'UNPREDICTABLE: VLDM/VSTM z PC (w Armv8.1-M VSCCLRM: ' + NEED.sec + ')');
+      if (!cnt || first + words > 32) return undef(ins, 'UNPREDICTABLE: lista rejestrów');
       const regs = [];
       for (let i = 0; i < words; i++) regs.push(first + i);
       const lst = sz
         ? '{' + dname(first / 2) + (cnt > 1 ? '-' + dname(first / 2 + cnt - 1) : '') + '}'
         : '{' + sname(first) + (cnt > 1 ? '-' + sname(first + cnt - 1) : '') + '}';
-      if (n === 13 && Wb && ((ia && L) || (!ia && !L))) {
+      const x = sz && imm8 & 1 ? 'x' : '';
+      if (n === 13 && Wb && ((ia && L) || (!ia && !L)) && !x) {
         ins.mn = L ? 'vpop' : 'vpush';
         ins.ops = lst;
       } else {
-        ins.mn = (L ? 'vldm' : 'vstm') + (ia ? 'ia' : 'db');
+        ins.mn = x ? (L ? 'fldm' : 'fstm') + (ia ? 'iax' : 'dbx') : (L ? 'vldm' : 'vstm') + (ia ? 'ia' : 'db');
         ins.ops = REG[n] + (Wb ? '!' : '') + ', ' + lst;
       }
       ins.cls = L ? 'fploadm' : 'fpstorem';
@@ -3232,8 +3467,11 @@
       ins.wi = Wb ? [n] : E;
       if (L) ins.ws = regs;
       else ins.rs = regs;
+      // the address and the writeback move by imm32 = imm8 * 4 even for FLDMX/FSTMX (odd imm8, D registers),
+      // which transfer only imm8 DIV 2 doublewords
+      const span = 4 * imm8;
       ins.x = (c) => {
-        let ad = ia ? c.r[n] : (c.r[n] - 4 * words) >>> 0;
+        let ad = ia ? c.r[n] : (c.r[n] - span) >>> 0;
         const start = ad;
         c.ea = ad;
         needAlign(c, ad, 4);
@@ -3242,7 +3480,7 @@
           else c.mem.w32(ad, c.s[first + i]);
           ad = (ad + 4) >>> 0;
         }
-        if (Wb) c.r[n] = ia ? ad : start;
+        if (Wb) c.r[n] = ia ? (start + span) >>> 0 : start;
       };
       return ins;
     }
@@ -3900,9 +4138,13 @@
       this.V = 0;
       this.Q = 0;
       this.GE = 0;
-      this.fpscr = 0;
+      // FPSCR with the Armv8.1-M fields (QC, FZ16, LTPSIZE = 4 at reset); noMve() drops them for M4/M7/M33
+      this.mve = true;
+      this.fpscrMask = 0xffcf009f;
+      this.fpscr = 0x00040000;
       this.excl = -1; // exclusive monitor: address tagged by LDREX/LDAEX (-1 = open)
-      // MVE (Cortex-M55): VPR.P0 predicate (bit per byte lane), VPT block mask, LTPSIZE as elements per vector
+      // MVE (Cortex-M55): VPR.P0 predicate (bit per byte lane), VPT block mask, FPSCR.LTPSIZE as elements per
+      // vector (0 = LTPSIZE 4, no tail predication); setFpscr/setLtp keep both views in step
       this.p0 = 0;
       this.vptMask = 0;
       this.ltp = 0;
@@ -3911,12 +4153,16 @@
       this.basepri = 0;
       this.control = 0;
       this.ipsr = 0;
+      // R13 is the selected stack pointer; the other one is banked here (psp in Handler mode or with
+      // CONTROL.SPSEL = 0, mspB while Thread mode runs on the process stack)
       this.psp = 0;
+      this.mspB = 0;
       this.sys = {};
       this.exc = null;
       this.sleep = 0;
       this.strict = false;
       this.fpca = 0;
+      this.isa = ISA_FULL; // instruction set of the core (isaOf), set by Machine.run
       this.it = 0;
       this.inIT = false;
       this.itNew = -1;
@@ -3934,6 +4180,24 @@
       this.timer = null;
       this.divA = 0;
       this.divB = 1;
+      // operands of the last UMULL/SMULL/UMLAL/SMLAL (Cortex-M3 terminates long multiplies early)
+      this.mulA = 0;
+      this.mulB = 0;
+    }
+    /** Core without MVE (Cortex-M4/M7/M33): FPSCR has no QC, FZ16 and LTPSIZE fields (RES0). */
+    noMve() {
+      this.mve = false;
+      this.fpscrMask = 0xf7c0009f;
+      this.fpscr &= this.fpscrMask;
+      this.ltp = 0;
+    }
+    /** FPSCR write (VMSR, VLDR, exception return): only implemented bits change; LTPSIZE drives tail predication. */
+    setFpscr(v) {
+      this.fpscr = (v & this.fpscrMask) >>> 0;
+      if (this.mve) {
+        const sz = (v >>> 16) & 7;
+        this.ltp = sz < 4 ? 16 >>> sz : 0;
+      }
     }
     apsr() {
       return (
@@ -3954,14 +4218,34 @@
             : ' (ARMv6-M nie obsługuje niewyrównanych dostępów)'),
       );
     }
+    /** Thread mode with CONTROL.SPSEL = 1: R13 is SP_process. */
+    onPsp() {
+      return !this.ipsr && (this.control & 2) !== 0;
+    }
+    /** CONTROL.SPSEL write: R13 switches between SP_main and SP_process, the other one is banked. */
+    setSpsel(on) {
+      const was = this.onPsp();
+      this.control = (this.control & ~2) | (on ? 2 : 0);
+      const now = this.onPsp();
+      if (was === now) return;
+      if (now) {
+        this.mspB = this.r[13];
+        this.r[13] = this.psp;
+      } else {
+        this.psp = this.r[13];
+        this.r[13] = this.mspB;
+      }
+    }
     msr(sysm, v) {
       v >>>= 0;
       switch (sysm) {
         case 8:
-          this.r[13] = v & ~3;
+          if (this.onPsp()) this.mspB = v & ~3;
+          else this.r[13] = v & ~3;
           break;
         case 9:
-          this.psp = v & ~3;
+          if (this.onPsp()) this.r[13] = v & ~3;
+          else this.psp = v & ~3;
           break;
         case 16:
           this.primask = v & 1;
@@ -3976,7 +4260,9 @@
           this.faultmask = v & 1;
           break;
         case 20:
-          this.control = (this.control & 4) | (v & 3) | (v & 4);
+          // CONTROL: nPRIV (bit 0), SPSEL (bit 1, writable in Thread mode only), FPCA (bit 2)
+          this.control = (this.control & ~1) | (v & 1);
+          if (!this.ipsr) this.setSpsel(v & 2);
           this.fpca = (v >>> 2) & 1;
           break;
         default:
@@ -3987,9 +4273,9 @@
     mrs(sysm) {
       switch (sysm) {
         case 8:
-          return this.r[13];
+          return this.onPsp() ? this.mspB : this.r[13];
         case 9:
-          return this.psp;
+          return this.onPsp() ? this.r[13] : this.psp;
         case 16:
           return this.primask;
         case 17:
@@ -4020,8 +4306,8 @@
       let ins = pg[k];
       if (ins !== null) return ins;
       const hw = this.mem.r16(a);
-      if (hw >>> 11 >= 0x1d) ins = d32(hw, this.mem.r16(a + 2), a, inIT);
-      else ins = d16(hw, a, inIT);
+      if (hw >>> 11 >= 0x1d) ins = d32(hw, this.mem.r16(a + 2), a, inIT, this.isa);
+      else ins = d16(hw, a, inIT, this.isa);
       annotate(ins);
       pg[k] = ins;
       return ins;
@@ -4082,8 +4368,9 @@
     }
   }
 
-  // Linear-sweep disassembly honoring IT blocks; ranges = [[start,end],...] of code ($t)
-  function disasm(mem, start, end, cache) {
+  // Linear-sweep disassembly honoring IT blocks; ranges = [[start,end],...] of code ($t).
+  // isa: instruction set of the core (isaOf); without it every encoding up to Armv8.1-M is decoded.
+  function disasm(mem, start, end, cache, isa) {
     const out = [];
     let a = start >>> 0,
       it = 0,
@@ -4095,7 +4382,7 @@
       const inIT = (it & 0xf) !== 0;
       let ins = cache ? cache.get(a) : null;
       if (!ins) {
-        ins = annotate(is32 ? d32(hw, mem.r16(a + 2), a, inIT) : d16(hw, a, inIT));
+        ins = annotate(is32 ? d32(hw, mem.r16(a + 2), a, inIT, isa) : d16(hw, a, inIT, isa));
         if (cache) cache.set(a, ins);
       }
       ins.itc = inIT ? it >>> 4 : -1;
@@ -4145,6 +4432,8 @@
     bitsf32,
     d16,
     d32,
+    isaOf,
+    ISA_FULL,
     annotate,
     // shared with mve.js (FP16 scalar instructions, vector loads)
     fp: { NANF, nanPick, nanFused, nanChained, nanMinMax, nanConvert, fmaOdd, fma64, keepSign },

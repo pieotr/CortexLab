@@ -64,6 +64,9 @@ void cl_dwt_init(void)
 {
 #ifndef CL_SIM
   CL_DEMCR |= (1u << 24);   /* TRCENA */
+#  if defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__) || defined(__ARM_ARCH_8M_MAIN__) || defined(__ARM_ARCH_8_1M_MAIN__)
+  CL_DWT_LAR = 0xC5ACCE55u; /* Cortex-M7: DWT zablokowany po resecie (Lock Access Register); gdzie indziej RAZ/WI */
+#  endif
   CL_DWT_CYCCNT = 0;
   CL_DWT_CTRL |= 1u;        /* CYCCNTENA */
 #endif

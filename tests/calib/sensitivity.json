@@ -1,0 +1,1187 @@
+{
+ "_doc": "Cykle na kopię, które zmieniają się po zmianie jednego parametru modelu (rdzeń → \"parametr=wartość\" → przypadki). Generuje: python3 tests/calib/run.py --sensitivity tests/calib/sensitivity.json",
+ "_base": {
+  "m0": {
+   "branchP": 2,
+   "blP": 3,
+   "bxP": 2,
+   "popPcP": 3,
+   "alignP": 0,
+   "ldPcP": 3,
+   "itFold": 0,
+   "aguPenalty": 0,
+   "ldAguPenalty": 0,
+   "ldCycles": 2,
+   "ldPipelined": 2,
+   "stImmCycles": 2,
+   "stRegCycles": 2,
+   "mulCycles": 1,
+   "mulLat": 1,
+   "mlaCycles": 1,
+   "longMulFast": 1,
+   "longMacFast": 1,
+   "shiftLat": 0,
+   "divMin": 2,
+   "fpOoo": 1,
+   "fpStCycles": 1,
+   "fpLdCycles": 2,
+   "fpLdDCycles": 3,
+   "fpMacOcc": 3,
+   "fpMacLat": 4,
+   "fpMacAccLat": 3,
+   "fpArithLat": 1,
+   "fpAddLat": 2,
+   "fpMulLat": 2,
+   "fpCmpLat": 1,
+   "fpMovLat": 1,
+   "fpXferCycles": 2,
+   "fpCvtLat": 2,
+   "fpDivOcc": 14,
+   "fpDivLat": 15
+  },
+  "m0p": {
+   "branchP": 1,
+   "blP": 2,
+   "bxP": 1,
+   "popPcP": 2,
+   "alignP": 0,
+   "ldPcP": 3,
+   "itFold": 0,
+   "aguPenalty": 0,
+   "ldAguPenalty": 0,
+   "ldCycles": 2,
+   "ldPipelined": 2,
+   "stImmCycles": 2,
+   "stRegCycles": 2,
+   "mulCycles": 1,
+   "mulLat": 1,
+   "mlaCycles": 1,
+   "longMulFast": 1,
+   "longMacFast": 1,
+   "shiftLat": 0,
+   "divMin": 2,
+   "fpOoo": 1,
+   "fpStCycles": 1,
+   "fpLdCycles": 2,
+   "fpLdDCycles": 3,
+   "fpMacOcc": 3,
+   "fpMacLat": 4,
+   "fpMacAccLat": 3,
+   "fpArithLat": 1,
+   "fpAddLat": 2,
+   "fpMulLat": 2,
+   "fpCmpLat": 1,
+   "fpMovLat": 1,
+   "fpXferCycles": 2,
+   "fpCvtLat": 2,
+   "fpDivOcc": 14,
+   "fpDivLat": 15
+  },
+  "m3": {
+   "branchP": 1,
+   "blP": 1,
+   "bxP": 2,
+   "popPcP": 3,
+   "alignP": 1,
+   "ldPcP": 3,
+   "itFold": 1,
+   "aguPenalty": 1,
+   "ldAguPenalty": 0,
+   "ldCycles": 2,
+   "ldPipelined": 1,
+   "stImmCycles": 1,
+   "stRegCycles": 2,
+   "mulCycles": 1,
+   "mulLat": 1,
+   "mlaCycles": 2,
+   "longMulFast": 3,
+   "longMacFast": 4,
+   "shiftLat": 0,
+   "divMin": 2,
+   "fpOoo": 1,
+   "fpStCycles": 1,
+   "fpLdCycles": 2,
+   "fpLdDCycles": 3,
+   "fpMacOcc": 3,
+   "fpMacLat": 4,
+   "fpMacAccLat": 3,
+   "fpArithLat": 1,
+   "fpAddLat": 2,
+   "fpMulLat": 2,
+   "fpCmpLat": 1,
+   "fpMovLat": 1,
+   "fpXferCycles": 2,
+   "fpCvtLat": 2,
+   "fpDivOcc": 14,
+   "fpDivLat": 15
+  },
+  "m4": {
+   "branchP": 1,
+   "blP": 1,
+   "bxP": 2,
+   "popPcP": 3,
+   "alignP": 1,
+   "ldPcP": 3,
+   "itFold": 1,
+   "aguPenalty": 1,
+   "ldAguPenalty": 0,
+   "ldCycles": 2,
+   "ldPipelined": 1,
+   "stImmCycles": 1,
+   "stRegCycles": 2,
+   "mulCycles": 1,
+   "mulLat": 1,
+   "mlaCycles": 1,
+   "longMulFast": 1,
+   "longMacFast": 1,
+   "shiftLat": 0,
+   "divMin": 2,
+   "fpOoo": 1,
+   "fpStCycles": 1,
+   "fpLdCycles": 2,
+   "fpLdDCycles": 3,
+   "fpMacOcc": 3,
+   "fpMacLat": 4,
+   "fpMacAccLat": 3,
+   "fpArithLat": 1,
+   "fpAddLat": 2,
+   "fpMulLat": 2,
+   "fpCmpLat": 1,
+   "fpMovLat": 1,
+   "fpXferCycles": 2,
+   "fpCvtLat": 2,
+   "fpDivOcc": 14,
+   "fpDivLat": 15
+  },
+  "m33": {
+   "branchP": 1,
+   "blP": 1,
+   "bxP": 2,
+   "popPcP": 3,
+   "alignP": 1,
+   "ldPcP": 3,
+   "itFold": 1,
+   "aguPenalty": 1,
+   "ldAguPenalty": 0,
+   "ldCycles": 2,
+   "ldPipelined": 1,
+   "stImmCycles": 1,
+   "stRegCycles": 2,
+   "mulCycles": 1,
+   "mulLat": 1,
+   "mlaCycles": 1,
+   "longMulFast": 1,
+   "longMacFast": 1,
+   "shiftLat": 0,
+   "divMin": 2,
+   "fpOoo": 1,
+   "fpStCycles": 1,
+   "fpLdCycles": 2,
+   "fpLdDCycles": 3,
+   "fpMacOcc": 3,
+   "fpMacLat": 4,
+   "fpMacAccLat": 3,
+   "fpArithLat": 1,
+   "fpAddLat": 2,
+   "fpMulLat": 2,
+   "fpCmpLat": 1,
+   "fpMovLat": 1,
+   "fpXferCycles": 2,
+   "fpCvtLat": 2,
+   "fpDivOcc": 14,
+   "fpDivLat": 15
+  },
+  "m7": {
+   "branchP": 2,
+   "blP": 2,
+   "bxP": 2,
+   "popPcP": 3,
+   "alignP": 0,
+   "ldPcP": 3,
+   "itFold": 1,
+   "aguPenalty": 0,
+   "ldAguPenalty": 1,
+   "ldCycles": 2,
+   "ldPipelined": 1,
+   "ldLat": 2,
+   "stImmCycles": 1,
+   "stRegCycles": 2,
+   "mulCycles": 1,
+   "mulLat": 2,
+   "mlaCycles": 1,
+   "longMulFast": 1,
+   "longMacFast": 1,
+   "shiftLat": 1,
+   "divMin": 2,
+   "fpOoo": 1,
+   "fpStCycles": 1,
+   "fpLdCycles": 2,
+   "fpLdDCycles": 3,
+   "fpMacOcc": 1,
+   "fpMacLat": 5,
+   "fpMacAccLat": 3,
+   "fpArithLat": 3,
+   "fpAddLat": 3,
+   "fpMulLat": 3,
+   "fpCmpLat": 3,
+   "fpMovLat": 1,
+   "fpXferCycles": 2,
+   "fpCvtLat": 3,
+   "fpDivOcc": 16,
+   "fpDivLat": 18
+  }
+ },
+ "m0": {
+  "branchP=1": {
+   "b_fwd": 2,
+   "bl_bxlr": 6,
+   "blx_bxlr": 5,
+   "loop_subs_bne": 3,
+   "b_unal16": 3,
+   "dual_mov_b": 3
+  },
+  "branchP=3": {
+   "b_fwd": 4,
+   "bl_bxlr": 8,
+   "blx_bxlr": 7,
+   "loop_subs_bne": 5,
+   "b_unal16": 5,
+   "dual_mov_b": 5
+  },
+  "blP=2": {
+   "bl_bxlr": 6,
+   "bl_pushpop": 12
+  },
+  "blP=4": {
+   "bl_bxlr": 8,
+   "bl_pushpop": 14
+  },
+  "bxP=1": {
+   "blx_bxlr": 5
+  },
+  "bxP=3": {
+   "blx_bxlr": 7
+  },
+  "popPcP=2": {
+   "bl_pushpop": 12
+  },
+  "popPcP=4": {
+   "bl_pushpop": 14
+  },
+  "aguPenalty=1": {
+   "agu": 4
+  },
+  "ldAguPenalty=1": {
+   "ldr_ldr_dep": 5
+  },
+  "ldCycles=1": {
+   "ldr_x4": 4,
+   "ldr_use": 2,
+   "agu": 2,
+   "ldr_ldr_dep": 2,
+   "ldr_alu_ldr": 3,
+   "dual_add_ldr": 2,
+   "dual_ldr_add": 2,
+   "dual_ldr_ldr": 2
+  },
+  "ldCycles=3": {
+   "ldr_use": 4,
+   "agu": 4,
+   "ldr_ldr_dep": 5,
+   "ldr_alu_ldr": 6,
+   "dual_add_ldr": 4,
+   "dual_ldr_add": 4
+  },
+  "ldPipelined=1": {
+   "ldr_x4": 4,
+   "ldr_ldr_dep": 3,
+   "ldr_alu_ldr": 4,
+   "dual_ldr_ldr": 2
+  },
+  "stImmCycles=1": {
+   "str_x2": 2,
+   "dual_add_str": 2
+  },
+  "stImmCycles=3": {
+   "str_x2": 6,
+   "dual_add_str": 4
+  },
+  "mulCycles=2": {
+   "muls": 2
+  },
+  "mulLat=2": {
+   "muls": 2
+  }
+ },
+ "m0p": {
+  "branchP=0": {
+   "b_fwd": 1,
+   "bl_bxlr": 4,
+   "blx_bxlr": 3,
+   "loop_subs_bne": 2,
+   "b_unal16": 2,
+   "dual_mov_b": 2
+  },
+  "branchP=2": {
+   "b_fwd": 3,
+   "bl_bxlr": 6,
+   "blx_bxlr": 5,
+   "loop_subs_bne": 4,
+   "b_unal16": 4,
+   "dual_mov_b": 4
+  },
+  "blP=1": {
+   "bl_bxlr": 4,
+   "bl_pushpop": 10
+  },
+  "blP=3": {
+   "bl_bxlr": 6,
+   "bl_pushpop": 12
+  },
+  "bxP=0": {
+   "blx_bxlr": 2
+  },
+  "bxP=2": {
+   "blx_bxlr": 5
+  },
+  "popPcP=1": {
+   "bl_pushpop": 10
+  },
+  "popPcP=3": {
+   "bl_pushpop": 12
+  },
+  "aguPenalty=1": {
+   "agu": 4
+  },
+  "ldAguPenalty=1": {
+   "ldr_ldr_dep": 5
+  },
+  "ldCycles=1": {
+   "ldr_x4": 4,
+   "ldr_use": 2,
+   "agu": 2,
+   "ldr_ldr_dep": 2,
+   "ldr_alu_ldr": 3,
+   "dual_add_ldr": 2,
+   "dual_ldr_add": 2,
+   "dual_ldr_ldr": 2
+  },
+  "ldCycles=3": {
+   "ldr_use": 4,
+   "agu": 4,
+   "ldr_ldr_dep": 5,
+   "ldr_alu_ldr": 6,
+   "dual_add_ldr": 4,
+   "dual_ldr_add": 4
+  },
+  "ldPipelined=1": {
+   "ldr_x4": 4,
+   "ldr_ldr_dep": 3,
+   "ldr_alu_ldr": 4,
+   "dual_ldr_ldr": 2
+  },
+  "stImmCycles=1": {
+   "str_x2": 2,
+   "dual_add_str": 2
+  },
+  "stImmCycles=3": {
+   "str_x2": 6,
+   "dual_add_str": 4
+  },
+  "mulCycles=2": {
+   "muls": 2
+  },
+  "mulLat=2": {
+   "muls": 2
+  }
+ },
+ "m3": {
+  "branchP=0": {
+   "b_fwd": 1,
+   "bl_bxlr": 3,
+   "blx_bxlr": 4,
+   "loop_subs_bne": 2,
+   "b_unal16": 2,
+   "dual_mov_b": 2,
+   "b_al32": 3,
+   "b_unal32": 3,
+   "loop_al32": 2,
+   "loop_unal32": 2
+  },
+  "branchP=2": {
+   "b_fwd": 3,
+   "bl_bxlr": 5,
+   "blx_bxlr": 6,
+   "loop_subs_bne": 4,
+   "b_unal16": 4,
+   "dual_mov_b": 4,
+   "b_al32": 5,
+   "b_unal32": 6,
+   "loop_al32": 4,
+   "loop_unal32": 5
+  },
+  "blP=0": {
+   "bl_pushpop": 10
+  },
+  "blP=2": {
+   "bl_bxlr": 5,
+   "bl_pushpop": 12
+  },
+  "bxP=1": {
+   "blx_bxlr": 4
+  },
+  "bxP=3": {
+   "blx_bxlr": 6
+  },
+  "popPcP=2": {
+   "bl_pushpop": 10
+  },
+  "popPcP=4": {
+   "bl_pushpop": 12
+  },
+  "alignP=0": {
+   "b_unal32": 4,
+   "loop_unal32": 3
+  },
+  "alignP=2": {
+   "b_unal32": 6,
+   "loop_unal32": 5
+  },
+  "itFold=0": {
+   "it_fold": 3
+  },
+  "aguPenalty=0": {
+   "agu": 3
+  },
+  "aguPenalty=2": {
+   "agu": 5
+  },
+  "ldAguPenalty=1": {
+   "ldr_ldr_dep": 4
+  },
+  "ldCycles=1": {
+   "ldr_use": 2,
+   "agu": 3,
+   "ldr_ldr_dep": 2,
+   "ldr_alu_ldr": 3,
+   "dual_add_ldr": 2,
+   "dual_ldr_add": 2,
+   "ldr_unal": 4,
+   "ldr_str": 2
+  },
+  "ldCycles=3": {
+   "ldr_use": 4,
+   "agu": 5,
+   "ldr_ldr_dep": 4,
+   "ldr_alu_ldr": 5,
+   "dual_add_ldr": 4,
+   "dual_ldr_add": 4,
+   "ldr_unal": 6,
+   "ldr_str": 4
+  },
+  "ldPipelined=0": {
+   "ldr_x4": 0,
+   "ldr_ldr_dep": 2,
+   "ldr_alu_ldr": 3,
+   "dual_ldr_ldr": 0
+  },
+  "ldPipelined=2": {
+   "ldr_x4": 8,
+   "ldr_ldr_dep": 4,
+   "ldr_alu_ldr": 5,
+   "dual_ldr_ldr": 4
+  },
+  "stImmCycles=0": {
+   "str_x2": 0,
+   "dual_add_str": 1,
+   "ldr_str": 2
+  },
+  "stImmCycles=2": {
+   "str_x2": 4,
+   "dual_add_str": 3,
+   "ldr_str": 4
+  },
+  "mulCycles=2": {
+   "muls": 2
+  },
+  "mulLat=2": {
+   "muls": 2
+  },
+  "mlaCycles=1": {
+   "mla": 1
+  },
+  "mlaCycles=3": {
+   "mla": 3
+  },
+  "longMulFast=2": {
+   "umull": 2
+  },
+  "longMulFast=4": {
+   "umull": 4
+  }
+ },
+ "m4": {
+  "branchP=0": {
+   "b_fwd": 1,
+   "bl_bxlr": 3,
+   "blx_bxlr": 4,
+   "loop_subs_bne": 2,
+   "b_unal16": 2,
+   "dual_mov_b": 2,
+   "b_al32": 3,
+   "b_unal32": 3,
+   "loop_al32": 2,
+   "loop_unal32": 2
+  },
+  "branchP=2": {
+   "b_fwd": 3,
+   "bl_bxlr": 5,
+   "blx_bxlr": 6,
+   "loop_subs_bne": 4,
+   "b_unal16": 4,
+   "dual_mov_b": 4,
+   "b_al32": 5,
+   "b_unal32": 6,
+   "loop_al32": 4,
+   "loop_unal32": 5
+  },
+  "blP=0": {
+   "bl_pushpop": 10
+  },
+  "blP=2": {
+   "bl_bxlr": 5,
+   "bl_pushpop": 12
+  },
+  "bxP=1": {
+   "blx_bxlr": 4
+  },
+  "bxP=3": {
+   "blx_bxlr": 6
+  },
+  "popPcP=2": {
+   "bl_pushpop": 10
+  },
+  "popPcP=4": {
+   "bl_pushpop": 12
+  },
+  "alignP=0": {
+   "b_unal32": 4,
+   "loop_unal32": 3
+  },
+  "alignP=2": {
+   "b_unal32": 6,
+   "loop_unal32": 5
+  },
+  "itFold=0": {
+   "it_fold": 3
+  },
+  "aguPenalty=0": {
+   "agu": 3
+  },
+  "aguPenalty=2": {
+   "agu": 5
+  },
+  "ldAguPenalty=1": {
+   "ldr_ldr_dep": 4
+  },
+  "ldCycles=1": {
+   "ldr_use": 2,
+   "agu": 3,
+   "ldr_ldr_dep": 2,
+   "ldr_alu_ldr": 3,
+   "dual_add_ldr": 2,
+   "dual_ldr_add": 2,
+   "ldr_unal": 4,
+   "ldr_str": 2,
+   "vfma_ldr_alu": 3,
+   "vldr_x4": 8,
+   "ldr_vldr": 3
+  },
+  "ldCycles=3": {
+   "ldr_use": 4,
+   "agu": 5,
+   "ldr_ldr_dep": 4,
+   "ldr_alu_ldr": 5,
+   "dual_add_ldr": 4,
+   "dual_ldr_add": 4,
+   "ldr_unal": 6,
+   "ldr_str": 4,
+   "vfma_ldr_alu": 5
+  },
+  "ldPipelined=0": {
+   "ldr_x4": 0,
+   "ldr_ldr_dep": 2,
+   "ldr_alu_ldr": 3,
+   "dual_ldr_ldr": 0,
+   "vldr_x4": 0,
+   "ldr_vldr": 0
+  },
+  "ldPipelined=2": {
+   "ldr_x4": 8,
+   "ldr_ldr_dep": 4,
+   "ldr_alu_ldr": 5,
+   "dual_ldr_ldr": 4,
+   "vldr_x4": 8,
+   "ldr_vldr": 4
+  },
+  "stImmCycles=0": {
+   "str_x2": 0,
+   "dual_add_str": 1,
+   "ldr_str": 2
+  },
+  "stImmCycles=2": {
+   "str_x2": 4,
+   "dual_add_str": 3,
+   "ldr_str": 4
+  },
+  "mulCycles=2": {
+   "muls": 2,
+   "vfma_mul_alu": 4
+  },
+  "mulLat=2": {
+   "muls": 2,
+   "mla": 2,
+   "smlad": 2,
+   "smlal": 2
+  },
+  "mlaCycles=2": {
+   "mla": 2,
+   "smlad": 2
+  },
+  "longMulFast=0": {
+   "umull": 0
+  },
+  "longMulFast=2": {
+   "umull": 2
+  },
+  "longMacFast=2": {
+   "smlal": 2
+  },
+  "fpOoo=0": {
+   "vfma_2alu": 5,
+   "vfma_ldr_alu": 6,
+   "vfma_mul_alu": 5,
+   "vdiv_8alu": 22,
+   "vfma_1alu": 4,
+   "vfma_3alu": 6,
+   "vfma_4alu": 7,
+   "vfma_2alu_vstr": 6
+  },
+  "fpStCycles=0": {
+   "vfma_vstr": 3,
+   "vadd_vstr": 2,
+   "vstr_x4": 0,
+   "vfma_vstr_dep": 4,
+   "vfma_alu_vstr": 4,
+   "vfma_2alu_vstr": 4,
+   "vadd_alu_vstr": 2,
+   "vadd_2alu_vstr": 3
+  },
+  "fpStCycles=2": {
+   "vfma_vstr": 5,
+   "vadd_vstr": 4,
+   "vstr_x4": 8,
+   "vfma_vstr_dep": 6,
+   "vfma_alu_vstr": 6,
+   "vfma_2alu_vstr": 6,
+   "vadd_alu_vstr": 4,
+   "vadd_2alu_vstr": 5
+  },
+  "fpLdCycles=1": {
+   "vfma_vldr": 4,
+   "vldr_vadd": 2
+  },
+  "fpLdCycles=3": {
+   "vfma_vldr": 6,
+   "vldr_vadd": 4
+  },
+  "fpLdDCycles=2": {
+   "vldr64": 2
+  },
+  "fpLdDCycles=4": {
+   "vldr64": 4
+  },
+  "fpMacOcc=2": {
+   "vfma_x4": 8,
+   "vfma_x8": 16,
+   "vmla_x4": 8,
+   "vfma_vldr": 4,
+   "vfma_vstr": 3,
+   "vfma_vadd": 3
+  },
+  "fpMacOcc=4": {
+   "vfma_acc": 4,
+   "vfma_x4": 16,
+   "vfma_x8": 32,
+   "vmla_acc": 4,
+   "vmla_x4": 16,
+   "vfma_2alu": 4,
+   "vfma_mul_alu": 4,
+   "vfma_vldr": 6,
+   "vfma_vstr": 5,
+   "vfma_vadd": 5,
+   "vfma_1alu": 4
+  },
+  "fpMacLat=3": {
+   "vfma_mul": 6,
+   "vfma_vstr_dep": 4,
+   "vfma_alu_vstr": 4,
+   "vfma_2alu_vstr": 4
+  },
+  "fpMacLat=5": {
+   "vfma_mul": 10,
+   "vfma_vstr_dep": 6,
+   "vfma_alu_vstr": 6,
+   "vfma_2alu_vstr": 6
+  },
+  "fpMacAccLat=4": {
+   "vfma_acc": 4,
+   "vmla_acc": 4,
+   "vfma_2alu": 4,
+   "vfma_mul_alu": 4,
+   "vfma_1alu": 4
+  },
+  "fpAddLat=1": {
+   "vadd_dep": 1,
+   "vadd_vstr": 2
+  },
+  "fpAddLat=3": {
+   "vadd_dep": 3,
+   "vadd_vstr": 4,
+   "vadd_alu_vstr": 4
+  },
+  "fpMulLat=1": {
+   "vmul_vadd": 2,
+   "vmul_dep": 1
+  },
+  "fpMulLat=3": {
+   "vmul_vadd": 4,
+   "vmul_vadd_x2": 5,
+   "vmul_dep": 3
+  },
+  "fpCmpLat=2": {
+   "vcmp_vmrs": 3,
+   "vcmp_vmrs_use": 4
+  },
+  "fpXferCycles=1": {
+   "vmov_rs_use": 2,
+   "vmov_sr_use": 2,
+   "vmov_rs_x2": 2,
+   "vcvt_use": 3
+  },
+  "fpXferCycles=3": {
+   "vmov_rs_use": 4,
+   "vmov_sr_use": 4,
+   "vmov_rs_x2": 6,
+   "vcvt_use": 5
+  },
+  "fpCvtLat=1": {
+   "vcvt_use": 3
+  },
+  "fpCvtLat=3": {
+   "vcvt_use": 5
+  },
+  "fpDivOcc=13": {
+   "vdiv_8alu": 13,
+   "vdiv_vadd": 14,
+   "vsqrt": 13
+  },
+  "fpDivOcc=15": {
+   "vdiv_8alu": 15,
+   "vdiv_vadd": 16,
+   "vsqrt": 15
+  }
+ },
+ "m33": {
+  "branchP=0": {
+   "b_fwd": 1,
+   "bl_bxlr": 3,
+   "blx_bxlr": 4,
+   "loop_subs_bne": 2,
+   "b_unal16": 2,
+   "dual_mov_b": 2,
+   "b_al32": 3,
+   "b_unal32": 3,
+   "loop_al32": 2,
+   "loop_unal32": 2
+  },
+  "branchP=2": {
+   "b_fwd": 3,
+   "bl_bxlr": 5,
+   "blx_bxlr": 6,
+   "loop_subs_bne": 4,
+   "b_unal16": 4,
+   "dual_mov_b": 4,
+   "b_al32": 5,
+   "b_unal32": 6,
+   "loop_al32": 4,
+   "loop_unal32": 5
+  },
+  "blP=0": {
+   "bl_pushpop": 10
+  },
+  "blP=2": {
+   "bl_bxlr": 5,
+   "bl_pushpop": 12
+  },
+  "bxP=1": {
+   "blx_bxlr": 4
+  },
+  "bxP=3": {
+   "blx_bxlr": 6
+  },
+  "popPcP=2": {
+   "bl_pushpop": 10
+  },
+  "popPcP=4": {
+   "bl_pushpop": 12
+  },
+  "alignP=0": {
+   "b_unal32": 4,
+   "loop_unal32": 3
+  },
+  "alignP=2": {
+   "b_unal32": 6,
+   "loop_unal32": 5
+  },
+  "itFold=0": {
+   "it_fold": 3
+  },
+  "aguPenalty=0": {
+   "agu": 3
+  },
+  "aguPenalty=2": {
+   "agu": 5
+  },
+  "ldAguPenalty=1": {
+   "ldr_ldr_dep": 4
+  },
+  "ldCycles=1": {
+   "ldr_use": 2,
+   "agu": 3,
+   "ldr_ldr_dep": 2,
+   "ldr_alu_ldr": 3,
+   "dual_add_ldr": 2,
+   "dual_ldr_add": 2,
+   "ldr_unal": 4,
+   "ldr_str": 2,
+   "vfma_ldr_alu": 3,
+   "vldr_x4": 8,
+   "ldr_vldr": 3
+  },
+  "ldCycles=3": {
+   "ldr_use": 4,
+   "agu": 5,
+   "ldr_ldr_dep": 4,
+   "ldr_alu_ldr": 5,
+   "dual_add_ldr": 4,
+   "dual_ldr_add": 4,
+   "ldr_unal": 6,
+   "ldr_str": 4,
+   "vfma_ldr_alu": 5
+  },
+  "ldPipelined=0": {
+   "ldr_x4": 0,
+   "ldr_ldr_dep": 2,
+   "ldr_alu_ldr": 3,
+   "dual_ldr_ldr": 0,
+   "vldr_x4": 0,
+   "ldr_vldr": 0
+  },
+  "ldPipelined=2": {
+   "ldr_x4": 8,
+   "ldr_ldr_dep": 4,
+   "ldr_alu_ldr": 5,
+   "dual_ldr_ldr": 4,
+   "vldr_x4": 8,
+   "ldr_vldr": 4
+  },
+  "stImmCycles=0": {
+   "str_x2": 0,
+   "dual_add_str": 1,
+   "ldr_str": 2
+  },
+  "stImmCycles=2": {
+   "str_x2": 4,
+   "dual_add_str": 3,
+   "ldr_str": 4
+  },
+  "mulCycles=2": {
+   "muls": 2,
+   "vfma_mul_alu": 4
+  },
+  "mulLat=2": {
+   "muls": 2,
+   "mla": 2,
+   "smlad": 2,
+   "smlal": 2
+  },
+  "mlaCycles=2": {
+   "mla": 2,
+   "smlad": 2
+  },
+  "longMulFast=0": {
+   "umull": 0
+  },
+  "longMulFast=2": {
+   "umull": 2
+  },
+  "longMacFast=2": {
+   "smlal": 2
+  },
+  "fpOoo=0": {
+   "vfma_2alu": 5,
+   "vfma_ldr_alu": 6,
+   "vfma_mul_alu": 5,
+   "vdiv_8alu": 22,
+   "vfma_1alu": 4,
+   "vfma_3alu": 6,
+   "vfma_4alu": 7,
+   "vfma_2alu_vstr": 6
+  },
+  "fpStCycles=0": {
+   "vfma_vstr": 3,
+   "vadd_vstr": 2,
+   "vstr_x4": 0,
+   "vfma_vstr_dep": 4,
+   "vfma_alu_vstr": 4,
+   "vfma_2alu_vstr": 4,
+   "vadd_alu_vstr": 2,
+   "vadd_2alu_vstr": 3
+  },
+  "fpStCycles=2": {
+   "vfma_vstr": 5,
+   "vadd_vstr": 4,
+   "vstr_x4": 8,
+   "vfma_vstr_dep": 6,
+   "vfma_alu_vstr": 6,
+   "vfma_2alu_vstr": 6,
+   "vadd_alu_vstr": 4,
+   "vadd_2alu_vstr": 5
+  },
+  "fpLdCycles=1": {
+   "vfma_vldr": 4,
+   "vldr_vadd": 2
+  },
+  "fpLdCycles=3": {
+   "vfma_vldr": 6,
+   "vldr_vadd": 4
+  },
+  "fpLdDCycles=2": {
+   "vldr64": 2
+  },
+  "fpLdDCycles=4": {
+   "vldr64": 4
+  },
+  "fpMacOcc=2": {
+   "vfma_x4": 8,
+   "vfma_x8": 16,
+   "vmla_x4": 8,
+   "vfma_vldr": 4,
+   "vfma_vstr": 3,
+   "vfma_vadd": 3
+  },
+  "fpMacOcc=4": {
+   "vfma_acc": 4,
+   "vfma_x4": 16,
+   "vfma_x8": 32,
+   "vmla_acc": 4,
+   "vmla_x4": 16,
+   "vfma_2alu": 4,
+   "vfma_mul_alu": 4,
+   "vfma_vldr": 6,
+   "vfma_vstr": 5,
+   "vfma_vadd": 5,
+   "vfma_1alu": 4
+  },
+  "fpMacLat=3": {
+   "vfma_mul": 6,
+   "vfma_vstr_dep": 4,
+   "vfma_alu_vstr": 4,
+   "vfma_2alu_vstr": 4
+  },
+  "fpMacLat=5": {
+   "vfma_mul": 10,
+   "vfma_vstr_dep": 6,
+   "vfma_alu_vstr": 6,
+   "vfma_2alu_vstr": 6
+  },
+  "fpMacAccLat=4": {
+   "vfma_acc": 4,
+   "vmla_acc": 4,
+   "vfma_2alu": 4,
+   "vfma_mul_alu": 4,
+   "vfma_1alu": 4
+  },
+  "fpAddLat=1": {
+   "vadd_dep": 1,
+   "vadd_vstr": 2
+  },
+  "fpAddLat=3": {
+   "vadd_dep": 3,
+   "vadd_vstr": 4,
+   "vadd_alu_vstr": 4
+  },
+  "fpMulLat=1": {
+   "vmul_vadd": 2,
+   "vmul_dep": 1
+  },
+  "fpMulLat=3": {
+   "vmul_vadd": 4,
+   "vmul_vadd_x2": 5,
+   "vmul_dep": 3
+  },
+  "fpCmpLat=2": {
+   "vcmp_vmrs": 3,
+   "vcmp_vmrs_use": 4
+  },
+  "fpXferCycles=1": {
+   "vmov_rs_use": 2,
+   "vmov_sr_use": 2,
+   "vmov_rs_x2": 2,
+   "vcvt_use": 3
+  },
+  "fpXferCycles=3": {
+   "vmov_rs_use": 4,
+   "vmov_sr_use": 4,
+   "vmov_rs_x2": 6,
+   "vcvt_use": 5
+  },
+  "fpCvtLat=1": {
+   "vcvt_use": 3
+  },
+  "fpCvtLat=3": {
+   "vcvt_use": 5
+  },
+  "fpDivOcc=13": {
+   "vdiv_8alu": 13,
+   "vdiv_vadd": 14,
+   "vsqrt": 13
+  },
+  "fpDivOcc=15": {
+   "vdiv_8alu": 15,
+   "vdiv_vadd": 16,
+   "vsqrt": 15
+  }
+ },
+ "m7": {
+  "aguPenalty=1": {
+   "agu": 2,
+   "bl_pushpop": 5
+  },
+  "ldAguPenalty=0": {
+   "ldr_ldr_dep": 3
+  },
+  "ldAguPenalty=2": {
+   "ldr_ldr_dep": 5,
+   "loop_unal32": 1.9375
+  },
+  "ldLat=1": {
+   "ldr_use": 1,
+   "ldr_ldr_dep": 3,
+   "ldr_str": 2,
+   "vldr_vadd": 1
+  },
+  "ldLat=3": {
+   "ldr_use": 3,
+   "ldr_ldr_dep": 5,
+   "ldr_str": 4,
+   "loop_unal32": 1.9375,
+   "vldr_vadd": 3
+  },
+  "mulLat=1": {
+   "muls": 1
+  },
+  "mulLat=3": {
+   "muls": 3,
+   "mla": 2,
+   "smlad": 2,
+   "smlal": 2
+  },
+  "fpMacOcc=2": {
+   "vfma_x4": 8,
+   "vfma_x8": 16,
+   "vmla_x4": 8
+  },
+  "fpMacLat=4": {
+   "vfma_mul": 8,
+   "vfma_vstr_dep": 4,
+   "vfma_alu_vstr": 4,
+   "vfma_2alu_vstr": 4
+  },
+  "fpMacLat=6": {
+   "vfma_mul": 12,
+   "vfma_vstr_dep": 6,
+   "vfma_alu_vstr": 6,
+   "vfma_2alu_vstr": 6
+  },
+  "fpMacAccLat=2": {
+   "vfma_acc": 2,
+   "vmla_acc": 2,
+   "vfma_2alu": 2,
+   "vfma_ldr_alu": 2,
+   "vfma_mul_alu": 2,
+   "vfma_vldr": 2,
+   "vfma_vstr": 2,
+   "vfma_vadd": 2,
+   "vfma_1alu": 2,
+   "vfma_3alu": 2,
+   "vfma_4alu": 2.5
+  },
+  "fpMacAccLat=4": {
+   "vfma_acc": 4,
+   "vmla_acc": 4,
+   "vfma_2alu": 4,
+   "vfma_ldr_alu": 4,
+   "vfma_mul_alu": 4,
+   "vfma_vldr": 4,
+   "vfma_vstr": 4,
+   "vfma_vadd": 4,
+   "vfma_1alu": 4,
+   "vfma_3alu": 4,
+   "vfma_4alu": 4
+  },
+  "fpArithLat=2": {
+   "vcmp_vmrs": 3,
+   "vcvt_use": 2,
+   "vcmp_vmrs_use": 3,
+   "vcmp_alu_vmrs": 3
+  },
+  "fpArithLat=4": {
+   "vcmp_vmrs": 5,
+   "vcvt_use": 4,
+   "vcmp_vmrs_use": 5,
+   "vcmp_alu_vmrs": 5
+  },
+  "fpAddLat=2": {
+   "vadd_dep": 2,
+   "vadd_vstr": 2,
+   "vadd_alu_vstr": 2,
+   "vadd_2alu_vstr": 2
+  },
+  "fpAddLat=4": {
+   "vadd_dep": 4,
+   "vadd_vstr": 4,
+   "vadd_alu_vstr": 4,
+   "vadd_2alu_vstr": 4
+  },
+  "fpMulLat=2": {
+   "vmul_vadd": 3,
+   "vmul_vadd_x2": 4,
+   "vmul_dep": 2
+  },
+  "fpMulLat=4": {
+   "vmul_vadd": 5,
+   "vmul_vadd_x2": 6,
+   "vmul_dep": 4
+  },
+  "fpDivOcc=15": {
+   "vdiv_8alu": 15,
+   "vdiv_vadd": 16
+  },
+  "fpDivOcc=17": {
+   "vdiv_8alu": 17,
+   "vdiv_vadd": 18
+  }
+ }
+}

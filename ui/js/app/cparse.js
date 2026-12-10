@@ -176,17 +176,327 @@
     return { text: txt, name, base, ptr, isConst, restrict: /\brestrict\b|__restrict/.test(txt) };
   }
 
+  // typy liczbowe znane bez definicji w kodzie (stdint, CMSIS, stddef, stdbool); rozmiary jak w arm-none-eabi
+  const NAMED_TYPES = {
+    float32_t: 'f32',
+    float64_t: 'f64',
+    int8_t: 'i8',
+    q7_t: 'i8',
+    uint8_t: 'u8',
+    int16_t: 'i16',
+    q15_t: 'i16',
+    uint16_t: 'u16',
+    int32_t: 'i32',
+    q31_t: 'i32',
+    uint32_t: 'u32',
+    int64_t: 'i64',
+    q63_t: 'i64',
+    uint64_t: 'u64',
+    int_least8_t: 'i8',
+    uint_least8_t: 'u8',
+    int_least16_t: 'i16',
+    uint_least16_t: 'u16',
+    int_least32_t: 'i32',
+    uint_least32_t: 'u32',
+    int_fast32_t: 'i32',
+    uint_fast32_t: 'u32',
+    int_least64_t: 'i64',
+    uint_least64_t: 'u64',
+    int_fast64_t: 'i64',
+    uint_fast64_t: 'u64',
+    size_t: 'u32',
+    ssize_t: 'i32',
+    ptrdiff_t: 'i32',
+    intptr_t: 'i32',
+    uintptr_t: 'u32',
+    bool: 'u8',
+    _Bool: 'u8',
+  };
+  const ARITH_KW = new Set(['signed', 'unsigned', 'char', 'short', 'int', 'long', 'float', 'double']);
+  /** Numeric category (f32, i16, u64…) of a type spelling such as "unsigned long" or "q15_t"; null if unknown. */
   function elemType(base) {
-    const b = base.replace(/\b(signed)\b/g, '').trim();
-    if (/^(float|float32_t)$/.test(b)) return 'f32';
-    if (/^(double|float64_t|long double)$/.test(b)) return 'f64';
-    if (/^(int16_t|q15_t|short|short int)$/.test(b)) return 'i16';
-    if (/^(uint16_t|unsigned short)$/.test(b)) return 'u16';
-    if (/^(int8_t|q7_t|char)$/.test(b)) return 'i8';
-    if (/^(uint8_t|unsigned char)$/.test(b)) return 'u8';
-    if (/^(uint32_t|unsigned|unsigned int|unsigned long|size_t|uintptr_t)$/.test(b)) return 'u32';
-    if (/^(int32_t|q31_t|int|long|long int|intptr_t|ptrdiff_t)$/.test(b)) return 'i32';
-    return null;
+    const toks = String(base)
+      .replace(/\b(const|volatile|restrict|__restrict__|__restrict|register|static|extern|inline)\b/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (!toks.length) return null;
+    if (toks.length === 1 && Object.prototype.hasOwnProperty.call(NAMED_TYPES, toks[0])) return NAMED_TYPES[toks[0]];
+    if (!toks.every((t) => ARITH_KW.has(t))) return null;
+    const n = (w) => toks.filter((t) => t === w).length;
+    if (n('double')) return 'f64'; // także long double (8 bajtów na ARM)
+    if (n('float')) return 'f32';
+    const uns = n('unsigned') > 0;
+    if (n('char')) return uns ? 'u8' : n('signed') ? 'i8' : 'u8'; // char na ARM jest bez znaku
+    if (n('short')) return uns ? 'u16' : 'i16';
+    if (n('long') >= 2) return uns ? 'u64' : 'i64';
+    return uns ? 'u32' : 'i32';
+  }
+
+  /** Source text without comments (string and character literals are kept). */
+  function stripComments(s) {
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === '"' || c === "'") {
+        const st = i;
+        for (i++; i < s.length && s[i] !== c && s[i] !== '\n'; i++) if (s[i] === '\\') i++;
+        out += s.slice(st, i + 1);
+      } else if (c === '/' && s[i + 1] === '/') {
+        while (i < s.length && s[i] !== '\n') i++;
+        if (i < s.length) out += '\n';
+      } else if (c === '/' && s[i + 1] === '*') {
+        const end = s.indexOf('*/', i + 2);
+        const body = end < 0 ? s.slice(i) : s.slice(i, end + 2);
+        out += body.includes('\n') ? '\n'.repeat(body.split('\n').length - 1) : ' ';
+        i = end < 0 ? s.length : end + 1;
+      } else out += c;
+    }
+    return out;
+  }
+
+  /** Preprocessor directive: {dir, name?, path?, sys?, body?, expr?}. */
+  function ppInfo(text) {
+    const t = stripComments(text).replace(/\\\r?\n/g, ' ');
+    const m = t.match(/^\s*#\s*([A-Za-z_]\w*)?\s*([\s\S]*)$/);
+    if (!m) return { dir: '' };
+    const dir = m[1] || '',
+      rest = m[2].trim();
+    if (dir === 'include' || dir === 'include_next') {
+      const p = rest.match(/^([<"])([^>"]*)[>"]/);
+      return { dir: 'include', sys: !!p && p[1] === '<', path: p ? p[2].trim() : null };
+    }
+    if (dir === 'define') {
+      const d = rest.match(/^([A-Za-z_]\w*)(\([^)]*\))?\s*([\s\S]*)$/);
+      return d ? { dir, name: d[1], params: d[2] || null, body: d[3].trim() } : { dir };
+    }
+    if (dir === 'undef' || dir === 'ifdef' || dir === 'ifndef') return { dir, name: (rest.match(/^\w+/) || [''])[0] };
+    return { dir, expr: rest };
+  }
+
+  // ---- declarations: specifier + declarators (typedef, struct/enum, variables, parameters)
+  const STORAGE = new Set([
+    'typedef',
+    'static',
+    'extern',
+    'inline',
+    '__inline',
+    '__inline__',
+    'register',
+    'auto',
+    '_Thread_local',
+    '__thread',
+    '__extension__',
+    'CL_KEEP',
+    'CL_NOINLINE',
+    '__STATIC_INLINE',
+    '__STATIC_FORCEINLINE',
+  ]);
+  const TQUAL = new Set([
+    'const',
+    'volatile',
+    'restrict',
+    '__restrict',
+    '__restrict__',
+    '__RESTRICT',
+    '_Atomic',
+    '__IO',
+    '__I',
+    '__O',
+    '__IM',
+    '__OM',
+    '__IOM',
+    '__packed',
+    '__PACKED',
+  ]);
+  const BUILTIN = new Set([
+    'void',
+    'char',
+    'short',
+    'int',
+    'long',
+    'float',
+    'double',
+    'signed',
+    'unsigned',
+    '_Bool',
+    'bool',
+    '_Complex',
+    '__int128',
+  ]);
+  const attrLike = (T, k) =>
+    T[k] &&
+    T[k].t === 'id' &&
+    /^(__\w+|_Alignas|alignas|CL_[A-Z_]+)$/.test(T[k].v) &&
+    !STORAGE.has(T[k].v) &&
+    !TQUAL.has(T[k].v) &&
+    T[k + 1] &&
+    T[k + 1].v === '(';
+
+  /** One declarator in tokens [a, b): name, pointer depth, array dimensions, function/function-pointer. */
+  function parseDeclarator(T, a, b, src) {
+    const d = { name: '', ptr: 0, dims: [], fn: false, fnptr: false, arrptr: false, a, s: T[a] ? T[a].s : 0, e: 0 };
+    let k = a,
+      eq = -1;
+    for (let j = a, depth = 0; j < b; j++) {
+      const v = T[j].t === 'op' ? T[j].v : '';
+      if (v === '(' || v === '[' || v === '{') depth++;
+      else if (v === ')' || v === ']' || v === '}') depth--;
+      else if (v === '=' && depth === 0) {
+        eq = j;
+        break;
+      }
+    }
+    const end = eq >= 0 ? eq : b;
+    d.init = eq >= 0;
+    d.end = end; // token index after the declarator (before "=")
+    d.e = end > a ? T[end - 1].e : d.s;
+    while (k < end) {
+      const t = T[k];
+      if (t.v === '*') {
+        d.ptr++;
+        k++;
+      } else if (TQUAL.has(t.v) || STORAGE.has(t.v)) k++;
+      else if (attrLike(T, k)) k = matchClose(T, k + 1) + 1;
+      else if (t.v === '(') {
+        // (*name)(...) albo (*name)[...]
+        const c = matchClose(T, k);
+        const inner = parseDeclarator(T, k + 1, c, src);
+        d.name = inner.name;
+        d.dims = inner.dims;
+        const after = T[c + 1];
+        if (inner.ptr > 0 && after && after.v === '(') {
+          d.fnptr = true;
+          d.ptr = inner.ptr;
+        } else if (inner.ptr > 0 && after && after.v === '[') {
+          d.arrptr = true;
+          d.ptr = inner.ptr - 1 + d.ptr;
+          for (let j = c + 1; j < end && T[j].v === '['; ) {
+            const cc = matchClose(T, j);
+            d.dims.push(src.slice(T[j].e, T[cc].s).trim());
+            j = cc + 1;
+          }
+          d.dims.unshift(''); // wskaźnik na tablicę = tablica tablic bez pierwszego wymiaru
+        } else {
+          d.ptr += inner.ptr;
+          d.fn = inner.fn;
+        }
+        return d;
+      } else if (t.t === 'id') {
+        d.name = t.v;
+        k++;
+        break;
+      } else break;
+    }
+    while (k < end) {
+      const t = T[k];
+      if (t.v === '[') {
+        const c = matchClose(T, k);
+        d.dims.push(src.slice(T[k].e, T[c].s).trim());
+        k = c + 1;
+      } else if (t.v === '(') {
+        if (d.dims.length) break;
+        d.fn = true;
+        k = matchClose(T, k) + 1;
+      } else {
+        if (t.v === ':') d.bits = true; // pole bitowe
+        k++;
+      }
+    }
+    return d;
+  }
+
+  /**
+   * Declaration in tokens [a, b) (without the final ";"): storage class, type specifier and declarators.
+   * Returns {typedef, storage, quals, kw, tag, body: [open, close] | null, builtin, tname, specEnd, decls}.
+   */
+  function parseDecl(T, a, b, src) {
+    const r = { storage: [], quals: [], kw: null, tag: null, body: null, builtin: [], tname: null, specEnd: a };
+    let k = a,
+      seen = false;
+    while (k < b) {
+      const t = T[k];
+      if (t.t === 'pp') k++;
+      else if (STORAGE.has(t.v)) {
+        r.storage.push(t.v);
+        k++;
+      } else if (TQUAL.has(t.v)) {
+        r.quals.push(t.v);
+        k++;
+      } else if (attrLike(T, k) || (!seen && t.t === 'id' && !BUILTIN.has(t.v) && T[k + 1] && T[k + 1].v === '('))
+        k = matchClose(T, k + 1) + 1; // __attribute__((…)), ALIGN(4)…
+      else if (!seen && (t.v === 'struct' || t.v === 'union' || t.v === 'enum')) {
+        r.kw = t.v;
+        r.kwAt = k;
+        seen = true;
+        k++;
+        while (attrLike(T, k)) k = matchClose(T, k + 1) + 1;
+        if (T[k] && T[k].t === 'id') r.tag = T[k++].v;
+        while (attrLike(T, k)) k = matchClose(T, k + 1) + 1;
+        if (T[k] && T[k].v === '{' && k < b) {
+          const c = matchClose(T, k);
+          r.body = [k, c];
+          k = c + 1;
+          while (attrLike(T, k)) k = matchClose(T, k + 1) + 1;
+        }
+        r.specLast = k - 1;
+      } else if (t.t === 'id' && BUILTIN.has(t.v) && (!seen || r.builtin.length)) {
+        r.builtin.push(t.v);
+        seen = true;
+        k++;
+      } else if (t.t === 'id' && !seen) {
+        r.tname = t.v;
+        seen = true;
+        k++;
+      } else break;
+    }
+    r.typedef = r.storage.includes('typedef');
+    r.specEnd = k;
+    r.decls = [];
+    let s = k;
+    for (let j = k, depth = 0; j <= b; j++) {
+      const v = j < b && T[j].t === 'op' ? T[j].v : '';
+      if (v === '(' || v === '[' || v === '{') depth++;
+      else if (v === ')' || v === ']' || v === '}') depth--;
+      if (j === b || (v === ',' && depth === 0)) {
+        if (j > s) r.decls.push(parseDeclarator(T, s, j, src));
+        s = j + 1;
+      }
+    }
+    return r;
+  }
+
+  /** Type of a parameter or return type written as text ("const struct pt *p", "float*"): parseDecl result. */
+  function typeOf(text) {
+    const src = stripComments(String(text));
+    const T = lex(src);
+    const r = parseDecl(T, 0, T.length, src);
+    r.T = T;
+    r.src = src;
+    r.decl = r.decls[0] || { name: '', ptr: 0, dims: [], fn: false, fnptr: false };
+    return r;
+  }
+
+  /** Identifiers used in tokens [a, b): plain names and struct/union/enum tags as "tag:name". */
+  function refsIn(T, a, b, out) {
+    out = out || new Set();
+    for (let k = a; k < b; k++) {
+      const t = T[k];
+      if (t.t !== 'id' || KW.has(t.v)) {
+        if (
+          t.t === 'id' &&
+          (t.v === 'struct' || t.v === 'union' || t.v === 'enum') &&
+          T[k + 1] &&
+          T[k + 1].t === 'id'
+        ) {
+          out.add('tag:' + T[k + 1].v);
+          k++;
+        }
+        continue;
+      }
+      out.add(t.v);
+    }
+    return out;
   }
 
   // ---- top level: functions and globals
@@ -194,12 +504,14 @@
     const T = lex(src);
     const funcs = [],
       globals = [],
-      typedefs = [];
+      typedefs = [],
+      items = []; // elementy najwyższego poziomu po kolei: pp, func, decl (zakresy tokenów [a, b))
     let i = 0,
       stmtStart = 0;
     while (i < T.length) {
       const t = T[i];
       if (t.t === 'pp') {
+        items.push({ kind: 'pp', a: i, b: i + 1, s: t.s, e: t.e, text: t.v, line: t.line });
         i++;
         stmtStart = i;
         continue;
@@ -226,8 +538,9 @@
               .map((x) => x.v)
               .join(' ')
               .replace(/\s*\*\s*/g, '*');
-            const ptxt = src.slice(T[p].e, T[k].s);
+            const ptxt = stripComments(src.slice(T[p].e, T[k].s));
             const params = splitTop(ptxt).map(parseParam).filter(Boolean);
+            items.push({ kind: 'func', a: stmtStart, b: close + 1, fi: funcs.length });
             funcs.push({
               name: nameTok.v,
               ret: ret.replace(/\b(static|inline|__inline|CL_NOINLINE|CL_KEEP|extern)\b/g, '').trim() || 'int',
@@ -252,6 +565,7 @@
       }
       if (t.t === 'op' && t.v === ';') {
         const toks = T.slice(stmtStart, i);
+        if (toks.length) items.push({ kind: 'decl', a: stmtStart, b: i, s: toks[0].s, e: t.e });
         if (toks.length && toks[0].v === 'typedef') typedefs.push(toks[toks.length - 1].v);
         else if (toks.length) parseGlobal(src, toks, globals);
         i++;
@@ -260,7 +574,7 @@
       }
       i++;
     }
-    return { T, funcs, globals, typedefs };
+    return { T, funcs, globals, typedefs, items, src };
   }
   function splitTop(s) {
     const out = [];
@@ -528,6 +842,12 @@
     has,
     hasCall,
     canonicalFor,
+    stripComments,
+    ppInfo,
+    parseDecl,
+    parseDeclarator,
+    typeOf,
+    refsIn,
     TYPES,
     KW,
     QUAL,

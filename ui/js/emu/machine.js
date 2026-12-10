@@ -110,9 +110,195 @@
     return (elf._fidx = { base, arr });
   }
 
+  /** Sum of two snapshot differences (TM.diffSnap results); a may be null. */
+  function addDiff(a, b) {
+    if (!a)
+      return Object.assign({}, b, { reasons: Object.assign({}, b.reasons), classes: Object.assign({}, b.classes) });
+    for (const k in b) if (typeof b[k] === 'number') a[k] = (a[k] || 0) + b[k];
+    for (const g of ['reasons', 'classes']) for (const k in b[g]) a[g][k] = (a[g][k] || 0) + b[g][k];
+    return a;
+  }
+  // ---- compact pipeline trace -----------------------------------------------------------------------------------
+  // Row flags (TraceBuf.fl)
+  const TF = { PAIR: 1, H: 2, EXC: 4, IRQ: 8 };
+  /** Decoded instruction as data only (no exec closure, no `_` scratch fields): what the pipeline view reads. */
+  function plainIns(ins) {
+    const o = {};
+    for (const k in ins) {
+      if (k.charAt(0) === '_') continue;
+      const v = ins[k];
+      if (v === null || typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean') o[k] = v;
+      else if (Array.isArray(v)) o[k] = v.slice();
+    }
+    return o;
+  }
+  /**
+   * Pipeline trace in typed arrays (one row per executed instruction or exception event), for long traces:
+   * ~30 bytes per row instead of an object. Columns: a address, s start cycle of E, st stall cycles before E, ex E
+   * cycles, bp branch refill cycles after E, c cost (cycles the row added to the total, as in the profile), why stall
+   * reason (index into whyNames), fl flags (TF), d call depth relative to the start of the traced span (0 = the
+   * function the span starts in, clamped to 0…255). ins: address → decoded instruction; xs: row → exception event
+   * {mn, kind}. get(i) returns a row in the shape of the array trace ({a, ins, s, st, ex, bp, why, pair, h, exc}).
+   */
+  class TraceBuf {
+    constructor(limit) {
+      this.limit = Math.max(1, limit | 0);
+      this.n = 0;
+      this.cap = 0;
+      this.ins = new Map();
+      this.xs = new Map();
+      this.whyNames = [''];
+      this.wi = new Map([['', 0]]);
+      // set by Machine.run: position of row 0 in the traced span, start cycle of the span, end state
+      this.pos0 = 0;
+      this.t0 = 0;
+      this.started = false;
+      this.complete = false;
+      this.truncated = false;
+      this.grow(Math.min(this.limit, 4096));
+    }
+    grow(cap) {
+      const cp = (A, B) => {
+        if (A) B.set(A.subarray(0, this.n));
+        return B;
+      };
+      this.a = cp(this.a, new Uint32Array(cap));
+      this.s = cp(this.s, new Float64Array(cap));
+      this.st = cp(this.st, new Float32Array(cap));
+      this.ex = cp(this.ex, new Float32Array(cap));
+      this.bp = cp(this.bp, new Float32Array(cap));
+      this.c = cp(this.c, new Float32Array(cap));
+      this.why = cp(this.why, new Uint8Array(cap));
+      this.fl = cp(this.fl, new Uint8Array(cap));
+      this.d = cp(this.d, new Uint8Array(cap));
+      this.cap = cap;
+    }
+    /** Adds a timing-model trace entry; false when the buffer is full. */
+    add(e, depth, irq) {
+      if (this.n >= this.limit) return false;
+      if (this.n >= this.cap) this.grow(Math.min(this.limit, this.cap * 2));
+      const i = this.n++;
+      let w = this.wi.get(e.why || '');
+      if (w === undefined) {
+        w = this.whyNames.push(e.why) - 1;
+        this.wi.set(e.why, w);
+      }
+      let f = (e.pair ? TF.PAIR : 0) | (irq ? TF.IRQ : 0);
+      if (e.exc) {
+        f |= TF.EXC;
+        this.xs.set(i, { mn: e.ins.mn, kind: e.exc });
+        this.a[i] = 0xffffffff;
+        this.c[i] = e.ex;
+      } else {
+        this.a[i] = e.a;
+        if (!this.ins.has(e.a)) this.ins.set(e.a, e.ins);
+        this.c[i] = 0;
+      }
+      this.s[i] = e.s;
+      this.st[i] = e.st;
+      this.ex[i] = e.ex;
+      this.bp[i] = e.bp;
+      this.why[i] = w;
+      this.fl[i] = f;
+      this.d[i] = depth < 0 ? 0 : depth > 255 ? 255 : depth;
+      return true;
+    }
+    get length() {
+      return this.n;
+    }
+    /**
+     * Plain-object form for postMessage (pipeline trace computed in a Web Worker): columns cut to n rows (their
+     * buffers go in `transfer`), decoded instructions without the execute closure and the timing model's scratch
+     * fields. TraceBuf.unpack restores a TraceBuf with the same rows.
+     */
+    pack() {
+      const o = {},
+        transfer = [];
+      for (const k of Object.keys(this)) {
+        const v = this[k];
+        if (ArrayBuffer.isView(v)) {
+          o[k] = v.slice(0, this.n);
+          transfer.push(o[k].buffer);
+        } else if (k === 'ins') o.ins = [...v].map(([a, ins]) => [a, plainIns(ins)]);
+        else if (typeof v !== 'function') o[k] = v;
+      }
+      o.cap = this.n;
+      return { o, transfer };
+    }
+    static unpack(o) {
+      o.ins = new Map(o.ins);
+      return Object.setPrototypeOf(o, TraceBuf.prototype);
+    }
+    /** Row i as an object (fields of the array trace, plus c, d, irq). */
+    get(i) {
+      const f = this.fl[i];
+      if (f & TF.EXC) {
+        const x = this.xs.get(i);
+        return {
+          a: -1,
+          ins: { mn: x.mn, ops: '', cls: 'exc', size: 0, addr: -1, target: -1, ri: [], wi: [], rs: [], ws: [] },
+          s: this.s[i],
+          st: 0,
+          ex: this.ex[i],
+          bp: 0,
+          why: 'irq',
+          exc: x.kind,
+          c: this.c[i],
+          d: this.d[i],
+          irq: true,
+          i,
+        };
+      }
+      const a = this.a[i];
+      return {
+        a,
+        ins: this.ins.get(a),
+        s: this.s[i],
+        st: this.st[i],
+        ex: this.ex[i],
+        bp: this.bp[i],
+        why: this.whyNames[this.why[i]],
+        pair: !!(f & TF.PAIR),
+        h: f & TF.H ? 1 : 0,
+        irq: !!(f & TF.IRQ),
+        c: this.c[i],
+        d: this.d[i],
+        i,
+      };
+    }
+  }
+
+  /** Does function F[i] have the benchmark's name (also as an alias or a GCC/LLVM clone such as dot.constprop.0)? */
+  function namedLike(f, name) {
+    if (ELF.baseName(f.name) === name) return true;
+    return (f.aliases || []).some((a) => ELF.baseName(a) === name);
+  }
+
   /**
    * Uruchamia ELF. opts: { core: params, maxIns, traceBench: name|id|null, traceLimit, initData, call: {name, args},
-   *   irq: { sources: [{handler|num, period, first, count, jitter, prio}], window: 'bench'|'all', lazyFp } }
+   *   irq: { sources: [{handler|num, period, first, count, jitter, prio}], window: 'bench'|'all', lazyFp },
+   *   trace: { bench: name|id, run, fn: {addr, size}, ranges: [[lo, hi], …], nth, seek, skip, limit, scope, halt } }
+   *
+   * opts.trace (pipeline view) records a compact trace (TraceBuf, res.trace) in the `run`-th window (0-based) of the
+   * benchmark `bench` (only windows with detailed statistics, i.e. not nested in another benchmark). The traced span
+   * starts at the window's first instruction, or at the `nth` (1-based) entry into function `fn` (its first
+   * instruction reached from outside it: BL, BLX or a tail call) and then ends when that call returns, or at the
+   * `nth` entry into the address ranges `ranges` (code inlined by LTO) and then ends with the window. `seek` (an
+   * address) and `skip` (a row count) leave out the beginning of the span: rows are recorded from the first execution
+   * of `seek` at or after position `skip`, at most `limit` rows. trace.pos0 is the position of row 0 in the span,
+   * trace.complete = the span ended inside the buffer, trace.truncated = the buffer filled first. With `halt` the
+   * program stops as soon as the trace is done (the other results are then incomplete). `scope` 'window' (known from
+   * the analysis run) leaves the harness flag off, as in run.benches[].trace. The measurement itself is unchanged.
+   *
+   * Benchmarks (BKPT 0x10 … BKPT 0x11). The BKPT markers are not part of the measured program (on a board the same
+   * macros read DWT->CYCCNT), so the timing model never sees them: a window holds exactly the instructions executed
+   * between the two markers. Inside a window, a call made directly from the harness frame to the function named like
+   * the benchmark (CL_BENCH_BEGIN(id, "dot") … dot(…)) is the measured call: cycles, instructions, pipeline modes,
+   * reasons, profile and per-instruction stats then cover only that call (from the first instruction of the function to
+   * its return, inclusive; the BL and argument setup are the caller's), scope = 'call'. Without such a call (function
+   * inlined by LTO, own harness measuring a fragment) the whole window is measured, scope = 'window'.
+   * `window` / `overhead` give the window totals and what the harness frame added (argument setup, BL, result store).
+   * Invariant: Σ profile.self + irq + idle = cycles (cycles of code without a symbol are not in the profile).
    */
   function run(elf, opts) {
     opts = opts || {};
@@ -121,6 +307,8 @@
     const cpu = new T.CPU(mem);
     const timer = new TM.Timer(opts.core);
     cpu.strict = timer.p.arch === 'v6m';
+    if (!timer.p.mve) cpu.noMve();
+    cpu.isa = T.isaOf(timer.p); // encodings the core does not implement are UNDEFINED
     const vtBase = vectorBase(elf);
     const hmap = NV ? NV.handlerMap(elf, mem, vtBase || 0, 16 + 128) : { byName: {}, names: {} };
     const irqOpts = opts.irq || {};
@@ -150,7 +338,10 @@
     const F = elf.funcs;
     const self = new Float64Array(F.length),
       incl = new Float64Array(F.length),
-      calls = new Uint32Array(F.length);
+      calls = new Uint32Array(F.length),
+      // active frames of each function on the profile stack: a recursive function adds its inclusive time only when
+      // its outermost frame returns, so nested calls of itself are not counted twice
+      open = new Uint32Array(F.length);
     const stack = [];
     const res = {
       benches: [],
@@ -176,9 +367,168 @@
       if (!f) fbufs.set(name, (f = { bytes: [], size: 0 }));
       return f;
     };
+    // ---- compact trace (opts.trace), see the comment of run(). trState: 0 window not open yet, 1 waiting for the
+    // start of the span, 2 inside the span, before the first recorded row (seek/skip), 3 recording, 4 done.
+    const tro = opts.trace || null;
+    let trHook = false, // the instruction loop calls traceBefore/traceAfter
+      trState = 0,
+      trBuf = null,
+      trWin = null, // window being traced
+      trSeen = 0, // windows of the traced benchmark seen so far
+      trNth = 0, // entries into the target seen so far
+      trPrev = -1, // address of the previous instruction (entry detection)
+      trD0 = 0, // call depth at the start of the span
+      trPos = 0, // rows of the span so far, the skipped ones too
+      trIpsr = 0,
+      trInCall = false,
+      trLast = null, // instruction of the last recorded row: its cost and harness flag are set after accounting
+      trFull = false;
+    const trFn =
+      tro && tro.fn ? { lo: (tro.fn.addr & ~1) >>> 0, hi: ((tro.fn.addr & ~1) + (tro.fn.size || 2)) >>> 0 } : null;
+    let trIn = null; // address test for tro.ranges
+    if (tro && tro.ranges && tro.ranges.length) {
+      const lo = [],
+        hi = [];
+      tro.ranges
+        .map((r) => [r[0] >>> 0, r[1] >>> 0])
+        .sort((x, y) => x[0] - y[0])
+        .forEach((r) => {
+          lo.push(r[0]);
+          hi.push(r[1]);
+        });
+      trIn = (a) => {
+        let l = 0,
+          h = lo.length - 1,
+          k = -1;
+        while (l <= h) {
+          const m = (l + h) >> 1;
+          if (lo[m] <= a) {
+            k = m;
+            l = m + 1;
+          } else h = m - 1;
+        }
+        return k >= 0 && a < hi[k];
+      };
+    }
+    const trNthWant = tro ? Math.max(1, tro.nth | 0) : 1,
+      trSkip = tro ? Math.max(0, tro.skip | 0) : 0,
+      trSeek = tro && tro.seek != null ? tro.seek >>> 0 : -1,
+      trMarkH = !!tro && tro.scope !== 'window' && !trFn && !trIn;
+    // receives the entries of the timing model (timer.trace) while the span is open
+    const trSink = {
+      get length() {
+        return 0; // the timer's own limit never applies: TraceBuf has one
+      },
+      push(e) {
+        if (trState === 2) {
+          trPos++;
+          return;
+        }
+        if (trState !== 3) return;
+        if (!trBuf.add(e, stack.length - trD0, (cpu.ipsr | 0) !== trIpsr)) {
+          trFull = true;
+          trBuf.truncated = true;
+          return;
+        }
+        trPos++;
+        trLast = e.exc ? null : e.ins;
+        if (trBuf.n >= trBuf.limit) trFull = true;
+      },
+    };
+    const traceDone = () => {
+      trState = 4;
+      trHook = false;
+      if (timer.trace === trSink) timer.trace = null;
+      trBuf.entries = trNth;
+      if (tro.halt) cpu.halted = { kind: 'trace', msg: 'Ślad zapisany' };
+    };
+    const traceBefore = (ins) => {
+      const a = ins.addr;
+      if (trState === 1) {
+        let entry = true;
+        if (trFn !== null) entry = a === trFn.lo && !(trPrev >= trFn.lo && trPrev < trFn.hi);
+        else if (trIn !== null) entry = trIn(a) && !(trPrev >= 0 && trIn(trPrev));
+        trPrev = a;
+        if (!entry || ++trNth < trNthWant) return;
+        trState = 2;
+        trBuf.started = true;
+        trD0 = stack.length;
+        trBuf.t0 = timer.now();
+        timer.trace = trSink;
+      }
+      if (trState === 2 && trPos >= trSkip && (trSeek < 0 || a === trSeek)) {
+        trState = 3;
+        trBuf.pos0 = trPos;
+      }
+      trInCall = cTag !== 0;
+    };
+    const traceAfter = (ins) => {
+      if (trState < 2) return;
+      if (trLast === ins) {
+        const i = trBuf.n - 1;
+        trBuf.c[i] = timer.lastCost;
+        if (trMarkH && !trInCall) trBuf.fl[i] |= TF.H;
+        trLast = null;
+      }
+      if (trFn !== null && stack.length < trD0) {
+        trBuf.complete = trState === 3 && !trBuf.truncated;
+        traceDone(); // the traced call returned
+      } else if (trFull) {
+        trBuf.truncated = true;
+        traceDone();
+      }
+    };
     const benchOpen = new Map();
     let curTest = null,
       benchWin = 0;
+    // harness BKPT just handled: the timing model skips it (bkSkip), nBk counts them
+    let bkSkip = false,
+      nBk = 0;
+    // window with detailed statistics (the outermost open benchmark; nested benchmarks get totals only)
+    let win = null;
+    let syncWin = () => {}; // copies the state of `win` into the instruction loop (set below)
+    // Per-instruction statistics of a span of execution, same shape as timer.stats: the global entry of an
+    // instruction is copied the first time it runs in the span (tag on the instruction) and subtracted at the end.
+    let spanTag = 0;
+    const span = () => ({ tag: ++spanTag, base: new Map(), out: new Map() });
+    const spanTouch = (sp, ins) => {
+      const s = timer.stats.get(ins.addr);
+      sp.base.set(
+        ins.addr,
+        s ? { n: s.n, cyc: s.cyc, stall: s.stall, br: s.br, pair: s.pair, why: Object.assign({}, s.why) } : null,
+      );
+    };
+    const spanClose = (sp) => {
+      for (const [a, b0] of sp.base) {
+        const s = timer.stats.get(a);
+        if (!s) continue;
+        let o = sp.out.get(a);
+        if (!o) sp.out.set(a, (o = { n: 0, cyc: 0, stall: 0, br: 0, why: {}, pair: 0 }));
+        o.n += s.n - (b0 ? b0.n : 0);
+        o.cyc += s.cyc - (b0 ? b0.cyc : 0);
+        o.stall += s.stall - (b0 ? b0.stall : 0);
+        o.br += s.br - (b0 ? b0.br : 0);
+        o.pair += s.pair - (b0 ? b0.pair : 0);
+        for (const k in s.why) {
+          const v = s.why[k] - ((b0 && b0.why[k]) || 0);
+          if (v) o.why[k] = (o.why[k] || 0) + v;
+        }
+      }
+      sp.base.clear();
+      sp.tag = ++spanTag; // the next interval of the same span copies its bases again
+    };
+    const callOpen = (w) => {
+      w.sc = w.callSpan;
+      w.callSnap = timer.snapshot();
+      w.nCalls++;
+      syncWin();
+    };
+    const callClose = (w) => {
+      w.callAcc = addDiff(w.callAcc, TM.diffSnap(w.callSnap, timer.snapshot()));
+      spanClose(w.callSpan);
+      w.sc = null;
+      syncWin();
+    };
     // system registers
     const sys = { dwtCtrl: 0, demcr: 0, cpacr: 0, stCtrl: 0, stLoad: 0, stStart: 0, vtor: 0 };
     mem.sysRead = (a) => {
@@ -248,6 +598,8 @@
         r1 = c.r[1],
         r2 = c.r[2],
         r3 = c.r[3];
+      bkSkip = true;
+      nBk++;
       switch (imm) {
         case BK.EXIT:
           c.halted = { kind: 'exit', code: r0 | 0 };
@@ -257,15 +609,50 @@
           break;
         case BK.BENCH_BEGIN: {
           const name = r1 ? mem.cstr(r1) : 'bench' + r0;
-          benchOpen.set(r0, {
+          const prev = benchOpen.get(r0);
+          if (prev && prev === win) {
+            win = null; // BEGIN again without END: the old window is dropped
+            syncWin();
+          }
+          const w = {
             id: r0,
             name,
             snap: timer.snapshot(),
             selfSnap: Float64Array.from(self),
             t0: timer.now(),
-          });
+            depth: stack.length,
+            ipsr: c.ipsr | 0,
+            nCalls: 0,
+            hw: 0, // instructions of exception handlers in the window / in the measured call
+            hc: 0,
+            callAcc: null,
+            callSnap: null,
+            sc: null,
+          };
+          if (win === null) {
+            w.sw = span();
+            w.callSpan = span();
+            w.cself = new Float64Array(F.length);
+            win = w;
+            syncWin();
+          }
+          benchOpen.set(r0, w);
           if (exc) exc.startWindow();
           if (
+            tro &&
+            trState === 0 &&
+            w === win &&
+            (tro.bench === name || tro.bench === r0) &&
+            trSeen++ === (tro.run | 0)
+          ) {
+            trState = 1;
+            trHook = true;
+            trWin = w;
+            trIpsr = c.ipsr | 0;
+            trBuf = new TraceBuf(tro.limit || 200000);
+          }
+          if (
+            !tro &&
             opts.traceBench !== undefined &&
             opts.traceBench !== null &&
             (opts.traceBench === name || opts.traceBench === r0)
@@ -277,15 +664,43 @@
           const b = benchOpen.get(r0);
           if (!b) break;
           benchOpen.delete(r0);
-          const d = TM.diffSnap(b.snap, timer.snapshot());
+          const dw = TM.diffSnap(b.snap, timer.snapshot());
+          const detail = b === win;
+          if (detail) {
+            if (b.sc) callClose(b); // END inside the measured call: the call ends here
+            spanClose(b.sw);
+            win = null;
+            syncWin();
+          }
+          const isCall = detail && b.nCalls > 0;
+          const d = isCall ? b.callAcc : dw;
           const prof = [];
           for (let i = 0; i < F.length; i++) {
-            const v = self[i] - b.selfSnap[i];
+            const v = isCall ? b.cself[i] : self[i] - b.selfSnap[i];
             if (v > 0) prof.push({ name: F[i].name, self: v });
           }
           prof.sort((x, y) => y.self - x.self);
-          const trace = timer.trace ? timer.stopTrace() : null;
-          res.benches.push({ id: b.id, name: b.name, ...d, profile: prof, trace });
+          const trace = !tro && timer.trace ? timer.stopTrace() : null;
+          if (trace && !isCall) for (const e of trace) delete e.h;
+          if (b === trWin && trState > 0 && trState < 4) {
+            // the traced window ends: the span (whole window, inlined code, or a call still open) ends here
+            if (trState === 3) trBuf.complete = !trBuf.truncated;
+            if (!isCall) for (let i = 0; i < trBuf.n; i++) trBuf.fl[i] &= ~TF.H;
+            traceDone();
+          }
+          res.benches.push({
+            id: b.id,
+            name: b.name,
+            ...d,
+            scope: isCall ? 'call' : 'window',
+            calls: b.nCalls,
+            irqIns: detail ? (isCall ? b.hc : b.hw) : null,
+            window: { cycles: dw.cycles, ins: dw.ins },
+            overhead: { cycles: dw.cycles - d.cycles, ins: dw.ins - d.ins },
+            profile: prof,
+            stats: detail ? (isCall ? b.callSpan.out : b.sw.out) : null,
+            trace,
+          });
           benchWin += timer.now() - b.t0;
           if (exc && !benchOpen.size) exc.stopWindow();
           break;
@@ -424,30 +839,138 @@
           c.r[0] = fds.delete(r0) || r0 < 3 ? 0 : 0xffffffff;
           break;
         default:
+          bkSkip = false; // not a harness code: an ordinary instruction that stops the program
+          nBk--;
           c.halted = { kind: 'bkpt', imm, pc: c.pc, msg: 'BKPT #' + imm };
       }
     };
     // profile-aware timer wrapper
     const fb = fidx.base,
-      fa = fidx.arr;
+      fa = fidx.arr,
+      nTag = fa.length;
+    // span tags of instructions, indexed like fa (a Map for code outside the symbol table): an instruction whose tag
+    // differs from the span's runs for the first time in it. wTag / cTag: tags of the open window / measured call
+    // (0 = none); copied from `win` into closure variables because this runs for every instruction.
+    const tagW = new Int32Array(nTag),
+      tagC = new Int32Array(nTag),
+      tagWX = new Map(),
+      tagCX = new Map();
+    let wTag = 0,
+      cTag = 0,
+      wIpsr = 0,
+      cself = null;
+    syncWin = () => {
+      wTag = win !== null ? win.sw.tag : 0;
+      cTag = win !== null && win.sc !== null ? win.sc.tag : 0;
+      wIpsr = win !== null ? win.ipsr : 0;
+      cself = win !== null ? win.cself : null;
+    };
+    // calls and returns: call stack of the profile (inclusive time) and the measured call of the window
+    const flow = (ins, c, inCall) => {
+      if (c.taken && (ins.br === 'bl' || ins.br === 'blxr')) {
+        const tk = (c.nextPC - fb) >>> 1,
+          tf = tk < nTag ? fa[tk] : -1;
+        if (tf >= 0) {
+          calls[tf]++;
+          open[tf]++;
+        }
+        stack.push({ ret: (ins.addr + ins.size) >>> 0, f: tf, t0: timer.now() });
+        const w = win;
+        if (
+          w !== null &&
+          !inCall &&
+          stack.length === w.depth + 1 &&
+          tf >= 0 &&
+          (c.ipsr | 0) === w.ipsr &&
+          namedLike(F[tf], w.name)
+        )
+          callOpen(w);
+      } else if (stack.length) {
+        // return: to the newest frame, or (indirect branch) to one of the few below it. Some "calls" never return
+        // to their BL, e.g. the Thumb-1 switch helpers __gnu_thumb1_case_* jump straight to the case label.
+        let j = stack.length - 1;
+        if (c.nextPC !== stack[j].ret) {
+          j = -1;
+          if (c.taken && (ins.br === 'ret' || ins.br === 'bx' || ins.br === 'ldrpc'))
+            for (let i = stack.length - 2, lim = 8; i >= 0 && lim > 0; i--, lim--)
+              if (stack[i].ret === c.nextPC) {
+                j = i;
+                break;
+              }
+        }
+        if (j >= 0) {
+          const now = timer.now();
+          while (stack.length > j) {
+            const fr = stack.pop();
+            if (fr.f >= 0 && --open[fr.f] === 0) incl[fr.f] += now - fr.t0;
+          }
+          if (inCall && stack.length <= win.depth) callClose(win);
+        }
+      }
+    };
+    // instruction inside a benchmark window with detailed statistics
+    const accountWin = (ins, pass, c) => {
+      const k = (ins.addr - fb) >>> 1,
+        inCall = cTag !== 0;
+      if (k < nTag) {
+        if (tagW[k] !== wTag) {
+          tagW[k] = wTag;
+          spanTouch(win.sw, ins);
+        }
+        if (inCall && tagC[k] !== cTag) {
+          tagC[k] = cTag;
+          spanTouch(win.sc, ins);
+        }
+      } else {
+        if (tagWX.get(ins.addr) !== wTag) {
+          tagWX.set(ins.addr, wTag);
+          spanTouch(win.sw, ins);
+        }
+        if (inCall && tagCX.get(ins.addr) !== cTag) {
+          tagCX.set(ins.addr, cTag);
+          spanTouch(win.sc, ins);
+        }
+      }
+      timer.account(ins, pass, c);
+      const cost = timer.lastCost;
+      const fi = k < nTag ? fa[k] : -1;
+      if (fi >= 0) {
+        self[fi] += cost;
+        if (inCall) cself[fi] += cost;
+      }
+      if (c.ipsr !== wIpsr) {
+        win.hw++;
+        if (inCall) win.hc++;
+      }
+      if (!inCall && timer.trace !== null && !tro) {
+        // trace entry of the harness frame (argument setup, BL, result store): h = 1
+        const tr = timer.trace,
+          e = tr[tr.length - 1];
+        if (e && e.ins === ins) e.h = 1;
+      }
+      flow(ins, c, inCall);
+    };
     cpu.timer = {
       now() {
         return timer.now();
       },
       account(ins, pass, c) {
+        if (bkSkip) {
+          bkSkip = false; // harness BKPT: costs nothing and does not disturb the pipeline model
+          return;
+        }
+        if (trHook) traceBefore(ins);
+        if (wTag !== 0) {
+          accountWin(ins, pass, c);
+          if (trHook) traceAfter(ins);
+          return;
+        }
         timer.account(ins, pass, c);
         const k = (ins.addr - fb) >>> 1;
-        const fi = k < fa.length ? fa[k] : -1;
+        const fi = k < nTag ? fa[k] : -1;
         if (fi >= 0) self[fi] += timer.lastCost;
-        if (c.taken && (ins.br === 'bl' || ins.br === 'blxr')) {
-          const tk = (c.nextPC - fb) >>> 1,
-            tf = tk < fa.length ? fa[tk] : -1;
-          if (tf >= 0) calls[tf]++;
-          stack.push({ ret: (ins.addr + ins.size) >>> 0, f: tf, t0: timer.now() });
-        } else if (stack.length && c.nextPC === stack[stack.length - 1].ret) {
-          const fr = stack.pop();
-          if (fr.f >= 0) incl[fr.f] += timer.now() - fr.t0;
-        }
+        flow(ins, c, false);
+        if (trHook) traceAfter(ins);
       },
     };
     // entry
@@ -474,7 +997,8 @@
     for (const [name, f] of fbufs)
       res.files.push({ name, size: f.size, truncated: f.size > f.bytes.length, text: decodeText(f.bytes) });
     res.cycles = timer.now();
-    res.ins = cpu.icount;
+    res.ins = cpu.icount - nBk; // without the harness BKPTs, like every other count
+    res.bkpts = nBk;
     res.summary = timer.snapshot();
     res.stats = timer.stats;
     res.funcs = F.map((f, i) => ({
@@ -487,6 +1011,7 @@
     }))
       .filter((x) => x.self > 0 || x.calls > 0)
       .sort((a, b) => b.self - a.self);
+    res.trace = trBuf;
     res.periph = mem.periph;
     res.periphLog = [...mem.periphLog.entries()].map(([a, n]) => ({ addr: a, n }));
     res.dpWarn = timer.dpWarn;
@@ -495,9 +1020,14 @@
     if (exc) {
       const allWin = opts.call || irqOpts.window === 'all';
       res.irq = exc.report(res.cycles, allWin ? res.cycles : benchWin || res.cycles);
-      res.irq.overload = halted.kind === 'limit' && exc.over.n > 0;
+      // overload: the NVIC model stopped a run starved by periodic sources (NV.STARVED_CHAIN tail-chains in a row),
+      // or the instruction limit came while the handlers chained into each other or took >= 90% of the time;
+      // a long program with light interrupts keeps the plain limit message
+      res.irq.overload =
+        halted.kind === 'overload' ||
+        (halted.kind === 'limit' && exc.over.n > 0 && (exc.chain >= 100 || res.irq.load >= 0.9));
       if (res.irq.overload) {
-        // limit osiągnięty, bo procedury obsługi zajmują cały czas procesora: lepszy opis niż ogólny limit
+        // procedury obsługi zajmują cały czas procesora: lepszy opis niż ogólny limit
         res.halted = Object.assign({}, halted, {
           kind: 'overload',
           msg: 'Przeciążenie przerwaniami: procedury obsługi zajmują cały czas procesora, więc program główny nie kończy pracy. Zmniejsz częstotliwość przerwań albo skróć procedurę obsługi (szczegóły w zakładce Przerwania).',
@@ -512,5 +1042,5 @@
     return res;
   }
 
-  CL.Machine = { run, buildMemory, loadSegments, vectorBase, BK, OUT_TYPES };
+  CL.Machine = { run, buildMemory, loadSegments, vectorBase, BK, OUT_TYPES, TraceBuf, TF };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

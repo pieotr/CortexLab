@@ -88,3 +88,101 @@ test('VPT block: then/else predication', { skip }, () => {
   });
   assert.deepEqual(q32(c, 2), [5, 4, 9, 7], 'max(q0, q1) through T/E slots');
 });
+
+// ---- regression tests; expected values checked in qemu-arm -cpu cortex-m55 (QEMU 10, linux-user)
+
+test('FPSCR.QC is set only by saturating lanes that are active', { skip }, () => {
+  const qadd = (p0) =>
+    run('vmsr p0, r0\nvpst\nvqaddt.s8 q0, q1, q2\nvmrs r5, fpscr', (c) => {
+      c.r[0] = p0;
+      setQ(c, 1, [127, 0, 0, 0]);
+      setQ(c, 2, [1, 0, 0, 0]);
+    });
+  assert.equal(qadd(0xfffe).r[5] >>> 0, 0x40000, 'byte 0 saturates but is predicated off');
+  assert.equal(qadd(1).r[5] >>> 0, 0x08040000);
+  // VQDMULL: 16x16->32 follows the predicate of the source half (byte 2 for T), 32x32->64 either beat
+  const qdmull = (asm, p0) =>
+    run(`vmsr p0, r0\nvpst\n${asm}\nvmrs r5, fpscr`, (c) => {
+      c.r[0] = p0;
+      setQ(c, 1, [0x80000000, 0, 0, 0]);
+      setQ(c, 2, [0x80000000, 0, 0, 0]);
+    }).r[5] >>> 0;
+  assert.equal(qdmull('vqdmulltt.s16 q0, q1, q2', 4), 0x08040000);
+  assert.equal(qdmull('vqdmulltt.s16 q0, q1, q2', 1), 0x40000);
+  assert.equal(qdmull('vqdmullbt.s32 q0, q1, q2', 0x10), 0x08040000, 'upper beat of the 64-bit lane');
+});
+
+test('64-bit gather loads predicate each 32-bit beat (QEMU DO_VLDR64_SG)', { skip }, () => {
+  const c = run('vmsr p0, r0\nvpst\nvldrdt.u64 q0, [q1]', (c, mem) => {
+    c.r[0] = 0x000f; // only the low word of doubleword 0 is active
+    setQ(c, 0, [1, 2, 3, 4]);
+    setQ(c, 1, [0x20000100, 0, 0x20000110, 0]);
+    [0x11111111, 0x22222222, 0, 0, 0x33333333, 0x44444444].forEach((w, i) => mem.w32(0x20000100 + 4 * i, w));
+  });
+  assert.deepEqual(q32(c, 0), [0x11111111, 0, 0, 0], 'inactive beats are zeroed');
+});
+
+test('VMAXNM: quiet NaN loses, signalling NaN gives the default NaN; VMAXNMV without active lanes', { skip }, () => {
+  const c = run('vmaxnm.f32 q0, q1, q2', (c) => {
+    setQ(c, 1, [0x7fa00000, 0x7fc00000, 0x3f800000, 0x7fa00000]);
+    setQ(c, 2, [0x3f800000, 0x3f800000, 0x7fc00000, 0x7fc00000]);
+  });
+  assert.deepEqual(q32(c, 0), [0x7fc00000, 0x3f800000, 0x3f800000, 0x7fc00000]);
+  const v = run('vmsr p0, r0\nvpst\nvmaxnmvt.f16 r1, q1', (c) => {
+    c.r[0] = 0;
+    c.r[1] = 0xffff4001;
+    setQ(c, 1, [0x3c00, 0, 0, 0]);
+  });
+  assert.equal(v.r[1], 0x4001, 'Rda<15:0> kept, zero-extended');
+});
+
+test('FPSCR.FZ16 flushes half-precision subnormals of vector operations', { skip }, () => {
+  const go = (fpscr) =>
+    run('vmsr fpscr, r0\nvadd.f16 q0, q1, q2\nvrintp.f16 q3, q1', (c) => {
+      c.r[0] = fpscr;
+      setQ(c, 1, [0x00000001, 0x80008000, 0x3c00, 0x03ff]);
+      setQ(c, 2, [0, 0, 0, 1]);
+    });
+  const on = go(0xc0000);
+  assert.deepEqual(q32(on, 0), [0, 0, 0x3c00, 0], 'subnormal operands and results become zero');
+  assert.deepEqual(q32(on, 3), [0, 0x80008000, 0x3c00, 0]);
+  const off = go(0x40000);
+  assert.deepEqual(q32(off, 0), [1, 0, 0x3c00, 0x400]);
+  assert.deepEqual(q32(off, 3), [0x3c00, 0x80008000, 0x3c00, 0x3c00]);
+});
+
+test('VCVTB/VCVTT (vector) follow FPSCR.AHP', { skip }, () => {
+  const c = run('vmsr fpscr, r0\nvcvtb.f16.f32 q0, q1\nvcvtt.f32.f16 q3, q2', (c) => {
+    c.r[0] = 0x04040000; // AHP, LTPSIZE 4
+    setQ(c, 0, [0, 0, 0, 0]);
+    setQ(c, 1, [0x7f800000, 0x7fc00000, 0x48000000, 0xc0000000]); // inf, NaN, 131072 (overflow), -2
+    setQ(c, 2, [0x7c000000, 0xffff0000, 0xfc000000, 0x3c000000]);
+  });
+  assert.deepEqual(q32(c, 0), [0x7fff, 0, 0x7fff, 0xc000], 'inf/overflow saturate, NaN gives zero');
+  assert.deepEqual(q32(c, 3), [0x47800000, 0xc7ffe000, 0xc7800000, 0x3f800000], 'exponent 31 is a number');
+});
+
+test('FPSCR.LTPSIZE: VMSR/VMRS, DLS keeps it, LETP resets it to 4, LE needs 4', { skip }, () => {
+  const c = run('vmsr fpscr, r0\nmov lr, r1\nvadd.i32 q0, q1, q2\nvmrs r5, fpscr', (c) => {
+    c.r[0] = 0x20000; // LTPSIZE = 2 (32-bit elements)
+    c.r[1] = 1; // LR = 1: last iteration, one element left
+    setQ(c, 0, [0, 0, 0, 0]);
+    setQ(c, 1, [1, 2, 3, 4]);
+    setQ(c, 2, [16, 16, 16, 16]);
+  });
+  assert.equal(c.r[5] >>> 0, 0x20000);
+  assert.deepEqual(q32(c, 0), [0x11, 0, 0, 0], 'tail predication from the written LTPSIZE');
+  const l = run(
+    'vmsr fpscr, r0\ndls lr, r1\nvmrs r5, fpscr\ndlstp.32 lr, r1\n1: vmrs r6, fpscr\nletp lr, 1b\nvmrs r7, fpscr',
+    (c) => {
+      c.r[0] = 0x20000;
+      c.r[1] = 3;
+    },
+  );
+  assert.deepEqual([l.r[5], l.r[6], l.r[7]], [0x20000, 0x20000, 0x40000]);
+  const f = run('vmsr fpscr, r0\ndls lr, r1\n1: adds r2, #1\nle lr, 1b', (c) => {
+    c.r[0] = 0x20000;
+    c.r[1] = 3;
+  });
+  assert.match(f.halted.msg, /INVSTATE/, 'QEMU raises SIGILL (UsageFault INVSTATE)');
+});

@@ -53,6 +53,165 @@ test('rules detect the patterns they are written for', () => {
   for (const rule of ['recip', 'double', 'unswitch', 'smlad', 'restrict', 'volatile']) assert.ok(rules.has(rule), rule);
 });
 
+const plain = (s) => s.why.replace(/<[^>]+>/g, '');
+const run = (code, core, prof) =>
+  CL.Suggest.analyze({ name: 'x', files: [{ name: 'k.c', code }] }, { tests: '', core, prof });
+
+test('advice follows the core: SMLAD only with the DSP extension, cycle counts from the core model', () => {
+  const on = (core) => CL.Suggest.analyze(EXTRA, { tests: '', core });
+  const m0 = on('m0');
+  assert.ok(!m0.some((s) => s.rule === 'smlad'), 'Cortex-M0 has no SMLAD');
+  assert.ok(!m0.some((s) => s.rule === 'acc'), 'extra accumulators spill on Cortex-M0');
+  assert.ok(!m0.some((s) => s.rule === 'restrict'), 'no measurable gain on Cortex-M0');
+  assert.match(plain(m0.find((s) => s.rule === 'recip')), /nie ma FPU: dzielenie float to funkcja __aeabi_fdiv/);
+  assert.match(m0.find((s) => s.rule === 'double').title, /double jest wolniejsze/);
+  const m4 = on('m4');
+  assert.equal(m4.find((s) => s.rule === 'smlad').impact, 'duży');
+  assert.match(plain(m4.find((s) => s.rule === 'recip')), /VDIV\.F32 na Cortex-M4F zajmuje FPU na 14 cykli/);
+  assert.match(m4.find((s) => s.rule === 'double').title, /FPU Cortex-M4F liczy tylko float/);
+  const m7 = on('m7');
+  assert.match(plain(m7.find((s) => s.rule === 'recip')), /na Cortex-M7 zajmuje FPU na 16 cykli/);
+  assert.match(plain(m7.find((s) => s.rule === 'double')), /liczy double sprzętowo, ale wolniej: VMUL\.F64/);
+  const m55 = on('m55').find((s) => s.rule === 'smlad');
+  assert.equal(m55.impact, 'średni', 'clang vectorises this loop with Helium');
+  assert.match(plain(m55), /VMLAVA/);
+  // the same default as before without a core: Cortex-M4F
+  assert.deepEqual(
+    CL.Suggest.analyze(EXTRA, { tests: '' }).map((s) => s.rule + s.impact),
+    m4.map((s) => s.rule + s.impact),
+  );
+});
+
+test('accumulator rule: chain latency of the core, no rewrite where it does not pay', () => {
+  const dot = `float dot(const float *a, const float *b, int n)
+{
+    float s = 0.0f;
+    for (int i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+`;
+  const m4 = run(dot, 'm4').find((s) => s.rule === 'acc');
+  assert.match(plain(m4), /VFMA daje wynik po 4 cyklach i zajmuje FPU na 3 cykle/);
+  assert.match(plain(run(dot, 'm7').find((s) => s.rule === 'acc')), /FPU przyjmuje nową instrukcję co cykl/);
+  const four = `float dot4(const float *a, const float *b, int n)
+{
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int i = 0; i < n; i += 4) { s0 += a[i] * b[i]; s1 += a[i + 1] * b[i + 1]; s2 += a[i + 2] * b[i + 2]; s3 += a[i + 3] * b[i + 3]; }
+    return s0 + s1 + s2 + s3;
+}
+`;
+  assert.ok(!run(four, 'm4').some((s) => s.rule === 'acc'), 'four independent chains already');
+  const short = `#define TAPS 4
+float tap(const float *c, const float *x)
+{
+    float s = 0.0f;
+    for (int k = 0; k < TAPS; k++) s += c[k] * x[k];
+    return s;
+}
+`;
+  assert.ok(
+    !run(short, 'm4').some((s) => s.rule === 'acc' || s.rule === 'unroll'),
+    'the compiler unrolls 4 trips itself',
+  );
+  const dbl = `float rms(const float *x, int n)
+{
+    float s = 0.0f;
+    for (int i = 0; i < n; i++) s += x[i] * x[i] * 0.5;
+    return s;
+}
+`;
+  assert.ok(
+    !run(dbl, 'm4').some((s) => s.rule === 'acc'),
+    'the sum is double (software on M4): the double rule covers it',
+  );
+  assert.ok(run(dbl, 'm4').some((s) => s.rule === 'double'));
+});
+
+test('no rewrite that changes behaviour or cannot help', () => {
+  const alias = `void conv(const short *in, float *out, int n)
+{
+    for (int i = 0; i < n; i++) out[i] = in[i] * 0.5f;
+}
+void copy(const float *in, float *out, int n)
+{
+    for (int i = 0; i < n; i++) out[i] = in[i] * 0.5f;
+}
+`;
+  const r = run(alias, 'm7').filter((s) => s.rule === 'restrict');
+  assert.deepEqual(
+    r.map((s) => s.fn),
+    ['copy'],
+    'short and float cannot alias under strict aliasing',
+  );
+  const sw = `int mode;
+float f(float v);
+void a(const float *x, float *y, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (mode > 1) y[i] = f(x[i]);
+        else y[i] = x[i];
+    }
+}
+void b(const float *x, float *y, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (mode > 1) y[i] = x[i] * 2.0f;
+        else y[i] = x[i];
+    }
+}
+`;
+  assert.deepEqual(
+    run(sw, 'm4')
+      .filter((s) => s.rule === 'unswitch')
+      .map((s) => s.fn),
+    ['b'],
+    'f() may change the global mode',
+  );
+  const ld = `float g(float x)
+{
+    return x * 0.5 + (float)1.0L;
+}
+`;
+  const d = run(ld, 'm4').find((s) => s.rule === 'double');
+  assert.ok(d && /x \* 0\.5f \+ \(float\)1\.0L;/.test(d.code), 'long double literal left alone');
+  assert.match(plain(d), /^Literał 0\.5 bez sufiksu f ma typ double\./, 'names the literal found, not a stock example');
+  assert.match(plain(d), /Poprawka: 0\.5f\./);
+});
+
+test('profile hints describe the selected benchmark, the whole run only without one', () => {
+  const prof = {
+    label: 'A · M4F -O2',
+    bench: 1,
+    run: {
+      cycles: 100000,
+      funcs: [{ name: '__aeabi_dmul', self: 40000 }],
+      summary: { reasons: { load: 30000 } },
+      benches: [
+        { id: 0, name: 'b0', cycles: 10000, reasons: { branch: 3000 }, profile: [{ name: 'f', self: 10000 }] },
+        {
+          id: 1,
+          name: 'b1',
+          cycles: 20000,
+          reasons: { 'fpu-busy': 6000 },
+          profile: [
+            { name: '__aeabi_dadd', self: 5000 },
+            { name: 'f', self: 15000 },
+          ],
+        },
+      ],
+    },
+  };
+  const h = run('int f(int a) { return a; }\n', 'm4', prof);
+  const soft = h.find((s) => s.rule === 'prof-soft');
+  assert.match(soft.title, /^25% cykli benchmarku „b1”/, 'share of the benchmark window, not of the run');
+  assert.match(plain(soft), /__aeabi_dadd/);
+  assert.doesNotMatch(plain(soft), /__aeabi_dmul/, 'start-up and tests are outside the window');
+  assert.match(h.find((s) => s.rule === 'prof-fpu-busy').title, /^30% cykli benchmarku „b1”/);
+  const whole = run('int f(int a) { return a; }\n', 'm4', { ...prof, run: { ...prof.run, benches: [] } });
+  assert.match(whole.find((s) => s.rule === 'prof-soft').title, /całego przebiegu programu/);
+  assert.match(plain(whole.find((s) => s.rule === 'prof-load')), /cały przebieg programu/);
+});
+
 test('every suggested rewrite compiles for Cortex-M4', { skip: !HAVE_CLANG && 'clang not available' }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-suggest-'));
   for (const v of variants()) {

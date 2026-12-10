@@ -111,6 +111,9 @@
   function extraCheck(e, f, raw) {
     const n = e.name;
     if (n === 't2CLRM' && !(raw & 0xdfff)) return false;
+    // CSEL family and BFCSEL with condition 111x, branch future with boff = 0 (LE/DLS/WLS space): UNPREDICTABLE
+    if ((n.startsWith('t2CS') && f.fcond >= 14) || (n === 't2BFic' && f.bcond >= 14)) return false;
+    if (n.startsWith('t2BF') && !f.b_label) return false;
     if (n.startsWith('MVE_VMOVimm') || n.startsWith('MVE_VMVNimm')) {
       const cmode = (raw >>> 8) & 15,
         op = (raw >>> 5) & 1;
@@ -305,6 +308,11 @@
       default:
         break;
     }
+    if (o.k === 'lbl:bfafter_target') {
+      // BFCSEL: the else address follows the branch point instruction (T = 1: 32-bit, 0: 16-bit)
+      const bo = ent.ops.find((x) => x.n === 'b_label');
+      return hx(labelOf(bo, f[bo.n], a) + (v ? 4 : 2));
+    }
     if (o.k.startsWith('lbl:')) return hx(labelOf(o, v, a));
     const ad = addrOf(o, v, raw);
     if (ad) {
@@ -338,8 +346,8 @@
   function labelOf(o, v, a) {
     const t = o.k.slice(4);
     const nb = o.bits.length;
-    if (t === 'bfafter_target') return (a + 4 + (v ? 4 : 2)) >>> 0;
-    if (t.startsWith('bflabel_u')) return (a + v * 2) >>> 0;
+    // branch point of BF/BFX/BFL/BFLX/BFCSEL: PC (address + 4) + boff * 2
+    if (t.startsWith('bflabel_u')) return (a + 4 + v * 2) >>> 0;
     // signed / unsigned labels: field is imm:low bit (imm<<1 | bit11 as in LE/WLS)
     let off;
     if (t === 'lelabel_u11') off = -(((v >>> 1) << 2) | ((v & 1) << 1));
@@ -471,12 +479,15 @@
     if (d < 0.5) return f;
     return f % 2 === 0 ? f : f + 1;
   }
-  /** Double -> IEEE half (bits), round to nearest even. */
-  function f2h(x) {
+  /**
+   * Double -> half (bits), round to nearest even. alt: FPSCR.AHP alternative half precision (exponent 31 encodes
+   * normal numbers; infinities and overflow saturate to the largest magnitude, NaNs are handled by the caller).
+   */
+  function f2h(x, alt) {
     if (Number.isNaN(x)) return 0x7e00;
     const s = x < 0 || Object.is(x, -0) ? 0x8000 : 0;
     x = Math.abs(x);
-    if (x === Infinity) return s | 0x7c00;
+    if (x === Infinity) return s | (alt ? 0x7fff : 0x7c00);
     if (x === 0) return s;
     if (x < 2 ** -14) return s | rneInt(x * 2 ** 24);
     let e = Math.floor(Math.log2(x));
@@ -487,20 +498,32 @@
       m = 0;
       e++;
     }
-    if (e > 15) return s | 0x7c00;
+    if (e > (alt ? 16 : 15)) return s | (alt ? 0x7fff : 0x7c00);
     return s | ((e + 15) << 10) | m;
   }
   const h2f = f16ToF32;
+  /** Half bits -> number for conversions: with FPSCR.AHP = 1 exponent 31 is a normal number (no inf/NaN). */
+  const h2fA = (h, alt) =>
+    alt && (h & 0x7c00) === 0x7c00 ? (h & 0x8000 ? -1 : 1) * (1 + (h & 0x3ff) / 1024) * 65536 : h2f(h);
+  /** Number -> half bits for conversions (FPConvert): with AHP a NaN becomes a zero of the same sign. */
+  const f2hA = (x, alt, neg) => (alt && Number.isNaN(x) ? (neg ? 0x8000 : 0) : f2h(x, alt));
+  const AHP = (c) => (c.fpscr >>> 26) & 1;
   // MVE floating point uses StandardFPSCRValue(): single precision flushes subnormal inputs and results to
-  // zero (FZ = 1) and returns the default NaN (DN = 1); half precision follows FPSCR.FZ16 (0 after reset).
-  const F32_MIN = 2 ** -126;
+  // zero (FZ = 1) and returns the default NaN (DN = 1); half precision follows FPSCR.FZ16 (0 after reset):
+  // FZH holds FPSCR.FZ16 for the vector instruction being executed (set by the executor wrapper in build()).
+  const F32_MIN = 2 ** -126,
+    F16_MIN = 2 ** -14;
+  let FZH = 0;
+  /** Half bits -> number, flushing subnormals to a signed zero when FPSCR.FZ16 = 1 (FPUnpack). */
+  const h2fz = (h) => (FZH && !(h & 0x7c00) ? (h & 0x8000 ? -0 : 0) : h2f(h));
   function getf(v, q, e, es) {
-    if (es === 16) return h2f(v.u16[q * 8 + e]);
+    if (es === 16) return h2fz(v.u16[q * 8 + e]);
     const x = v.f32[q * 4 + e];
     return x !== 0 && x > -F32_MIN && x < F32_MIN ? (x < 0 ? -0 : 0) : x;
   }
   function setf(v, q, e, es, x) {
-    if (es === 16) v.u16[q * 8 + e] = f2h(x);
+    // FPRound with FZ16: a result below the smallest normal (before rounding) becomes a signed zero
+    if (es === 16) v.u16[q * 8 + e] = FZH && x !== 0 && x > -F16_MIN && x < F16_MIN ? (x < 0 ? 0x8000 : 0) : f2h(x);
     else if (Number.isNaN(x)) v.u32[q * 4 + e] = 0x7fc00000;
     else v.f32[q * 4 + e] = x !== 0 && x > -F32_MIN && x < F32_MIN ? (x < 0 ? -0 : 0) : x;
   }
@@ -510,7 +533,7 @@
   }
   function scalarOf(r, es, sg, fl) {
     if (fl) {
-      if (es === 16) return h2f(r & 0xffff);
+      if (es === 16) return h2fz(r & 0xffff);
       const x = b2f(r >>> 0);
       return x !== 0 && x > -F32_MIN && x < F32_MIN ? (x < 0 ? -0 : 0) : x;
     }
@@ -519,15 +542,18 @@
     return sg ? r | 0 : r >>> 0;
   }
   const QC = 0x08000000;
+  // FPSCR.QC is set only when a lane that saturates is active (pseudocode: `if sat && elmtMask[e * (esize >> 3)]`);
+  // element loops set QON to the predicate bit of the lowest byte of the destination element and restore it to 1.
+  let QON = 1;
   function satS(c, x, es) {
     const mx = 2 ** (es - 1) - 1,
       mn = -(2 ** (es - 1));
     if (x > mx) {
-      c.fpscr |= QC;
+      if (QON) c.fpscr |= QC;
       return mx;
     }
     if (x < mn) {
-      c.fpscr |= QC;
+      if (QON) c.fpscr |= QC;
       return mn;
     }
     return x;
@@ -535,11 +561,11 @@
   function satU(c, x, es) {
     const mx = 2 ** es - 1;
     if (x > mx) {
-      c.fpscr |= QC;
+      if (QON) c.fpscr |= QC;
       return mx;
     }
     if (x < 0) {
-      c.fpscr |= QC;
+      if (QON) c.fpscr |= QC;
       return 0;
     }
     return x;
@@ -548,11 +574,11 @@
     const mx = (1n << BigInt(es - 1)) - 1n,
       mn = -(1n << BigInt(es - 1));
     if (x > mx) {
-      c.fpscr |= QC;
+      if (QON) c.fpscr |= QC;
       return Number(mx);
     }
     if (x < mn) {
-      c.fpscr |= QC;
+      if (QON) c.fpscr |= QC;
       return Number(mn);
     }
     return Number(x);
@@ -624,6 +650,19 @@
     if (Number.isNaN(b)) return a;
     if (a === 0 && b === 0) return Object.is(a, -0) || Object.is(b, -0) ? -0 : 0;
     return a < b ? a : b;
+  }
+  // FPMaxNum / FPMinNum of vector lanes (StandardFPSCRValue, DN = 1): a quiet NaN loses against a number, a
+  // signalling NaN (or two NaNs) gives the default NaN. The NaN kind is only visible in the element bits.
+  const nanB = (b, es) => (es === 16 ? (b & 0x7fff) > 0x7c00 : (b & 0x7fffffff) >>> 0 > 0x7f800000);
+  const sNanB = (b, es) => nanB(b, es) && !(b & (es === 16 ? 0x200 : 0x400000));
+  function maxminNum(x, y, bx, by, es, isMax) {
+    const nx = nanB(bx, es),
+      ny = nanB(by, es);
+    if (nx || ny) {
+      if ((nx && ny) || sNanB(bx, es) || sNanB(by, es)) return NaN;
+      return nx ? y : x;
+    }
+    return isMax ? maxnm(x, y) : minnm(x, y);
   }
   function rintEven(x) {
     if (!isFinite(x) || x === 0) return x;
@@ -830,14 +869,17 @@
       qd = X.qd;
     const sgB = opt && opt.sgB !== undefined ? opt.sgB : sg;
     return (c) => {
-      const v = V(c);
+      const v = V(c),
+        m = pmask(c);
       const bs = rm >= 0 ? scalarOf(rm === 15 ? 0 : c.r[rm], es, sgB, fl) : 0;
       for (let i = 0; i < n; i++) {
         const a = fl ? getf(v, qa, i, es) : get(v, qa, i, es, sg);
         const b = rm >= 0 ? bs : fl ? getf(v, qb, i, es) : get(v, qb, i, es, sgB);
         const d = fl ? getf(v, qd, i, es) : get(v, qd, i, es, sg);
+        QON = (m >>> (i * step)) & 1;
         TMP[i] = fn(a, b, d, c, i);
       }
+      QON = 1;
       lanesOut(c, v, X, n, step, TMP, fl);
     };
   }
@@ -961,13 +1003,35 @@
         return (a, b, d) => fmaR(-a, b, d);
       case 'vfmas':
         return (a, b, d) => fmaR(d, a, b);
-      case 'vmaxnm':
-        return (a, b) => maxnm(a, b);
-      case 'vminnm':
-        return (a, b) => minnm(a, b);
       default:
         return null;
     }
+  }
+  /** VMAXNM / VMINNM (Qd = op(Qn, Qm)) and VMAXNMA / VMINNMA (Qda = op(|Qda|, |Qm|)) on element bits. */
+  function maxminNumOp(X, isMax, abs) {
+    const es = X.es,
+      n = 128 / es,
+      step = es >>> 3;
+    const qa = abs ? X.qd : X.qn,
+      qb = X.qm,
+      mag = es === 16 ? 0x7fff : 0x7fffffff;
+    return (c) => {
+      const v = V(c);
+      for (let i = 0; i < n; i++) {
+        let x = getf(v, qa, i, es),
+          y = getf(v, qb, i, es),
+          bx = es === 16 ? v.u16[qa * 8 + i] : v.u32[qa * 4 + i],
+          by = es === 16 ? v.u16[qb * 8 + i] : v.u32[qb * 4 + i];
+        if (abs) {
+          x = Math.abs(x);
+          y = Math.abs(y);
+          bx &= mag;
+          by &= mag;
+        }
+        TMP[i] = maxminNum(x, y, bx, by, es, isMax);
+      }
+      lanesOut(c, v, X, n, step, TMP, true);
+    };
   }
 
   // ---- loads and stores
@@ -1046,12 +1110,14 @@
         const act = (m >>> (i * esz)) & 1,
           a = addrs[i];
         if (es === 64) {
+          // doublewords go as two 32-bit beats, each predicated by its own lowest byte (QEMU DO_VLDR64_SG)
+          const act1 = (m >>> (8 * i + 4)) & 1;
           if (load) {
             v.u32[qd * 4 + 2 * i] = act ? ld(c, a, 4) : 0;
-            v.u32[qd * 4 + 2 * i + 1] = act ? ld(c, a + 4, 4) : 0;
-          } else if (act) {
-            st(c, a, 4, v.u32[qd * 4 + 2 * i]);
-            st(c, a + 4, 4, v.u32[qd * 4 + 2 * i + 1]);
+            v.u32[qd * 4 + 2 * i + 1] = act1 ? ld(c, (a + 4) >>> 0, 4) : 0;
+          } else {
+            if (act) st(c, a, 4, v.u32[qd * 4 + 2 * i]);
+            if (act1) st(c, (a + 4) >>> 0, 4, v.u32[qd * 4 + 2 * i + 1]);
           }
         } else if (load) {
           let x = act ? ld(c, a, msz) : 0;
@@ -1417,7 +1483,7 @@
         ins.cls = 'fpcvt';
         return (c) => {
           const h = name === 'VCVTTHS' ? c.s[sm] >>> 16 : c.s[sm] & 0xffff,
-            x = h2f(h);
+            x = h2fA(h, AHP(c));
           if (!Number.isNaN(x)) c.f[sd] = x;
           else c.s[sd] = Number(FP.nanConvert(16, 32, BigInt(h)));
         };
@@ -1426,7 +1492,8 @@
         ins.cls = 'fpcvt';
         return (c) => {
           const x = c.f[sm],
-            h = !Number.isNaN(x) ? f2h(x) : Number(FP.nanConvert(32, 16, BigInt(c.s[sm])));
+            alt = AHP(c),
+            h = !Number.isNaN(x) || alt ? f2hA(x, alt, c.s[sm] >>> 31) : Number(FP.nanConvert(32, 16, BigInt(c.s[sm])));
           c.s[sd] = name === 'VCVTTSH' ? ((c.s[sd] & 0xffff) | (h << 16)) >>> 0 : ((c.s[sd] & 0xffff0000) | h) >>> 0;
         };
       case 'VCVTBHD':
@@ -1435,7 +1502,7 @@
         ins.dp = true;
         return (c) => {
           const h = name === 'VCVTTHD' ? c.s[sm] >>> 16 : c.s[sm] & 0xffff,
-            x = h2f(h);
+            x = h2fA(h, AHP(c));
           if (!Number.isNaN(x)) c.d[f.Dd] = x;
           else {
             const r = FP.nanConvert(16, 64, BigInt(h));
@@ -1449,9 +1516,11 @@
         ins.dp = true;
         return (c) => {
           const x = c.d[f.Dm],
-            h = !Number.isNaN(x)
-              ? f2h(x)
-              : Number(FP.nanConvert(64, 16, (BigInt(c.s[2 * f.Dm + 1]) << 32n) | BigInt(c.s[2 * f.Dm])));
+            alt = AHP(c),
+            h =
+              !Number.isNaN(x) || alt
+                ? f2hA(x, alt, c.s[2 * f.Dm + 1] >>> 31)
+                : Number(FP.nanConvert(64, 16, (BigInt(c.s[2 * f.Dm + 1]) << 32n) | BigInt(c.s[2 * f.Dm])));
           c.s[sd] = name === 'VCVTTDH' ? ((c.s[sd] & 0xffff) | (h << 16)) >>> 0 : ((c.s[sd] & 0xffff0000) | h) >>> 0;
         };
       case 'VSITOH':
@@ -1463,8 +1532,9 @@
       case 'VTOSIRH':
       case 'VTOUIRH': {
         ins.cls = 'fpcvt';
+        // VTO{S,U}I{Z,R}H: Z rounds towards zero, R uses FPSCR.RMode
         const uns = name[3] === 'U',
-          rz = name[6] === 'Z';
+          rz = name[5] === 'Z';
         return (c) => {
           const rm = rz ? 'z' : ['n', 'p', 'm', 'z'][(c.fpscr >>> 22) & 3];
           c.s[sd] = fp2int(H(c, sm), 32, uns, rm) >>> 0;
@@ -1511,8 +1581,8 @@
       const fb = size - f.fbits;
       return (c) => {
         if (toFix) {
-          const r = fp2int(H(c, sd) * 2 ** fb, size, uns, 'z');
-          c.s[sd] = size === 16 ? r & 0xffff : r >>> 0;
+          // the 16-bit result is sign- or zero-extended to 32 bits (pseudocode: SignExtend/ZeroExtend(result, 32))
+          c.s[sd] = fp2int(H(c, sd) * 2 ** fb, size, uns, 'z') >>> 0;
         } else {
           let raw = c.s[sd];
           raw = size === 16 ? (uns ? raw & 0xffff : sext(raw, 16)) : uns ? raw >>> 0 : raw | 0;
@@ -1546,7 +1616,7 @@
       if (reg === 'p0') c.p0 = x & 0xffff;
       else if (reg === 'vpr') vprSet(c, x);
       else if (reg === 'nzcvqc') c.fpscr = ((c.fpscr & 0x07ffffff) | (x & 0xf8000000)) >>> 0;
-      else c.fpscr = x >>> 0;
+      else c.setFpscr(x);
     };
     ins.cls = 'vsys';
     if (name.startsWith('VMRS')) {
@@ -1600,14 +1670,18 @@
         const v = V(c),
           m = pmask(c);
         if (nm) {
-          let r = scalarOf(c.r[rd], es, false, true);
+          // signalling NaNs are quietened first (QEMU DO_FP_VMAXMINV), so a NaN never wins against a number;
+          // without active lanes Rda<esize-1:0> is kept as is (not flushed), zero-extended
+          let r = scalarOf(c.r[rd], es, false, true),
+            any = false;
           for (let i = 0; i < n; i++)
             if ((m >>> (i * step)) & 1) {
               let x = getf(v, qm, i, es);
               if (abs) x = Math.abs(x);
               r = isMax ? maxnm(r, x) : minnm(r, x);
+              any = true;
             }
-          c.r[rd] = es === 16 ? f2h(r) : f2b(r);
+          c.r[rd] = !any ? (es === 16 ? c.r[rd] & 0xffff : c.r[rd]) : es === 16 ? f2h(r) : f2b(r);
           return;
         }
         // VMAXAV/VMINAV: general-purpose input unsigned, elements signed
@@ -1762,9 +1836,11 @@
               : Math.floor(x / d);
         }
         let r;
+        QON = (m >>> (lane * (dst >>> 3))) & 1;
         if (base === 'vqmovn' || base === 'vqshrn' || base === 'vqrshrn') r = sgIn ? satS(c, x, dst) : satU(c, x, dst);
         else if (base === 'vqmovun' || base === 'vqshrun' || base === 'vqrshrun') r = satU(c, x, dst);
         else r = x;
+        QON = 1;
         pset(v, qd, lane, dst, r, m);
       }
     };
@@ -1824,7 +1900,17 @@
       } else if (/^V(LDR|STR|MRS|MSR)_/.test(name)) x = sysreg(ins, X);
       else x = fp16(ins, X);
     } else if (/^MVE_(ASRL|LSLL|LSRL|SQRSHR|SQSHL|SRSHR|UQRSHL|UQSHL|URSHR)/.test(name)) x = longShift(ins, X);
-    else x = vector(ins, X, q);
+    else {
+      const vx = vector(ins, X, q);
+      // vector FP: FPSCR.FZ16 flushes half-precision subnormals (see h2fz / setf)
+      x =
+        vx &&
+        ((c) => {
+          FZH = (c.fpscr >>> 19) & 1;
+          vx(c);
+          FZH = 0;
+        });
+    }
     if (!x) return;
     if (ins.vpred) {
       const body = x;
@@ -1986,6 +2072,10 @@
       const Y = Object.assign({}, X, { qn: X.qd });
       return binop(Y, ew, { sgB: true });
     }
+    if (fl && (stem === 'vmaxnm' || stem === 'vminnm') && qn !== undefined) {
+      ins.cls = 'vfp';
+      return maxminNumOp(X, stem === 'vmaxnm', false);
+    }
     // integer/fp element-wise binary ops (vector-vector and vector-scalar)
     const ew = fl ? fpOps(X) : intOps(X);
     if (ew && (qn !== undefined || stem === 'vmov')) {
@@ -2010,11 +2100,7 @@
       case 'vmaxnma':
       case 'vminnma':
         ins.cls = 'vfp';
-        return binop(
-          X,
-          (a, b, d) => (stem === 'vmaxnma' ? maxnm(Math.abs(d), Math.abs(b)) : minnm(Math.abs(d), Math.abs(b))),
-          { unary: true },
-        );
+        return maxminNumOp(X, stem === 'vmaxnma', true);
       case 'vabs':
       case 'vneg': {
         if (!fl) return binop(X, stem === 'vabs' ? (a, b) => Math.abs(b) : (a, b) => -b, { unary: true });
@@ -2127,12 +2213,18 @@
               if (dbl) {
                 p *= 2n;
                 if (p > 0x7fffffffffffffffn) {
-                  c.fpscr |= QC;
+                  // 32x32->64: QC if either 32-bit beat of the result is active (QEMU SATMASK32)
+                  if ((m >>> (8 * i)) & 0x11) c.fpscr |= QC;
                   p = 0x7fffffffffffffffn;
                 }
               }
               TMP[i] = BigInt.asUintN(64, p);
-            } else TMP[i] = dbl ? satS(c, 2 * a * b, dst) : a * b;
+            } else {
+              // 16x16->32: QC follows the predicate of the source half used (byte 0 for B, byte 2 for T)
+              QON = (m >>> (i * 4 + (top ? 2 : 0))) & 1;
+              TMP[i] = dbl ? satS(c, 2 * a * b, dst) : a * b;
+              QON = 1;
+            }
           }
           for (let i = 0; i < k; i++) pset(v, qd, i, dst, dst === 64 ? BigInt.asUintN(64, BigInt(TMP[i])) : TMP[i], m);
         };
@@ -2155,6 +2247,7 @@
           for (let i = 0; i < n; i++) {
             if ((i & 1) !== (xch ? 1 : 0)) continue;
             let r;
+            QON = (m >>> (i * step)) & 1;
             if (!xch)
               r = qdmladh(
                 c,
@@ -2179,6 +2272,7 @@
               );
             TMP[i] = r;
           }
+          QON = 1;
           for (let i = 0; i < n; i++) if ((i & 1) === (xch ? 1 : 0)) pset(v, qd, i, es, TMP[i], m);
         };
       }
@@ -2400,9 +2494,11 @@
       return (c) => {
         const v = V(c),
           m = pmask(c);
+        // FPConvert honours FPSCR.AHP and ignores FZ16 (FPUnpackCV / FPRoundCV)
+        const alt = AHP(c);
         for (let i = 0; i < 4; i++) {
-          if (toHalf) TMP[i] = f2h(getf(v, qm, i, 32));
-          else TMP[i] = h2f(v.u16[qm * 8 + 2 * i + (top ? 1 : 0)]);
+          if (toHalf) TMP[i] = f2hA(getf(v, qm, i, 32), alt, v.u32[qm * 4 + i] >>> 31);
+          else TMP[i] = h2fA(v.u16[qm * 8 + 2 * i + (top ? 1 : 0)], alt);
         }
         for (let i = 0; i < 4; i++) {
           if (toHalf) {

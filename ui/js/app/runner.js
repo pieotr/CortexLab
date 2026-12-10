@@ -108,14 +108,20 @@
     };
   };
 
+  // opcje przebiegu (przerwania, limit) dla ELF-u z R.analyze: ślad potoku i porównanie bez przerwań
+  // powtarzają dokładnie ten sam przebieg
+  const runOpts = new WeakMap();
+
   /** Uruchom ELF i policz metryki. */
   R.analyze = (bytes, core, opts) => {
     const elf = CL.ELF.parseELF(bytes);
     const size = CL.ELF.sizeStats(elf);
     let run = null,
       error = null;
+    const o = Object.assign({ core, maxIns: (opts && opts.maxIns) || 40e6 }, opts || {});
+    runOpts.set(elf, o);
     try {
-      run = CL.Machine.run(elf, Object.assign({ core, maxIns: (opts && opts.maxIns) || 40e6 }, opts || {}));
+      run = CL.Machine.run(elf, o);
     } catch (e) {
       error = String(e.message || e);
     }
@@ -123,8 +129,16 @@
     if (run) R.groupBenches(run);
     return { elf, size, run, error };
   };
-  /** Powtórzenia tego samego benchmarku: pierwszy przebieg = zimny potok/cache, kolejne = rozgrzane.
-   *  run.benches dostaje po jednym wpisie na benchmark (wartości z przebiegu reprezentatywnego). */
+
+  /** Pomiary jednego benchmarku (ten sam id) zebrane w jeden wpis run.benches[i]; surowe pomiary: run.benchRuns.
+   *  Rodzaj (kind):
+   *   - 'single': jeden pomiar;
+   *   - 'repeat': powtórzenia tego samego wywołania (opcja „Powtórzenia”: te same dane, ta sama liczba instrukcji
+   *     poza procedurami przerwań): pierwszy = zimny potok/cache, reprezentatywny = najszybszy z kolejnych (rozgrzany);
+   *   - 'samples': pomiary różnią się liczbą instrukcji programu (np. własny harness mierzy funkcję w pętli dla kolejnych
+   *     próbek): reprezentatywny = pomiar z medianą cykli; min/avg/max i suma opisują wszystkie.
+   *  Wszystkie liczby wpisu (cykle, instrukcje, przestoje, profil, stats, ślad) pochodzą z jednego, reprezentatywnego
+   *  pomiaru (out.repIndex), więc są ze sobą spójne. out.runs: [{cycles, ins}] każdego pomiaru po kolei. */
   R.groupBenches = (run) => {
     if (run._grouped) return run;
     const raw = run.benches,
@@ -134,16 +148,29 @@
       groups.get(b.id).push(b);
     }
     run.benchRuns = raw;
+    const progIns = (b) => b.ins - (b.irqIns || 0);
     run.benches = [...groups.values()].map((list) => {
       const cold = list[0],
         warm = list.slice(1);
-      const rep = warm.length ? warm.reduce((a, b) => (b.cycles < a.cycles ? b : a)) : cold;
+      const kind =
+        list.length === 1 ? 'single' : list.every((b) => progIns(b) === progIns(cold)) ? 'repeat' : 'samples';
+      let rep = cold;
+      if (kind === 'repeat') rep = warm.reduce((a, b) => (b.cycles < a.cycles ? b : a));
+      else if (kind === 'samples') rep = list.slice().sort((a, b) => a.cycles - b.cycles)[(list.length - 1) >> 1];
       const out = Object.assign({}, rep);
+      const cyc = list.map((b) => b.cycles);
+      out.kind = kind;
       out.reps = list.length;
+      out.repIndex = list.indexOf(rep);
+      out.runs = list.map((b) => ({ cycles: b.cycles, ins: b.ins }));
+      out.min = Math.min(...cyc);
+      out.max = Math.max(...cyc);
+      out.total = cyc.reduce((x, y) => x + y, 0);
+      out.avg = out.total / list.length;
       out.cold = cold.cycles;
-      out.warm = warm.length ? rep.cycles : null;
-      out.warmAvg = warm.length ? warm.reduce((x, y) => x + y.cycles, 0) / warm.length : null;
-      out.pipe = CL.Timing.pipeModes(rep, warm.length ? rep.cycles : null);
+      out.warm = kind === 'repeat' ? rep.cycles : null;
+      out.warmAvg = kind === 'repeat' ? warm.reduce((x, y) => x + y.cycles, 0) / warm.length : null;
+      out.pipe = CL.Timing.pipeModes(rep, out.warm);
       out.pipe.cold = cold.cycles;
       out.pipe.coldNonPipe = Math.round(cold.nonPipe);
       if (!out.trace) {
@@ -156,9 +183,149 @@
     return run;
   };
 
-  /** Ślad potoku dla wybranego benchmarku (ponowne uruchomienie z zapisem). */
+  /** Ślad potoku dla wybranego benchmarku: ponowne uruchomienie z zapisem, z tymi samymi opcjami co R.analyze
+   *  (przerwania!), więc ślad pochodzi z tego samego przebiegu co liczby benchmarku. */
   R.trace = (elf, core, benchId, limit) =>
-    R.groupBenches(CL.Machine.run(elf, { core, traceBench: benchId, traceLimit: limit || 3000, maxIns: 40e6 }));
+    R.groupBenches(
+      CL.Machine.run(
+        elf,
+        Object.assign({ maxIns: 40e6 }, runOpts.get(elf) || {}, {
+          core,
+          traceBench: benchId,
+          traceLimit: limit || 3000,
+        }),
+      ),
+    );
+
+  /** Zwarty ślad potoku (zakładka Potok): ponowne uruchomienie z opcjami R.analyze i zapisem jednego zakresu okna
+   *  pomiaru. spec: {bench: id, run: który pomiar tego benchmarku (b.repIndex), fn: {addr, size} | ranges: [[lo, hi]…],
+   *  nth: które wejście (od 1), seek: adres, skip: wiersze do pominięcia, limit, scope: b.scope}.
+   *  Program zatrzymuje się zaraz po zapisaniu śladu. Zwraca {trace: CL.Machine.TraceBuf | null, ms, halted}. */
+  R.traceSpan = (elf, core, spec) => {
+    const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const t0 = now();
+    const run = CL.Machine.run(
+      elf,
+      Object.assign({ maxIns: 40e6 }, runOpts.get(elf) || {}, {
+        core,
+        trace: Object.assign({ limit: R.TRACE_LIMIT, halt: true }, spec),
+      }),
+    );
+    return { trace: run.trace, ms: now() - t0, halted: run.halted };
+  };
+  /** Najwięcej wierszy jednego fragmentu śladu (ok. 30 B na wiersz). */
+  R.TRACE_LIMIT = 200000;
+
+  // ---- źródła CMSIS-DSP i runtime w danych demo: tylko linie, do których odwołują się tablice linii ELF-ów demo
+  // (tools/build_demo.py), bo bez helpera nie ma czego czytać z dysku. Tekst pliku z pustymi pozostałymi liniami.
+  const demoSrcCache = new Map();
+  R.demoSrc = (path) => {
+    const D = CL.DEMO && CL.DEMO.src;
+    if (!D || !path) return null;
+    const p = String(path).replace(/\\/g, '/');
+    const k = p.search(/(^|\/)(third_party|runtime)\//);
+    if (k < 0) return null;
+    const rel = p.slice(k).replace(/^\//, '');
+    if (!demoSrcCache.has(rel)) {
+      const lines = D[rel];
+      let text = null;
+      if (lines) {
+        const arr = [];
+        for (const n in lines) arr[+n - 1] = lines[n];
+        text = Array.from(arr, (x) => x || '').join('\n');
+      }
+      demoSrcCache.set(rel, text);
+    }
+    return demoSrcCache.get(rel);
+  };
+
+  // ---- ślad w tle (Web Worker): przebieg do odległego wywołania trwa sekundy, a interfejs ma reagować.
+  // Bez wątków (file://, wersja jednoplikowa, stara przeglądarka, błąd ładowania) ślad liczy się synchronicznie
+  // jak R.traceSpan. Wątek: js/app/trace_worker.js obok js/emu/machine.js.
+  let tw = null,
+    twBroken = false,
+    twSeq = 0;
+  const twPending = new Map();
+  function twFail() {
+    twBroken = true;
+    if (tw) tw.terminate();
+    tw = null;
+    const ps = [...twPending.values()];
+    twPending.clear();
+    ps.forEach((p) => p(null));
+  }
+  function traceWorker() {
+    if (tw || twBroken) return tw;
+    // emulator z osobnych plików (nie wersja jednoplikowa dist/cortexlab.html, gdzie skrypty są wklejone w stronę)
+    const emu = typeof document !== 'undefined' && document.querySelector('script[src$="emu/machine.js"]');
+    if (typeof Worker === 'undefined' || !emu || typeof location === 'undefined' || location.protocol === 'file:') {
+      twBroken = true;
+      return null;
+    }
+    try {
+      tw = new Worker(emu.getAttribute('src').replace(/emu\/machine\.js$/, 'app/trace_worker.js'));
+    } catch (e) {
+      twBroken = true;
+      return null;
+    }
+    tw.onmessage = (e) => {
+      const p = twPending.get(e.data.id);
+      twPending.delete(e.data.id);
+      if (p) p(e.data);
+    };
+    tw.onerror = (e) => {
+      if (e && e.preventDefault) e.preventDefault();
+      twFail();
+    };
+    return tw;
+  }
+  /** Jak R.traceSpan, ale w wątku roboczym (bytes: plik ELF, key: klucz buildu do pamięci podręcznej wątku).
+   *  Nowe żądanie przerywa poprzednie: jego obietnica kończy się {stale: true}. Zwraca Promise wyniku R.traceSpan
+   *  (bez halted) albo {trace: null, ms, error}. */
+  R.traceSpanAsync = (elf, core, spec, bytes, key) => {
+    const sync = () => {
+      try {
+        return R.traceSpan(elf, core, spec);
+      } catch (err) {
+        return { trace: null, ms: 0, error: String(err.message || err) };
+      }
+    };
+    if (twPending.size && tw) {
+      // poprzedni ślad jeszcze się liczy: wątek od nowa zamiast czekać na wynik, którego nikt nie pokaże
+      tw.terminate();
+      tw = null;
+      const ps = [...twPending.values()];
+      twPending.clear();
+      ps.forEach((p) => p({ stale: true }));
+    }
+    const w = bytes ? traceWorker() : null;
+    if (!w) return new Promise((res) => setTimeout(() => res(sync()), 0));
+    return new Promise((resolve) => {
+      const id = ++twSeq;
+      twPending.set(id, (d) => {
+        if (!d) resolve(sync());
+        else if (d.stale) resolve({ stale: true });
+        else if (d.error) resolve({ trace: null, ms: d.ms || 0, error: d.error });
+        else resolve({ trace: d.trace ? CL.Machine.TraceBuf.unpack(d.trace) : null, ms: d.ms });
+      });
+      const opts = Object.assign({ maxIns: 40e6 }, runOpts.get(elf) || {}, { core });
+      delete opts.trace;
+      try {
+        w.postMessage({ id, key, bytes, opts, spec: Object.assign({ limit: R.TRACE_LIMIT, halt: true }, spec) });
+      } catch (err) {
+        // np. opcja, której nie da się skopiować do wątku: synchronicznie
+        twPending.delete(id);
+        resolve(sync());
+      }
+    });
+  };
+
+  /** Ten sam ELF bez przerwań (porównanie w zakładce Przerwania): benchmarki zgrupowane jak w R.analyze. */
+  R.withoutIrq = (elf, core) => {
+    const o = Object.assign({ maxIns: 40e6 }, runOpts.get(elf) || {}, { core });
+    delete o.irq;
+    return R.groupBenches(CL.Machine.run(elf, o));
+  };
 
   // ---- porównanie wyjść (ULP dla float)
   /** Odstęp między sąsiednimi liczbami float32 przy wartości |x|. */

@@ -170,7 +170,7 @@
       d: 'Mnoży i dodaje do akumulatora w jednej instrukcji (multiply-accumulate). Podstawa filtrów FIR i iloczynów skalarnych na liczbach całkowitych.',
       c: 'rd = ra + rn * rm;',
       ex: 'mla r5, r3, r4, r5   @ acc += x*h',
-      cy: { m3: '2', m4: '1', m7: '1 (2)' },
+      cy: { m3: '2', m4: '1', m7: '1 (2; przez akumulator 1)' },
     },
     {
       m: 'MLS',
@@ -180,7 +180,7 @@
       d: 'Mnoży i odejmuje od akumulatora.',
       c: 'rd = ra - rn * rm;',
       ex: 'mls r0, r1, r2, r0',
-      cy: { m3: '2', m4: '1', m7: '1 (2)' },
+      cy: { m3: '2', m4: '1', m7: '1 (2; przez akumulator 1)' },
     },
     {
       m: 'UMULL',
@@ -463,8 +463,8 @@
       ex: 'ldr r3, [r0, #4]   @ x = px[1] (M3+: ldr r3, [r0], #4 to x = *px++)',
       cy: {
         m0: '2 (1 przez port I/O M0+)',
-        m3: '2 (kolejny niezależny: 1)',
-        m4: '2 (kolejny niezależny: 1)',
+        m3: '2 (kolejny niezależny: 1; adres z wyniku poprzedniej instrukcji ALU: +1; LDR PC: 5)',
+        m4: '2 (kolejny niezależny: 1; adres z wyniku poprzedniej instrukcji ALU: +1; LDR PC: 5)',
         m7: '1 (wynik po 2)',
       },
       n: 'LDRT/STRT to dostęp z uprawnieniami trybu nieuprzywilejowanego (dla kodu jądra sprawdzającego wskaźniki od aplikacji). Na M3/M4 kilka LDR pod rząd kosztuje 1 cykl każdy po pierwszym, dopóki kolejny nie liczy adresu z wyniku poprzedniego. Na M7 dwa odczyty nie idą w parze, a użycie wyniku zaraz po LDR czeka na niego.',
@@ -508,7 +508,12 @@
       d: 'Zapisuje rejestr do pamięci (słowo, bajt, połowę słowa, dwa słowa). Zapis z przesunięciem stałym jest zwykle tańszy niż odczyt, bo procesor nie czeka na wynik.',
       c: '*p = rt;',
       ex: 'str r5, [r1, #4]   @ py[1] = y (M3+: str r5, [r1], #4 to *py++ = y)',
-      cy: { m0: '2', m3: '1 (z przesunięciem rejestrem: 2)', m4: '1 (z przesunięciem rejestrem: 2)', m7: '1' },
+      cy: {
+        m0: '2 (1 przez port I/O M0+)',
+        m3: '1 (z przesunięciem rejestrem: 2, zaraz po LDR: 1)',
+        m4: '1 (z przesunięciem rejestrem: 2, zaraz po LDR: 1)',
+        m7: '1',
+      },
     },
     {
       m: 'LDM',
@@ -548,7 +553,12 @@
       d: 'Zdejmuje rejestry ze stosu. POP z PC na liście to jednocześnie powrót z funkcji.',
       c: 'return;',
       ex: 'pop {r4-r7, pc}',
-      cy: { m0: '1+N, z PC: 4+N (M0+: 3+N)', m3: '1+N, z PC: 1+N+P', m4: '1+N, z PC: 1+N+P', m7: '≈N/2 (jak LDM)' },
+      cy: {
+        m0: '1+N, z PC: 4+N (M0+: 3+N)',
+        m3: '1+N, z PC: 1+N+P, P = 3 (jak LDR PC; założenie)',
+        m4: '1+N, z PC: 1+N+P, P = 3 (jak LDR PC; założenie)',
+        m7: '≈N/2 (jak LDM); z PC: +1, za pierwszym razem +3 (szacunek)',
+      },
     },
     {
       m: 'LDREX',
@@ -565,7 +575,7 @@
       c: 'do { v = __LDREXW(p); } while (__STREXW(v + 1, p));',
       ex: 'retry: ldrex r1, [r0]\nadds r1, #1\nstrex r2, r1, [r0]\ncmp r2, #0\nbne retry   @ CBNZ skacze tylko do przodu',
       n: 'Przerwanie (wejście i powrót z wyjątku) i CLREX kasują zaznaczenie, więc STREX po przerwaniu zawsze zwraca 1. Adres musi być wyrównany do rozmiaru dostępu, inaczej UsageFault.',
-      cy: { m3: '2', m4: '2', m7: '2' },
+      cy: { m3: '2 (zaraz po LDR/LDREX: 1)', m4: '2 (zaraz po LDR/LDREX: 1)', m7: '2' },
     },
     {
       m: 'PLD',
@@ -585,7 +595,7 @@
       d: 'Odczyt z porządkiem „acquire” i zapis z porządkiem „release” (ARMv8-M). Żaden późniejszy dostęp do pamięci nie wyprzedzi LDA, a wszystkie wcześniejsze kończą się przed STL. To lżejszy zamiennik pary DMB + LDR/STR, używany przez kompilator dla atomic_load/atomic_store z C11. Wersje EX działają dodatkowo z monitorem wyłączności jak LDREX/STREX. Tylko adres [Rn] bez przesunięcia, wyrównany do rozmiaru dostępu.',
       c: 'v = atomic_load_explicit(&flaga, memory_order_acquire);',
       ex: 'lda r1, [r0]\nstl r2, [r3]',
-      cy: { m33: 'jak LDR/STR (założenie)', m55: 'jak LDR/STR (założenie)' },
+      cy: { m33: 'jak LDR/STR (założenie)', m55: 'LDA 1 (2), STL 1' },
     },
     // ------------------------------------------------------------ skoki
     {
@@ -598,11 +608,11 @@
       ex: 'subs r2, r2, #1\nbne petla',
       cy: {
         m0: '1 niewykonany, 3 wykonany',
-        m3: '1 / 1+P',
-        m4: '1 / 1+P',
+        m3: '1 / 2 (1+P, P = 1: adres celu znany już w dekodowaniu; cel 32-bit pod adresem 4n+2: +1)',
+        m4: '1 / 2 (1+P, P = 1: adres celu znany już w dekodowaniu; cel 32-bit pod adresem 4n+2: +1)',
         m7: '1 przy trafionej predykcji (może iść w parze z inną instrukcją); błędna predykcja: kilka cykli (ARM nie podaje liczby, model: 7)',
       },
-      n: 'Rozwijanie pętli zmniejsza liczbę skoków. Na M7 predyktor zapamiętuje skoki, więc koszt w pętli zwykle znika. M0+: wykonany skok 2 cykle.',
+      n: 'Rozwijanie pętli zmniejsza liczbę skoków. Na M3/M4 pętla SUBS + BNE kosztuje 3 cykle na obrót (pomiary). Na M7 predyktor zapamiętuje skoki, więc koszt w pętli zwykle znika. M0+: wykonany skok 2 cykle.',
     },
     {
       m: 'BL',
@@ -612,7 +622,7 @@
       d: 'Wywołanie funkcji: zapisuje adres powrotu w LR i skacze. Powrót przez BX LR albo POP {pc}. Każde wywołanie to skok tam i z powrotem plus zapis/odczyt rejestrów, dlatego małe funkcje kompilator wstawia inline.',
       c: 'f();',
       ex: 'bl dot_f32',
-      cy: { m0: '4 (M0+: 3)', m3: '1+P', m4: '1+P', m7: 'zwykle 1–2 (szacunek)' },
+      cy: { m0: '4 (M0+: 3)', m3: '2 (1+P, P = 1)', m4: '2 (1+P, P = 1)', m7: 'zwykle 1–2 (szacunek)' },
     },
     {
       m: 'BX',
@@ -622,7 +632,12 @@
       d: 'Skok pod adres z rejestru. BX LR to zwykły powrót z funkcji, BLX Rm to wywołanie przez wskaźnik na funkcję.',
       c: 'return;  /* BLX: fptr(); */',
       ex: 'bx lr',
-      cy: { m0: '3 (M0+: 2)', m3: '1+P', m4: '1+P', m7: 'zwykle 1–2 (szacunek)' },
+      cy: {
+        m0: '3 (M0+: 2)',
+        m3: 'BX LR: 2 (P = 1; 3, gdy LR zmieniono tuż przed); BX/BLX Rm, MOV PC: 3 (P = 2)',
+        m4: 'BX LR: 2 (P = 1; 3, gdy LR zmieniono tuż przed); BX/BLX Rm, MOV PC: 3 (P = 2)',
+        m7: 'zwykle 1–2 (szacunek)',
+      },
     },
     {
       m: 'CBZ',
@@ -632,7 +647,7 @@
       d: 'Skok, gdy rejestr jest zerem (CBZ) albo nie jest (CBNZ). Nie potrzebuje wcześniejszego porównania ani flag. Tylko do przodu, na krótki dystans.',
       c: 'if (r0 == 0) goto koniec;',
       ex: 'cbz r2, koniec',
-      cy: { m3: '1 / 1+P', m4: '1 / 1+P', m7: 'jak skok warunkowy (zależnie od predykcji)' },
+      cy: { m3: '1 / 2 (1+P, P = 1)', m4: '1 / 2 (1+P, P = 1)', m7: 'jak skok warunkowy (zależnie od predykcji)' },
     },
     {
       m: 'TBB',
@@ -642,7 +657,11 @@
       d: 'Skok przez tablicę przesunięć: tak kompilator realizuje switch z wieloma kolejnymi przypadkami. TBB czyta bajt, TBH połowę słowa.',
       c: 'switch (x) { case 0: … case 1: … }',
       ex: 'tbb [pc, r0]',
-      cy: { m3: '2+P', m4: '2+P', m7: 'zależnie od predykcji (szacunek)' },
+      cy: {
+        m3: '6 (odczyt 2, dodawanie 1, potok 3)',
+        m4: '6 (odczyt 2, dodawanie 1, potok 3)',
+        m7: 'model: cel z tablicy nie jest przewidywany, kara 7 (szacunek)',
+      },
     },
     {
       m: 'IT',
@@ -738,7 +757,7 @@
       c: 'acc += a.lo * b.lo + a.hi * b.hi;',
       ex: 'ldr r3, [r0], #4\nldr r4, [r1], #4\nsmlad r5, r3, r4, r5',
       f: 'Q (przepełnienie)',
-      cy: { m4: '1', m7: '1 (2)' },
+      cy: { m4: '1', m7: '1 (2; przez akumulator 1)' },
     },
     {
       m: 'SMUAD',
@@ -758,7 +777,7 @@
       d: 'Jak SMLAD, ale z akumulatorem 64-bitowym, który się nie przepełni przy długich sumach (np. iloczyn skalarny q15 w CMSIS).',
       c: 'acc64 += a.lo*b.lo + a.hi*b.hi;',
       ex: 'smlald r4, r5, r2, r3',
-      cy: { m4: '1', m7: '1 (2)' },
+      cy: { m4: '1', m7: '1 (2; przez akumulator 1)' },
     },
     {
       m: 'SMULBB',
@@ -837,8 +856,11 @@
       d: 'Mnożenie z akumulacją z jednym zaokrągleniem (fused multiply-add): sd = sd + sn·sm. Dokładniejsze niż osobne VMUL+VADD. GCC tworzy ją domyślnie z a*b+c (-ffp-contract=fast w trybie GNU C i w C++). Clang dla M4 i M33 zostawia VMUL+VADD, dla M7 łączy. W C jawnie: fmaf().',
       c: 'sd = fmaf(sn, sm, sd);',
       ex: 'vfma.f32 s0, s4, s5   @ acc += a*b',
-      cy: { m4: '3 (FPU zajęte 3 cykle)', m7: '1 (5; przez akumulator 3)' },
-      n: 'Na M4 kolejne VFMA nie nakładają się nawet przy niezależnych akumulatorach (3 cykle na instrukcję). VMUL + VADD z kilkoma akumulatorami daje 2 cykle na element.',
+      cy: {
+        m4: '3 (FPU zajęte 3 cykle; łańcuch przez akumulator 3, wynik jako mnożna 4)',
+        m7: '1 (5; przez akumulator 3); F64: 4 (10, także przez akumulator)',
+      },
+      n: 'Na M4 kolejne VFMA nie nakładają się nawet przy niezależnych akumulatorach (3 cykle na instrukcję), ale w dwóch pozostałych cyklach wykonują się instrukcje całkowite (ADD, MUL, LDR…). Instrukcje FPU, także VLDR/VSTR/VMOV, czekają na koniec VFMA. VMUL + VADD z kilkoma akumulatorami daje 2 cykle na element.',
     },
     {
       m: 'VMLA',
@@ -848,7 +870,7 @@
       d: 'Mnożenie z akumulacją z dwoma zaokrągleniami (jak VMUL + VADD). Wynik może się różnić o 1 ULP od VFMA.',
       c: 'sd = sd + sn * sm;',
       ex: 'vmla.f32 s0, s4, s5',
-      cy: { m4: '3', m7: '1 (6; przez akumulator 3)' },
+      cy: { m4: '3 (jak VFMA)', m7: '1 (6; przez akumulator 3); F64: 4 (11, także przez akumulator)' },
     },
     {
       m: 'VDIV',
@@ -924,7 +946,7 @@
       d: 'Przenosi dane między rejestrami FPU a ogólnymi albo wpisuje prostą stałą float. Przy soft-float ABI argumenty float przechodzą przez rejestry r0–r3, więc każde wywołanie dokłada takie przenosiny.',
       c: '/* przeniesienie bitów, bez konwersji */',
       ex: 'vmov.f32 s1, #1.0',
-      cy: { m4: '1 (para rejestrów: 2)', m7: '1' },
+      cy: { m4: '1 (z/do rejestru ogólnego: 2; para rejestrów: 2)', m7: '1' },
     },
     {
       m: 'VLDR',
@@ -934,7 +956,10 @@
       d: 'Wczytanie / zapis jednej liczby float (S) albo double (D) z/do pamięci.',
       c: 'f = *pf;',
       ex: 'vldr s2, [r0, #4]',
-      cy: { m4: '2 / 1 (model GCC)', m7: '1 (2)' },
+      cy: {
+        m4: 'VLDR 2 (D: 3; kolejny odczyt: 1), VSTR 1 (model GCC; TRM: 2); po VFMA/VDIV czeka na FPU',
+        m7: '1 (2)',
+      },
     },
     {
       m: 'VLDM',
@@ -995,7 +1020,9 @@
       d: 'Pętla bez narzutu (Low Overhead Branch). DLS wpisuje liczbę iteracji do LR, WLS robi to samo i od razu pomija pętlę, gdy liczba to 0. LE na końcu zmniejsza LR i wraca na początek. Rdzeń zapamiętuje adresy pętli, więc od drugiej iteracji powrót nic nie kosztuje. GCC i clang tworzą takie pętle same przy -O2.',
       c: 'for (int i = 0; i < n; i++) { … }',
       ex: 'dls lr, r2\n1: ldr r3, [r0], #4\nadds r4, r4, r3\nle lr, 1b',
-      cy: { m55: 'DLS 1; LE: pierwsza iteracja 1+3, kolejne 0–1; WLS pomijające pętlę 1+3' },
+      cy: {
+        m55: 'DLS 1; LE: pierwsza iteracja 3, kolejne 0 (rdzeń pamięta jedną pętlę: po innym LE znów 3); WLS pomijające pętlę 3',
+      },
     },
     {
       m: 'LETP',
@@ -1021,7 +1048,7 @@
       d: 'Wybór warunkowy bez skoku i bez bloku IT: Rd = warunek ? Rn : Rm (CSINC: Rm + 1, CSINV: ~Rm, CSNEG: -Rm). Kompilator używa go zamiast IT przy -mcpu=cortex-m55.',
       c: 'x = (a > b) ? a : b;',
       ex: 'cmp r0, r1\ncsel r0, r0, r1, gt',
-      cy: { m55: '1 (2)' },
+      cy: { m55: '1' },
     },
     {
       m: 'ASRL',
@@ -1064,7 +1091,7 @@
       d: 'Blok predykacji wektorowej, odpowiednik IT dla wektorów: porównuje elementy i do 4 następnych instrukcji wykonuje tylko dla elementów, gdzie warunek jest prawdziwy (T) albo fałszywy (E). Wyłączone elementy wyniku zostają bez zmian, odczyty dają 0, zapisy są pomijane. Predykat działa na bajtach. Samo VCMP zapisuje predykat bez otwierania bloku, VPSEL wybiera elementy z dwóch wektorów według predykatu, VPNOT go odwraca.',
       c: 'r = vaddq_m_s32(r, a, b, vcmpgtq_s32(a, b));',
       ex: 'vpt.s32 gt, q0, q1\nvaddt.i32 q2, q0, q1',
-      cy: { m55: '1 (predykat gotowy po 2)' },
+      cy: { m55: '2 takty (potok F); predykat po 1, dla .F32/.F16 po 2' },
     },
     {
       m: 'VLDRW',
@@ -1081,7 +1108,9 @@
       d: 'Odczyt i zapis wektora 128-bit (4 × 32, 8 × 16 albo 16 × 8 bitów), także z rozszerzeniem (VLDRB.S16), z zapisem adresu (post-increment) i w wersji gather/scatter, gdzie każdy element ma własny adres z wektora offsetów. VLD2/VLD4 rozdzielają dane przeplecione (np. stereo, liczby zespolone).',
       c: 'int32x4_t v = vldrwq_s32(p);',
       ex: 'vldrw.u32 q0, [r0], #16\nvstrw.32 q0, [r1], #16',
-      cy: { m55: '2 (2 takty po 64 bity); gather: 1 element / cykl' },
+      cy: {
+        m55: '2 (2 takty po 64 bity); gather/scatter: 64 / rozmiar elementu taktów (2 elementy na cykl), gather bajtowy: offsety z poprzedniej instrukcji +4',
+      },
       n: 'VLD2 i VLD4 występują w seriach (VLD20 + VLD21, VLD40…VLD43): każda instrukcja przenosi inną część danych i dopiero cała seria daje pełne, rozdzielone wektory. Adres każdego elementu musi być wyrównany do jego rozmiaru.',
     },
     {
@@ -1323,7 +1352,12 @@
       d: 'Bariery. DMB: dostępy do pamięci przed nią są widoczne przed tymi po niej (DMA, wielordzeniowość). DSB: czeka, aż wszystkie dostępy się zakończą (np. po zmianie konfiguracji). ISB: opróżnia potok, żeby następne instrukcje widziały nowe ustawienia (np. po włączeniu FPU albo MPU).',
       c: '__DSB(); __ISB();',
       ex: 'dsb\nisb',
-      cy: { m0: '4 (M0+: 3)', m3: '1+B (B: czas bariery)', m4: '1+B', m7: '1+ (czeka na zapisy)' },
+      cy: {
+        m0: '4 (M0+: 3)',
+        m3: '1+B (B: czas bariery); ISB: B co najmniej jak odświeżenie potoku (model: 3)',
+        m4: '1+B; ISB: model 3',
+        m7: '1+ (czeka na zapisy)',
+      },
     },
     {
       m: 'SG',
@@ -1431,7 +1465,7 @@
     UBFX: '1',
     BFI: '1',
     SXTH: ALU55,
-    SXTAH: '1',
+    SXTAH: '1 (2)',
     LDR: '1 (2)',
     LDRB: '1 (2)',
     LDRD: '1 (2)',
@@ -1439,28 +1473,28 @@
     LDM: '⌊(N+1)/2⌋ (wynik +1)',
     STM: '⌊(N+1)/2⌋',
     PUSH: '⌊(N+1)/2⌋',
-    POP: '⌊(N+1)/2⌋, z PC: +3',
+    POP: '⌊(N+1)/2⌋; z PC: max(⌊(N+1)/2⌋, 4) (PC wczytywany jako pierwszy; kara skoku 3 to założenie)',
     LDREX: '1 (2)',
     PLD: '1',
     B: '2; przewidziany skok wstecz: 1',
     BL: '2',
     BX: 'BX LR: 2; BX/BLX rejestr: 3',
     CBZ: '1; wykonany: 3',
-    TBB: '2 + 3 (założenie)',
+    TBB: '1 + 3 (adres z odczytu jak LDR PC; kara 3 to założenie)',
     IT: '1 (M55 woli CSEL)',
     SSAT: '1',
-    QADD: '1',
-    QADD16: '1',
-    SADD16: '1',
-    SEL: '1',
+    QADD: '1 (2)',
+    QADD16: '1 (2)',
+    SADD16: '1 (2)',
+    SEL: '1 (2)',
     USAD8: '1 (2)',
     SMLAD: '1 (2)',
     SMUAD: '1 (2)',
     SMLALD: '1 (2)',
     SMULBB: '1 (2)',
     SMMUL: '1 (2)',
-    PKHBT: '1',
-    SSAT16: '1',
+    PKHBT: '1 (2)',
+    SSAT16: '1 (2)',
     VADD: '1 (2); F64: 14 (15)',
     VMUL: '1 (2); F64: 20 (21)',
     VFMA: '1 (2); F64: 23 (24)',
@@ -1473,7 +1507,7 @@
     VCVT: '1 (2)',
     VMOV: '1 (2)',
     VLDR: '1 (2)',
-    VLDM: '⌊(N+1)/2⌋',
+    VLDM: '⌈N/2⌉ + 1 (N słów 32-bit)',
     VSEL: '1 (2)',
     VMAXNM: '1 (2)',
     VRINT: '1 (2)',
@@ -1560,6 +1594,8 @@
     pkhtb: 'pkhbt',
     usada8: 'usad8',
     yield: 'nop',
+    hint: 'nop',
+    dbg: 'nop',
     mls: 'mls',
   };
   const CONDS = new RegExp('(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)$');
@@ -1568,7 +1604,7 @@
     [/^it[te]{0,3}$/, 'it'],
     [/^vps?t[te]{0,3}$|^vp(sel|not)$/, 'vpt'],
     [/^v(ldr|str)[bhwd]$|^v(ld|st)[24][0-3]$/, 'vldrw'],
-    [/^v(ldm|stm)db$/, 'vldm'],
+    [/^v(ldm|stm)db$|^f(ld|st)m(ia|db)x$/, 'vldm'],
     [/^(ldr|str)ex[bh]$/, 'ldrex'],
     [/^(lda|stl)(ex)?[bh]?$/, 'lda'],
     [/^ldr(s?[bh])?t$/, 'ldr'],

@@ -25,14 +25,26 @@
   const list = () => U.store.get('projects', []) || [];
   const writeList = (l) => U.store.set('projects', l);
   const newId = () => 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-  function uniqueName(name) {
-    const names = new Set(list().map((p) => p.name));
+  function uniqueName(name, except) {
+    const names = new Set(
+      list()
+        .filter((p) => p.id !== except)
+        .map((p) => p.name),
+    );
     if (!names.has(name)) return name;
     for (let i = 2; ; i++) if (!names.has(`${name} (${i})`)) return `${name} (${i})`;
   }
   function exTitle(exId) {
     const ex = CL.Examples.byId(exId);
     return ex ? ex.title : exId === '__empty' ? 'Pusty projekt' : 'Mój projekt';
+  }
+  /** Nazwa nadana automatycznie (tytuł przykładu, z którego powstał projekt), a nie przez użytkownika: taka nazwa
+   *  podąża za przykładem wczytanym do projektu. Wpisy sprzed pola `auto` rozpoznajemy po nazwie. */
+  function autoNamed(e) {
+    if (!e) return false;
+    if (typeof e.auto === 'boolean') return e.auto;
+    const t = exTitle(e.exId);
+    return e.name === t || (e.name.startsWith(t + ' (') && /^ \(\d+\)$/.test(e.name.slice(t.length)));
   }
 
   /** Projekt dla tej karty: zapamiętany w karcie, ostatnio używany albo przeniesiony ze starego zapisu. */
@@ -44,7 +56,7 @@
       if (old && old.variants && old.variants.length) {
         const id = newId();
         U.store.set(KEY(id), old);
-        l = [{ id, name: exTitle(old.exId), updated: Date.now(), exId: old.exId }];
+        l = [{ id, name: exTitle(old.exId), updated: Date.now(), exId: old.exId, auto: true }];
         writeList(l);
         U.store.remove('state');
       }
@@ -72,7 +84,9 @@
   P.save = (snap) => {
     if (!cur) {
       const id = newId();
-      writeList(list().concat([{ id, name: uniqueName(exTitle(snap.exId)), updated: Date.now(), exId: snap.exId }]));
+      writeList(
+        list().concat([{ id, name: uniqueName(exTitle(snap.exId)), updated: Date.now(), exId: snap.exId, auto: true }]),
+      );
       setCurrent(id);
     }
     if (!U.store.set(KEY(cur), snap)) {
@@ -92,7 +106,10 @@
       e.updated = savedAt;
       e.exId = snap.exId;
       writeList(l);
-    } else writeList(l.concat([{ id: cur, name: uniqueName(exTitle(snap.exId)), updated: savedAt, exId: snap.exId }]));
+    } else
+      writeList(
+        l.concat([{ id: cur, name: uniqueName(exTitle(snap.exId)), updated: savedAt, exId: snap.exId, auto: true }]),
+      );
     const st = typeof document !== 'undefined' && document.getElementById('prjSaved');
     if (st)
       st.textContent =
@@ -100,11 +117,12 @@
     return true;
   };
 
-  /** Nowy projekt. fill: funkcja, która ustawia kod w S (przykład, pusty), albo null = kopia bieżącego stanu. */
-  P.create = (name, fill) => {
+  /** Nowy projekt. fill: funkcja, która ustawia kod w S (przykład, pusty), albo null = kopia bieżącego stanu.
+   *  auto: nazwa to tytuł przykładu (podąża za kolejnym przykładem wczytanym do projektu). */
+  P.create = (name, fill, auto) => {
     A().persist();
     const id = newId();
-    writeList(list().concat([{ id, name: uniqueName(name), updated: Date.now(), exId: S.exId }]));
+    writeList(list().concat([{ id, name: uniqueName(name), updated: Date.now(), exId: S.exId, auto: !!auto }]));
     setCurrent(id);
     if (fill) {
       fill();
@@ -134,11 +152,13 @@
     S.suggestions = null;
     S.pipe = { key: null, bench: 0, start: 0, trace: null, func: null };
   }
-  P.rename = (id, name) => {
+  /** Zmiana nazwy; auto = nazwa nadana przez aplikację (tytuł przykładu), inaczej nazwa użytkownika zostaje na stałe. */
+  P.rename = (id, name, auto) => {
     const l = list();
     const e = l.find((x) => x.id === id);
     if (e && name) {
       e.name = name;
+      e.auto = !!auto;
       writeList(l);
     }
   };
@@ -160,32 +180,45 @@
     }
   };
   P.name = (id) => (list().find((x) => x.id === (id || cur)) || {}).name || 'Projekt';
+  /** Nazwa bieżącego projektu nadana automatycznie (tytuł przykładu), nie przez użytkownika. */
+  P.autoNamed = (id) => autoNamed(list().find((x) => x.id === (id || cur)));
 
-  /** Nowy kod (przykład, lekcja, kod z projektu na płytkę) bez utraty zmian: gdy obecny kod różni się od
-   *  swojego przykładu, pytamy, czy otworzyć nowy kod jako osobny projekt. false = anulowano. */
+  /** Nowy kod (przykład, lekcja, kod z projektu na płytkę) wczytany jawnie i bez utraty zmian.
+   *  Projekt jest jeden: nazwa w pasku i w nagłówku zakładki Kod to zawsze nazwa projektu, a przykład, z którego
+   *  pochodzi kod, widać pod nią. Niezmieniony przykład o nazwie nadanej automatycznie zastępujemy bez pytania
+   *  (nic się nie traci, a nazwa projektu przechodzi na nowy przykład). Gdy kod jest zmieniony albo projekt ma
+   *  nazwę nadaną przez użytkownika, pytamy: nowy projekt nazwany od przykładu (domyślnie) albo wczytanie kodu do
+   *  tego projektu (nazwa użytkownika zostaje). false = anulowano. */
   P.replaceCode = async (title, fill) => {
     const pristine = A().isPristine();
-    if (!pristine) {
+    const auto = !cur || P.autoNamed();
+    if (!pristine || !auto) {
       const ch = await U.choose(
         'Otworzyć „' + title + '”?',
-        'Kod w projekcie „' +
+        (pristine
+          ? 'Projekt „' + P.name() + '” ma Twoją nazwę. '
+          : 'Kod w projekcie „' + P.name() + '” różni się od przykładu, z którego powstał. ') +
+          'Możesz otworzyć „' +
+          title +
+          '” jako nowy projekt (obecny zostaje zapisany bez zmian) albo wczytać go do projektu „' +
           P.name() +
-          '” różni się od przykładu, z którego powstał. Możesz otworzyć nowy kod jako osobny projekt (obecny zostaje zapisany) albo zastąpić nim kod tego projektu.',
+          '”' +
+          (pristine ? '.' : ' w miejsce obecnego kodu.'),
         [
-          { id: 'replace', label: 'Zastąp w tym projekcie' },
-          { id: 'new', label: 'Otwórz jako nowy projekt', pri: true },
+          { id: 'replace', label: 'Wczytaj do „' + P.name() + '”' },
+          { id: 'new', label: 'Nowy projekt „' + title + '”', pri: true },
         ],
       );
       if (!ch) return false;
       if (ch === 'new') {
-        P.create(title, fill);
+        P.create(title, fill, true);
         return true;
       }
     }
     fill();
     clearResults();
-    // niezmieniony przykład nosił nazwę przykładu: nowa nazwa pasuje do nowego kodu
-    if (pristine && cur && P.name() !== title) P.rename(cur, uniqueName(title));
+    // nazwa nadana automatycznie podąża za przykładem; nazwa użytkownika zostaje
+    if (cur && auto && P.name() !== title) P.rename(cur, uniqueName(title, cur), true);
     A().persist();
     return true;
   };
@@ -222,7 +255,9 @@
     const id = newId();
     U.store.set(KEY(id), st);
     writeList(
-      list().concat([{ id, name: uniqueName(o.name || exTitle(st.exId)), updated: Date.now(), exId: st.exId }]),
+      list().concat([
+        { id, name: uniqueName(o.name || exTitle(st.exId)), updated: Date.now(), exId: st.exId, auto: !o.name },
+      ]),
     );
     setCurrent(id);
     A().applyState(st);
@@ -293,7 +328,9 @@
         const id = newId();
         U.store.set(KEY(id), snap);
         writeList(
-          list().concat([{ id, name: uniqueName(P.name() + ' (kopia)'), updated: Date.now(), exId: snap.exId }]),
+          list().concat([
+            { id, name: uniqueName(P.name() + ' (kopia)'), updated: Date.now(), exId: snap.exId, auto: false },
+          ]),
         );
         setCurrent(id);
         A().render();

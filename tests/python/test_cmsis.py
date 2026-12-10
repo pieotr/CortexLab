@@ -21,5 +21,33 @@ class Index(unittest.TestCase):
         self.assertFalse(cmsis.uses_cmsis(["int arm = 1;"]))
 
 
+GCC = {"kind": "gcc", "path": "/opt/arm/bin/arm-none-eabi-gcc", "version": "14.3.1"}
+M4_O2 = {"core": "m4", "opt": "O2"}
+
+
+class LibraryFlags(unittest.TestCase):
+    """Library objects are built with -g (DWARF lines for the pipeline view) and cached per flag set."""
+
+    def test_debug_lines(self):
+        flags = cmsis.lib_flags(GCC, M4_O2)
+        self.assertIn("-g", flags)
+        self.assertIn("-O2", flags)
+        self.assertIn("-ffunction-sections", flags)
+
+    def test_cache_key_follows_flags(self):
+        flags = cmsis.lib_flags(GCC, M4_O2)
+        key = cmsis.cache_key(GCC, flags)
+        self.assertEqual(key, cmsis.cache_key(GCC, list(flags)))
+        # objects compiled without -g (older cache) are not reused
+        self.assertNotEqual(key, cmsis.cache_key(GCC, [f for f in flags if f != "-g"]))
+        self.assertNotEqual(key, cmsis.cache_key(GCC, cmsis.lib_flags(GCC, dict(M4_O2, opt="O3"))))
+
+    def test_clang_runtime_headers(self):
+        tc = {"kind": "clang", "path": "/opt/llvm/bin/clang", "version": "21.1.0"}
+        flags = cmsis.lib_flags(tc, M4_O2)
+        self.assertIn("-g", flags)
+        self.assertIn("-ffreestanding", flags)
+
+
 if __name__ == "__main__":
     unittest.main()

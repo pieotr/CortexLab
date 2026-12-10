@@ -69,14 +69,49 @@
     }
     return null;
   }
+  const DOUBLE_FN = /^(sqrt|fabs|sin|cos|tan|exp|log|log10|pow|atan|atan2|floor|ceil|fmod|round)$/;
   const zeroFor = (t) => (/float|float32_t/.test(t || '') ? '0.0f' : /double|float64_t/.test(t || '') ? '0.0' : '0');
   const isFloatT = (t) => /\b(float|float32_t)\b/.test(t || '');
+
+  /** Core the advice is written for: ctx.core is a timing model or its id; without one, Cortex-M4F (the default). */
+  function coreOf(c) {
+    if (c && typeof c === 'object') return c;
+    const CORES = (CL.Timing && CL.Timing.CORES) || {};
+    return CORES[c] || CORES.m4;
+  }
+  const cname = (k) => 'Cortex-' + (k.short || k.id || 'M4F');
+  /** Can two pointer parameters point at the same object under C's strict aliasing (GCC and clang from -O2)?
+   *  Different element types cannot, except char types and signed/unsigned variants of one type. */
+  function mayAlias(a, b) {
+    const k = (p) => {
+      const t = C.elemType(p.base || '');
+      if (!t || /^[iu]8$/.test(t) || /\bvoid\b|\bchar\b/.test(p.base || '')) return '*';
+      return t.replace(/^[iu]/, 'i');
+    };
+    const x = k(a),
+      y = k(b);
+    return x === '*' || y === '*' || x === y;
+  }
 
   function analyzeFile(file, ctx) {
     const src = file.code,
       scan = C.scanTop(src),
       T = scan.T,
       out = [];
+    const core = ctx.core || coreOf(),
+      cn = cname(core);
+    const v6m = core.arch === 'v6m';
+    const cyc = (n) => (n === 1 ? 'cykl' : n >= 2 && n <= 4 ? 'cykle' : 'cykli');
+    /** Constant trip count of a canonical loop (numbers or simple #define), else 0. */
+    const tripOf = (canon) => {
+      const num = (x) => {
+        x = (x || '').trim();
+        const m = new RegExp('^\\s*#\\s*define\\s+' + x.replace(/\W/g, '') + '\\s+\\(?(\\d+)\\)?\\s*$', 'm').exec(src);
+        return /^\d+$/.test(x) ? +x : /^[A-Za-z_]\w*$/.test(x) && m ? +m[1] : NaN;
+      };
+      const n = num(canon.limit) - num(canon.start) + (canon.op === '<=' ? 1 : 0);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
     for (const fn of scan.funcs) {
       const root = C.parseFunc(scan, fn);
       const fnText = src.slice(fn.bodyS, fn.bodyE);
@@ -126,7 +161,22 @@
             return uses === asTarget;
           });
           const types = okAcc.map((a) => declType(scan, src, fn, a));
+          const trip = tripOf(canon);
+          // floating accumulators: float, or double on a core that computes double in hardware
+          const dblAcc = types.some((t) => /\b(double|float64_t)\b/.test(t || ''));
+          const fpAcc = dblAcc || types.some(isFloatT);
+          // a double literal or a double math function in the body promotes the sum to double
+          const bodyDbl =
+            !ctx.preferDouble &&
+            T.slice(bs, be + 1).some(
+              (t, j) =>
+                (t.t === 'num' && /[.eE]/.test(t.v) && !/^0x/i.test(t.v) && !/[fFlL]$/.test(t.v)) ||
+                (t.t === 'id' && DOUBLE_FN.test(t.v) && T[bs + j + 1] && T[bs + j + 1].v === '('),
+            );
+          const hwFp = dblAcc || bodyDbl ? core.hasDP : core.hasFPU;
+          // a 16-bit MAC: SMLAD exists only with the DSP extension (M4, M7, M33, M55)
           const isQ15Mac =
+            core.hasDSP &&
             okAcc.length === 1 &&
             stmts.length === 1 &&
             /^(int32_t|q31_t|int|long|uint32_t)$/.test(types[0] || '') &&
@@ -136,15 +186,22 @@
             const repl = `{   /* CortexLab: SMLAD — 2 mnożenia 16×16 + akumulacja w 1 instrukcji */\n${in1}${canon.decl || 'int'} ${canon.v} = ${canon.start};\n${in1}for (; ${canon.v} + 1 ${canon.op} ${canon.limit}; ${canon.v} += 2) {\n${in2}${acc} = (${types[0]})__SMLAD((uint32_t)cl_read_q15x2(&${a}[${canon.v}]), (uint32_t)cl_read_q15x2(&${b}[${canon.v}]), (uint32_t)${acc});\n${in1}}\n${in1}for (; ${canon.v} ${canon.op} ${canon.limit}; ${canon.v}++) {\n${reindent(src.slice(...bodyRange(scan, node.body)), in2)}\n${in1}}\n${ind}}`;
             out.push({
               rule: 'smlad',
-              impact: 'duży',
+              impact: core.mve ? 'średni' : 'duży',
               fn: fn.name,
               line,
               file: file.name,
               title: `SIMD: SMLAD zamiast pojedynczych MAC w ${fn.name}()`,
-              why: `Pętla mnoży liczby 16-bitowe (q15) i sumuje do 32 bitów. Instrukcja <code>SMLAD</code> z rozszerzenia DSP Cortex-M4 robi <b>dwa mnożenia 16×16 i dwa dodawania w jednym cyklu</b>, a jeden <code>LDR</code> wczytuje od razu dwie próbki. GCC sam tego zwykle nie zrobi. Wynik jest identyczny, z dokładnością do przepełnienia 32-bitowego.`,
+              why:
+                `Pętla mnoży liczby 16-bitowe (q15) i sumuje do 32 bitów. Instrukcja <code>SMLAD</code> z rozszerzenia DSP (${cn} je ma) robi <b>dwa mnożenia 16×16 i dwa dodawania w jednej instrukcji</b>, a jeden <code>LDR</code> wczytuje od razu dwie próbki. GCC i clang biorą tu zwykle <code>SMLABB</code>: jedno mnożenie na instrukcję. Wynik jest identyczny, z dokładnością do przepełnienia 32-bitowego.` +
+                (core.mve
+                  ? ` <br><b>Uwaga:</b> na ${cn} clang z <code>-O2</code> sam wektoryzuje taką pętlę instrukcjami Helium (<code>VMLAVA</code>, 8 mnożeń naraz) i wtedy wersja z SMLAD jest kilka razy wolniejsza. GCC z <code>-O2</code> tej pętli nie wektoryzuje. Porównaj oba warianty swoim kompilatorem.`
+                  : ''),
               code: applyEdits(src, [{ s: forS, e: forE, t: repl }]),
             });
-          } else if (okAcc.length) {
+          } else if (okAcc.length && okAcc.length < 4 && (!fpAcc || hwFp) && !(trip && trip <= 8) && !v6m) {
+            // 4 or more accumulators are already independent chains; software floating point has no latency to hide
+            // (each += is a library call); a short constant loop is unrolled by the compiler itself; Cortex-M0/M0+
+            // has 8 low registers: extra accumulators go to the stack (measured: slower)
             const K = 4;
             const rename = [];
             const decls = [];
@@ -169,23 +226,43 @@
             }
             const combine = okAcc.map((a) => `${in1}${a} += ${rename.map((m) => m[a]).join(' + ')};`).join('\n');
             const repl = `{   /* CortexLab: unroll ×${K} + ${K} niezależne akumulatory */\n${in1}${canon.decl || 'int'} ${canon.v} = ${canon.start};\n${in1}${decls.join('\n' + in1)}\n${in1}for (; ${canon.v} + ${K - 1} ${canon.op} ${canon.limit}; ${canon.v} += ${K}) {\n${copies.join('\n')}\n${in1}}\n${combine}\n${in1}for (; ${canon.v} ${canon.op} ${canon.limit}; ${canon.v}++) {\n${reindent(src.slice(bS, bE), in2)}\n${in1}}\n${ind}}`;
-            const fl = types.some(isFloatT);
+            // the chain instruction: acc += a * b becomes a fused multiply-add (GCC and clang contract it by default)
+            const mac = stmts.some((st) => C.has(T, st.si, st.ei, '*'));
+            const sfx = dblAcc ? '.F64' : '';
+            const op = (mac ? 'VFMA' : 'VADD') + sfx;
+            const lat = dblAcc ? (mac ? core.dpMacLat : core.dpAddLat) : mac ? core.fpMacLat : core.fpAddLat;
+            const occ = (dblAcc ? (mac ? core.dpMacOcc : core.dpAddOcc) : mac ? core.fpMacOcc : 1) || 1;
+            const chain = !fpAcc
+              ? `Dla liczb całkowitych <code>ADD</code> i <code>MLA</code> dają wynik w następnym cyklu, więc sam łańcuch nie czeka: zysk to głównie ${K}× rzadszy licznik i skok${core.dual ? ` oraz równoległe wykonanie niezależnych dodawań (${cn} wykonuje dwie instrukcje naraz)` : ''}.`
+              : occ > 1
+                ? `Na ${cn} <code>${op}</code> daje wynik po ${lat} ${lat === 1 ? 'cyklu' : 'cyklach'} i zajmuje FPU na ${occ} ${cyc(occ)}, więc kolejne ${op} i tak czekają: akumulatory skrócą tu głównie narzut pętli (licznik, porównanie, skok) i pozwolą grupować odczyty.`
+                : `Na ${cn} <code>${op}</code> daje wynik po ${lat} ${lat === 1 ? 'cyklu' : 'cyklach'}, ale FPU przyjmuje nową instrukcję co cykl, więc ${K} niezależne łańcuchy liczą się równolegle. Do tego pętla ${K}× rzadziej płaci za licznik i skok.`;
             out.push({
               rule: 'acc',
-              impact: 'duży',
+              impact: fpAcc && okAcc.length === 1 && !trip ? 'duży' : 'średni',
               fn: fn.name,
               line,
               file: file.name,
               title: `Rozbij łańcuch akumulacji „${okAcc.join(', ')}” na ${K} niezależne akumulatory`,
               why:
-                `Każde <code>${okAcc[0]} += …</code> musi czekać na wynik poprzedniego dodawania. Na M4 <code>VADD</code>/<code>VMUL</code> kosztują 1 cykl, ale wynik użyty od razu w następnej instrukcji dokłada 1 cykl przestoju, a <code>VFMA</code> zajmuje FPU na 3 cykle (tu akumulatory nie pomogą, pomaga VMUL + VADD). Przy ${K} niezależnych akumulatorach kompilator może przeplatać operacje, a pętla ${K}× rzadziej płaci za skok (1+P cykli).` +
-                (fl
-                  ? ` <br><b>Uwaga:</b> dla float zmienia to kolejność dodawania, więc wynik może się różnić na ostatnich bitach. Sprawdzisz to w zakładce Testy (ULP). Bez <code>-ffast-math</code> GCC nie zrobi tego sam.`
+                `Każde <code>${okAcc[0]} += …</code> musi czekać na wynik poprzedniego. ${chain}` +
+                (trip
+                  ? ` Pętla ma stałą liczbę iteracji (${trip}): clang zwykle rozwija ją sam w całości i wtedy ta zmiana niewiele da albo spowolni kod. GCC z <code>-O2</code> tego nie robi.`
+                  : '') +
+                (fpAcc
+                  ? ` <br><b>Uwaga:</b> to zmienia kolejność dodawania liczb zmiennoprzecinkowych, więc wynik może się różnić na ostatnich bitach. Sprawdzisz to w zakładce Testy (ULP). Bez <code>-ffast-math</code> kompilator nie zrobi tego sam.`
                   : ''),
               code: applyEdits(src, [{ s: forS, e: forE, t: repl }]),
             });
-          } else if (stmts.length <= 6 && !C.hasCall(T, bs, be)) {
-            // --- (2) plain unroll
+          } else if (
+            !okAcc.length &&
+            stmts.length <= 6 &&
+            !C.hasCall(T, bs, be) &&
+            !(trip && trip <= 8) &&
+            !(!core.hasFPU && [...C.idents(T, bs, be)].some((x) => floatNames.has(x)))
+          ) {
+            // --- (2) plain unroll (not a short constant loop: the compiler unrolls it itself; not software float:
+            //     the library calls dwarf the loop overhead)
             const K = 4;
             const [bS, bE] = bodyRange(scan, node.body);
             const hasDecl = stmts.some((x) => x.type === 'decl');
@@ -197,12 +274,20 @@
             const repl = `{   /* CortexLab: unroll ×${K} */\n${in1}${canon.decl || 'int'} ${canon.v} = ${canon.start};\n${in1}for (; ${canon.v} + ${K - 1} ${canon.op} ${canon.limit}; ${canon.v} += ${K}) {\n${copies.join('\n')}\n${in1}}\n${in1}for (; ${canon.v} ${canon.op} ${canon.limit}; ${canon.v}++) {\n${reindent(src.slice(bS, bE), in2)}\n${in1}}\n${ind}}`;
             out.push({
               rule: 'unroll',
-              impact: 'średni',
+              impact: v6m ? 'mały' : 'średni',
               fn: fn.name,
               line,
               file: file.name,
               title: `Rozwiń pętlę ×${K} w ${fn.name}()`,
-              why: `Każda iteracja płaci narzut: inkrementację licznika, porównanie i skok wstecz (na M3/M4: 1+P, czyli 2–4 cykle, bo potok trzeba ponownie napełnić). Ręczne rozwinięcie ×${K} dzieli ten narzut przez ${K}. Daje też kompilatorowi (zwłaszcza z <code>-O2</code>/<code>-Ofast</code>) więcej niezależnych instrukcji do przestawienia pod potok. GCC bez <code>-funroll-loops</code> zwykle nie rozwija pętli o nieznanej liczbie iteracji.`,
+              why: `Każda iteracja płaci narzut: inkrementację licznika, porównanie i skok wstecz (${
+                v6m
+                  ? `na ${cn} wykonany skok kosztuje ${1 + core.branchP} cykle`
+                  : core.mve
+                    ? `${cn} może zamiast skoku użyć pętli sprzętowej LE, wtedy zostaje licznik i obsługa adresów`
+                    : core.dual
+                      ? `${cn} przewiduje skoki, więc sam skok jest tani, ale licznik i porównanie zajmują miejsca w parach instrukcji`
+                      : '1+P, czyli 2–4 cykle, bo potok trzeba ponownie napełnić'
+              }). Ręczne rozwinięcie ×${K} dzieli ten narzut przez ${K} kosztem większego kodu. Daje też kompilatorowi więcej niezależnych instrukcji do przestawienia pod potok. GCC bez <code>-funroll-loops</code> zwykle nie rozwija pętli o nieznanej liczbie iteracji. Clang często robi to sam, więc porównaj oba warianty.`,
               code: applyEdits(src, [{ s: forS, e: forE, t: repl }]),
             });
           }
@@ -233,7 +318,11 @@
             line: T[k].line,
             file: file.name,
             title: `Dzielenie przez „${d.v}” w pętli → mnożenie przez odwrotność`,
-            why: `<code>VDIV.F32</code> na M4 zajmuje FPU na <b>14 cykli</b>, a <code>VMUL</code> 1 cykl. „${U.esc(d.v)}” nie zmienia się w pętli, więc wystarczy jedno dzielenie przed nią. Kompilator może to zrobić sam dopiero przy <code>-freciprocal-math</code> (część <code>-ffast-math</code>/<code>-Ofast</code>), bo y·(1/x) nie zawsze daje bit w bit ten sam wynik co y/x.`,
+            why: `${
+              core.hasFPU
+                ? `<code>VDIV.F32</code> na ${cn} zajmuje FPU na <b>${core.fpDivOcc} cykli</b>, a <code>VMUL</code> 1 cykl.`
+                : `${cn} nie ma FPU: dzielenie float to funkcja <code>__aeabi_fdiv</code>, wyraźnie wolniejsza od mnożenia (<code>__aeabi_fmul</code>).`
+            } „${U.esc(d.v)}” nie zmienia się w pętli, więc wystarczy jedno dzielenie przed nią. Kompilator może to zrobić sam dopiero przy <code>-freciprocal-math</code> (część <code>-ffast-math</code>/<code>-Ofast</code>), bo y·(1/x) nie zawsze daje bit w bit ten sam wynik co y/x.`,
             code: applyEdits(src, edits),
           });
           break;
@@ -242,8 +331,15 @@
         if (stmts.length === 1 && stmts[0].type === 'if' && stmts[0].else) {
           const st = stmts[0];
           const cond = C.idents(T, st.cond[0], st.cond[1]);
+          // the condition must not change inside the loop: no variable of it assigned, no call in it; a global can
+          // change in a function the loop calls, memory read through a pointer can change by a store in the loop
+          const local = (x) => fn.params.some((p) => p.name === x && !p.ptr) || !!declType(scan, src, fn, x);
+          const deref = C.has(T, st.cond[0], st.cond[1], '[') || C.has(T, st.cond[0], st.cond[1], '->');
           const variant =
-            [...cond].some((x) => asg.has(x) || (canon && x === canon.v)) || C.hasCall(T, st.cond[0], st.cond[1]);
+            [...cond].some((x) => asg.has(x) || (canon && x === canon.v)) ||
+            C.hasCall(T, st.cond[0], st.cond[1]) ||
+            (C.hasCall(T, bs, be) && [...cond].some((x) => !local(x))) ||
+            (deref && [...asg].some((x) => x.endsWith('[]')));
           if (!variant && cond.size) {
             const head = src.slice(T[node.si].s, T[node.body.si].s).trim();
             const thenTxt = src.slice(T[st.then.si].s, T[st.then.ei].e),
@@ -257,7 +353,7 @@
               line,
               file: file.name,
               title: `Wyciągnij stały warunek „${cTxt}” przed pętlę`,
-              why: `Warunek nie zmienia się w pętli, a i tak jest sprawdzany i skacze się na nim w każdej iteracji. Po wyciągnięciu powstają dwie czyste pętle bez rozgałęzień, które łatwiej rozwinąć i przestawić. GCC robi to sam (<code>-funswitch-loops</code>) dopiero od <code>-O3</code>.`,
+              why: `Warunek nie zmienia się w pętli, a i tak jest sprawdzany i skacze się na nim w każdej iteracji. Po wyciągnięciu powstają dwie czyste pętle bez rozgałęzień, które łatwiej rozwinąć i przestawić. GCC (<code>-funswitch-loops</code>) i clang robią to same dopiero od <code>-O3</code>.${core.dual ? ` ${cn} dobrze przewiduje taki skok, więc zysk będzie mniejszy niż na prostszych rdzeniach.` : ''}`,
               code: applyEdits(src, [{ s: forS, e: forE, t: repl }]),
             });
           }
@@ -265,24 +361,40 @@
       });
       // ---- (3) double promotion
       if (usesFloat && !usesDouble) {
-        const edits = [];
+        const edits = [],
+          lits = [],
+          dfns = [];
         let firstLine = 0;
         for (let k = fn.open; k <= fn.close; k++) {
           const t = T[k];
-          if (t.t === 'num' && /[.eE]/.test(t.v) && !/^0x/i.test(t.v) && !/[fF]$/.test(t.v)) {
+          if (t.t === 'num' && /[.eE]/.test(t.v) && !/^0x/i.test(t.v) && !/[fFlL]$/.test(t.v)) {
             edits.push({ s: t.e, e: t.e, t: 'f' });
+            if (!lits.includes(t.v)) lits.push(t.v);
             firstLine = firstLine || t.line;
           }
-          if (
-            t.t === 'id' &&
-            /^(sqrt|fabs|sin|cos|tan|exp|log|log10|pow|atan|atan2|floor|ceil|fmod|round)$/.test(t.v) &&
-            T[k + 1] &&
-            T[k + 1].v === '('
-          ) {
+          if (t.t === 'id' && DOUBLE_FN.test(t.v) && T[k + 1] && T[k + 1].v === '(') {
             edits.push({ s: t.e, e: t.e, t: 'f' });
+            if (!dfns.includes(t.v)) dfns.push(t.v);
             firstLine = firstLine || t.line;
           }
         }
+        // name what this function really contains, at most three of each
+        const few = (a, f) =>
+          a
+            .slice(0, 3)
+            .map((v) => `<code>${f(v)}</code>`)
+            .join(', ') + (a.length > 3 ? ' i inne' : '');
+        const what = [
+          lits.length
+            ? `${lits.length > 1 ? 'Literały' : 'Literał'} ${few(lits, (v) => v)} bez sufiksu <code>f</code> ${lits.length > 1 ? 'mają' : 'ma'} typ <b>double</b>`
+            : '',
+          dfns.length
+            ? `${lits.length ? 'tak samo wynik' : 'Wynik'} ${few(dfns, (v) => v + '()')}${lits.length ? '' : ' ma typ <b>double</b>'}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
+        const fix = few(lits, (v) => v + 'f') + (lits.length && dfns.length ? ', ' : '') + few(dfns, (v) => v + 'f()');
         if (edits.length)
           out.push({
             rule: 'double',
@@ -290,8 +402,16 @@
             fn: fn.name,
             line: firstLine,
             file: file.name,
-            title: `Stałe i funkcje double w ${fn.name}() (FPU M4 liczy tylko float)`,
-            why: `Literał <code>0.5</code> bez sufiksu <code>f</code> ma typ <b>double</b>, tak samo wynik <code>sqrt()</code>. Wtedy całe wyrażenie liczy się na double. FPv4-SP w Cortex-M4 nie ma instrukcji double, więc kompilator wywołuje funkcje programowe <code>__aeabi_dmul</code>, <code>__aeabi_dadd</code> i inne (dziesiątki cykli każda). Poprawka: <code>0.5f</code>, <code>sqrtf()</code>. Pomaga też flaga <code>-Wdouble-promotion</code>.`,
+            title: `Stałe i funkcje double w ${fn.name}() (${
+              core.hasFPU && !core.hasDP ? `FPU ${cn} liczy tylko float` : 'double jest wolniejsze niż float'
+            })`,
+            why: `${what}. Według reguł C wyrażenie z takim składnikiem liczy się w double, a kompilator wraca do float tylko tam, gdzie wynik na pewno byłby ten sam (albo przy <code>-ffast-math</code>). ${
+              !core.hasFPU
+                ? `${cn} nie ma FPU, więc float też liczy się programowo, ale funkcje double (<code>__aeabi_dmul</code>, <code>__aeabi_dadd</code> i inne) są wolniejsze i większe.`
+                : core.hasDP
+                  ? `${cn} liczy double sprzętowo, ale wolniej: <code>VMUL.F64</code> zajmuje FPU na ${core.dpMulOcc} ${cyc(core.dpMulOcc)}, <code>VADD.F64</code> na ${core.dpAddOcc}, a float po 1. Dochodzą konwersje float↔double.`
+                  : `FPU ${cn} nie ma instrukcji double, więc kompilator wywołuje funkcje programowe <code>__aeabi_dmul</code>, <code>__aeabi_dadd</code> i inne (dziesiątki cykli każda).`
+            } Poprawka: ${fix}. Wynik może się wtedy różnić na ostatnich bitach, bo pośrednie wyniki nie są już liczone w double. Takie miejsca wskaże flaga <code>-Wdouble-promotion</code>.`,
             code: applyEdits(src, edits),
           });
       }
@@ -306,7 +426,10 @@
             new RegExp('\\*\\s*' + p.name + '\\+\\+\\s*=').test(fnText),
         );
         const hasLoop = /\b(for|while)\b/.test(fnText);
-        if (written.length && hasLoop) {
+        // with strict aliasing (GCC and clang from -O2) pointers to different types already do not alias
+        const clash = written.some((w) => ptrs.some((p) => p !== w && !(p.restrict && w.restrict) && mayAlias(w, p)));
+        // Cortex-M0/M0+ has too few registers to keep reordered loads: measured gain is nil there
+        if (written.length && hasLoop && clash && !v6m) {
           const sig = src.slice(fn.s, fn.sigEnd);
           const open = sig.indexOf('(', sig.indexOf(fn.name));
           const newParams = fn.params
@@ -319,12 +442,12 @@
           const newSig = sig.slice(0, open + 1) + newParams + ')';
           out.push({
             rule: 'restrict',
-            impact: 'średni',
+            impact: core.dual || core.mve ? 'średni' : 'mały',
             fn: fn.name,
             line: fn.line,
             file: file.name,
             title: `Dodaj „restrict” do wskaźników ${fn.name}()`,
-            why: `Funkcja zapisuje przez <code>${U.esc(written.map((p) => p.name).join(', '))}</code>, a kompilator musi zakładać, że ten zapis może nadpisać dane wskazywane przez inne wskaźniki (aliasing). Wtedy po każdym zapisie odczytuje je od nowa i nie może przesunąć loadów przed store, czyli „rozpychać” ich w potoku. <code>restrict</code> to obietnica, że bufory się nie nakładają. Uwaga: jeśli jednak się nakładają (np. przetwarzanie w miejscu, y == x), wynik będzie błędny.`,
+            why: `Funkcja zapisuje przez <code>${U.esc(written.map((p) => p.name).join(', '))}</code>, a kompilator musi zakładać, że ten zapis może nadpisać dane wskazywane przez inne wskaźniki (aliasing). Wtedy po każdym zapisie odczytuje je od nowa i nie może przesunąć odczytów przed zapis. <code>restrict</code> to obietnica, że bufory się nie nakładają. Efekt zależy od kompilatora i rdzenia: często żaden, czasem kilkadziesiąt procent, zdarza się też wolniejszy kod, więc porównaj warianty. Uwaga: jeśli bufory jednak się nakładają (np. przetwarzanie w miejscu, y == x), wynik będzie błędny.`,
             code: src.slice(0, fn.s) + newSig + src.slice(fn.sigEnd),
           });
         }
@@ -350,7 +473,7 @@
           file: file.name,
           title: `„${g.name}” nikt w kodzie nie zapisuje: z -flto może zniknąć`,
           why:
-            `Zmienna globalna jest tylko czytana. Jeśli modyfikuje ją coś spoza widocznego kodu C (ISR, DMA, debugger, bootloader, moduł skompilowany bez LTO), to przy <code>-flto</code> kompilator widzi cały program i uzna ją za stałą. Usunie gałęzie, które od niej zależą, a często i samą zmienną. Typowy objaw: cała gałąź kodu znika z binarki. Rozwiązanie: <code>volatile</code>, wtedy każdy odczyt naprawdę sięga do pamięci. Samo <code>__attribute__((used))</code> zachowuje symbol, ale nie gwarantuje, że odczyty nie zostaną zastąpione stałą.` +
+            `Zmienna globalna jest tylko czytana. Jeśli modyfikuje ją coś spoza widocznego kodu C (ISR, DMA, debugger, bootloader, moduł skompilowany bez LTO), to przy <code>-flto</code> kompilator widzi cały program i uzna ją za stałą. Usunie gałęzie, które od niej zależą, a często i samą zmienną. Typowy objaw: cała gałąź kodu znika z binarki. Rozwiązanie: <code>volatile</code>, wtedy każdy odczyt naprawdę sięga do pamięci. To poprawka poprawności, nie przyspieszenie: kod z <code>volatile</code> bywa wolniejszy. Samo <code>__attribute__((used))</code> zachowuje symbol, ale nie gwarantuje, że odczyty nie zostaną zastąpione stałą.` +
             (ext
               ? '<br><b>Testy używają SIM_EXTERNAL_WRITE dla tej zmiennej, więc w buildach -flto test padnie.</b>'
               : ''),
@@ -373,80 +496,103 @@
     return { acc: m[1], a: m[2], b: m[4] };
   }
 
-  /** Profile-driven hints (from emulator run of the selected build) */
-  function profileHints(prof, variantName) {
+  // programowa arytmetyka zmiennoprzecinkowa (libgcc / compiler-rt) i funkcje double z libm
+  const SOFT_FN =
+    /^__aeabi_(([fd](add|sub|rsub|mul|div|neg|cmp\w*|2\w+))|c[fd]r?cmp\w*|[iul]2[fd]|u[il]2[fd])$|^__(add|sub|mul|div|neg)[sd]f3$|^__(eq|ne|lt|le|gt|ge|unord|cmp)[sd]f2$|^__(fix|fixuns)[sd]f\w+$|^__float\w*[sd]f$|^__extendsfdf2$|^__truncdfsf2$|^__ieee754_\w+$/;
+  const LIBM_D =
+    /^(sqrt|sin|cos|tan|exp|log|log10|pow|atan|atan2|floor|ceil|fmod|round|asin|acos|sinh|cosh|tanh|hypot)$/;
+
+  /** Profile-driven hints (from the emulator run of the selected build). They describe the selected benchmark (its
+   *  measurement window); the whole run also counts start-up, data copies, tests and output, so it is used only when
+   *  the program has no benchmark, and the text says so. */
+  function profileHints(prof, core) {
     const out = [];
     if (!prof || !prof.run) return out;
     const run = prof.run,
-      tot = run.cycles || 1;
-    const soft = run.funcs.filter((f) =>
-      /^__aeabi_[fd](add|sub|mul|div|cmp|2|rsub)|^__aeabi_[iu]2[fd]|^__aeabi_[fd]2|^__(add|sub|mul|div)[sd]f3|^__ieee754|^sqrt$/.test(
-        f.name,
-      ),
-    );
+      benches = run.benches || [];
+    const b = benches[prof.bench | 0] || benches[0] || null;
+    const funcs = b ? b.profile || [] : run.funcs || [];
+    const tot = (b ? b.cycles : run.cycles) || 1;
+    const reasons = b ? b.reasons || {} : (run.summary && run.summary.reasons) || {};
+    const scope = b ? `benchmarku „${U.esc(b.name)}”` : 'całego przebiegu programu (brak benchmarku)';
+    const where = `Build ${U.esc(prof.label || '')}, ${b ? 'benchmark „' + U.esc(b.name) + '”' : 'cały przebieg programu: start, testy i wyjście też się liczą'}.`;
+    const k = core,
+      cn = cname(k);
+    const soft = funcs.filter((f) => SOFT_FN.test(f.name) || (k.hasFPU && !k.hasDP && LIBM_D.test(f.name)));
     const softCyc = soft.reduce((a, f) => a + f.self, 0);
-    if (softCyc > 0.05 * tot)
+    if (softCyc > 0.05 * tot) {
+      const names = soft.map((f) => f.name);
+      const dbl = names.some((n) =>
+        /d(add|sub|mul|div|cmp|2|neg)|2d$|df[23]$|ieee754|^(sqrt|sin|cos|tan|exp|log|pow|atan)/.test(n),
+      );
+      const cause = !k.hasFPU
+        ? `${cn} nie ma FPU, więc każde działanie na float i double to wywołanie takiej funkcji. Pomaga arytmetyka stałoprzecinkowa (q15/q31, funkcje CMSIS-DSP <code>arm_*_q15</code>)${dbl ? ', a przynajmniej float zamiast double (funkcje double są wolniejsze)' : ''}.`
+        : k.hasDP
+          ? `${cn} liczy float i double sprzętowo, więc to raczej build z <code>-mfloat-abi=soft</code> albo bez flag FPU: sprawdź <code>-mfpu</code> i <code>-mfloat-abi=hard</code>.`
+          : `FPU ${cn} liczy tylko float: double idzie przez te funkcje (albo build ma <code>-mfloat-abi=soft</code>). Szukaj stałych bez <code>f</code>, <code>sqrt</code>/<code>sin</code> zamiast <code>sqrtf</code>/<code>sinf</code> i zmiennych <code>double</code>.`;
       out.push({
         rule: 'prof-soft',
         impact: 'duży',
-        title: `${U.fmt((100 * softCyc) / tot, 0)}% czasu w programowych funkcjach float/double`,
+        title: `${U.fmt((100 * softCyc) / tot, 0)}% cykli ${scope} w programowych funkcjach float/double`,
         line: 0,
-        why: `Profil buildu ${U.esc(prof.label)} pokazuje czas w <code>${U.esc(
-          soft
-            .slice(0, 4)
-            .map((f) => f.name)
-            .join(', '),
-        )}</code>. To arytmetyka liczona programowo: albo double (FPU M4 obsługuje tylko float), albo build z <code>-mfloat-abi=soft</code>. Szukaj stałych bez <code>f</code>, <code>sqrt</code>/<code>sin</code> zamiast <code>sqrtf</code>/<code>sinf</code> i zmiennych <code>double</code>.`,
+        why: `${where} Czas zajmują <code>${U.esc(names.slice(0, 4).join(', '))}</code>. ${cause}`,
         code: null,
       });
-    const b = run.benches[0];
-    if (b && b.cycles) {
-      const rs = Object.entries(b.reasons).sort((x, y) => y[1] - x[1]);
-      for (const [k, v] of rs.slice(0, 2)) {
-        const share = v / b.cycles;
-        if (share < 0.12) continue;
-        const tips = {
-          fpu: 'Wyniki FPU są używane natychmiast. Rozbij akumulację na kilka niezależnych zmiennych albo przeplataj niezależne obliczenia.',
-          'fpu-busy':
-            'FPU jest zajęte przez VFMA/VMLA (na M4 3 cykle) albo VDIV/VSQRT (na M4 14). Zastąp dzielenie mnożeniem przez odwrotność. Przy łańcuchu VFMA rozważ VMUL+VADD z kilkoma akumulatorami.',
-          branch:
-            'Dużo cykli traci się na skokach (1+P za każdy wykonany skok). Rozwiń pętlę albo wyciągnij warunki przed pętlę.',
-          load: 'Instrukcje czekają na dane z pamięci. Ładuj wcześniej i grupuj loady razem: kolejne LDR nakładają się w potoku (N+1 cykli zamiast 2N).',
-          agu: 'Adres jest liczony instrukcją tuż przed loadem (+1 cykl). Pomaga postinkrementacja wskaźnika (*p++) albo przestawienie instrukcji.',
-        };
-        if (tips[k])
-          out.push({
-            rule: 'prof-' + k,
-            impact: share > 0.25 ? 'duży' : 'średni',
-            line: 0,
-            title: `${U.fmt(100 * share, 0)}% cykli benchmarku to przestoje: ${CL.Pipeline.REASON_PL[k] || k}`,
-            why: `W buildzie ${U.esc(prof.label)}. ${tips[k]}`,
-            code: null,
-          });
-      }
+    }
+    const rs = Object.entries(reasons).sort((x, y) => y[1] - x[1]);
+    const v7pipe = !k.dual && k.arch !== 'v6m' && !k.m55;
+    const tips = {
+      fpu: 'Wyniki FPU są używane natychmiast. Rozbij akumulację na kilka niezależnych zmiennych albo przeplataj niezależne obliczenia.',
+      'fpu-busy': `FPU jest zajęte przez długie instrukcje: ${k.fpMacOcc > 1 ? `VFMA/VMLA (na ${cn} ${k.fpMacOcc} cykle) albo ` : ''}VDIV/VSQRT (na ${cn} ${k.fpDivOcc} cykli). Zastąp dzielenie mnożeniem przez odwrotność.${k.fpMacOcc > 1 ? ' Przy łańcuchu VFMA rozważ VMUL+VADD z kilkoma akumulatorami.' : ''}`,
+      branch: `Dużo cykli traci się na skokach (${k.arch === 'v6m' ? `${1 + k.branchP} cykle` : v7pipe ? '1+P, czyli 2–4 cykle' : 'kilka cykli'} za każdy wykonany skok). Rozwiń pętlę albo wyciągnij warunki przed pętlę.`,
+      mispredict:
+        'Skoki są źle przewidywane: warunki zależne od danych. Pomaga kod bez skoków (wyrażenia warunkowe kompilowane do IT/VSEL, min/max) albo wyciągnięcie warunku przed pętlę.',
+      load: `Instrukcje czekają na dane z pamięci. Ładuj wcześniej i grupuj odczyty${v7pipe ? ': kolejne LDR nakładają się w potoku (N+1 cykli zamiast 2N)' : ''}.`,
+      agu: 'Adres jest liczony instrukcją tuż przed odczytem (+1 cykl). Pomaga postinkrementacja wskaźnika (*p++) albo przestawienie instrukcji.',
+    };
+    for (const [key, v] of rs.slice(0, 2)) {
+      const share = v / tot;
+      if (share < 0.12 || !tips[key] || (/^fpu/.test(key) && !k.hasFPU)) continue;
+      out.push({
+        rule: 'prof-' + key,
+        impact: share > 0.25 ? 'duży' : 'średni',
+        line: 0,
+        title: `${U.fmt(100 * share, 0)}% cykli ${scope} to przestoje: ${CL.Pipeline.REASON_PL[key] || key}`,
+        why: `${where} ${tips[key]}`,
+        code: null,
+      });
     }
     return out;
   }
 
+  /** ctx: { tests, prof: { run, label, bench (index of the selected benchmark) } | null, core: model or id } */
   function analyze(variant, ctx) {
     const files = variant.files;
+    const core = coreOf(ctx.core || (ctx.prof && ctx.prof.core));
     const all = [];
     for (const f of files)
       if (/\.(c|cc|cpp)$/.test(f.name)) {
         try {
-          for (const s of analyzeFile(f, { files, tests: ctx.tests, allCode: files.map((x) => x.code).join('\n') }))
+          for (const s of analyzeFile(f, {
+            files,
+            tests: ctx.tests,
+            core,
+            allCode: files.map((x) => x.code).join('\n'),
+          }))
             all.push(s);
         } catch (e) {
           all.push({
             rule: 'error',
             impact: 'info',
+            line: 0,
+            file: f.name,
             title: 'Nie udało się przeanalizować ' + f.name,
             why: U.esc(e.message),
             code: null,
           });
         }
       }
-    for (const h of profileHints(ctx.prof, variant.name)) all.push(h);
+    for (const h of profileHints(ctx.prof, core)) all.push(h);
     const rank = { błąd: 0, duży: 1, ostrzeżenie: 2, średni: 3, mały: 4, info: 5 };
     all.sort((a, b) => rank[a.impact] - rank[b.impact] || a.line - b.line);
     all.forEach((s, i) => {

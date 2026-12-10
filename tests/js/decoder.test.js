@@ -59,9 +59,11 @@ test('decoder matches llvm-objdump on all demo builds', { skip: !HAVE_OBJDUMP &&
       const elf = CL.ELF.parseELF(bytes);
       const { mem } = CL.Machine.buildMemory(elf);
       CL.Machine.loadSegments(elf, mem, false);
+      // decoded with the instruction set of the build's core: nothing the compiler emitted may be UNDEFINED there
+      const isa = CL.Thumb.isaOf(CL.Timing.CORES[(key.match(/(?:^|\|)(m0p|m0|m33|m3|m55|m7)_/) || [])[1] || 'm4']);
       for (const fn of elf.funcs) {
         for (const [s, e] of CL.ELF.codeRanges(elf, fn.addr, fn.addr + fn.size)) {
-          for (const ins of CL.Thumb.disasm(mem, s, e, null)) {
+          for (const ins of CL.Thumb.disasm(mem, s, e, null, isa)) {
             total++;
             const mine = mnemonic(CL.Thumb.insText(ins));
             const theirs = mnemonic(ref.get(ins.addr) || '?');
@@ -78,4 +80,205 @@ test('decoder matches llvm-objdump on all demo builds', { skip: !HAVE_OBJDUMP &&
   fs.rmSync(dir, { recursive: true, force: true });
   assert.ok(total > 10000, `decoded ${total} instructions`);
   assert.deepEqual(mismatches.slice(0, 20), []);
+});
+
+// ---- regression cases of the differential check against llvm-mc (every 16-bit encoding, 2.3 million 32-bit
+// encodings per core; Arm v7-M/v8-M Architecture Reference Manuals). The expected text is llvm-objdump's.
+const T = CL.Thumb;
+const CORE_IDS = ['m0', 'm3', 'm4', 'm7', 'm33', 'm55'];
+
+/** Decodes halfwords ("f891 f004") at 0x08000100 for a core (default: every encoding up to Armv8.1-M). */
+function dis(hex, core) {
+  const bytes = [];
+  for (const h of hex.trim().split(/\s+/)) {
+    const v = parseInt(h, 16);
+    bytes.push(v & 0xff, v >>> 8);
+  }
+  const mem = new T.Memory();
+  mem.add(0x08000000, 0x1000, 'flash', true);
+  mem.load(0x08000100, Uint8Array.from(bytes));
+  const isa = core ? T.isaOf(CL.Timing.CORES[core]) : undefined;
+  return T.disasm(mem, 0x08000100, 0x08000100 + bytes.length, null, isa)
+    .map((i) => (i.cls === 'undef' ? 'UNDEF' : T.insText(i)))
+    .join(' | ');
+}
+
+test('decoder: operands and names as in the ARM ARM', () => {
+  const cases = [
+    // preload hints keep their addressing mode; LDRH to PC is an unallocated hint (NOP)
+    ['f891 f004', 'pld [r1, #4]'],
+    ['f811 fc08', 'pld [r1, #-8]'],
+    ['f811 f022', 'pld [r1, r2, lsl #2]'],
+    ['f81f f010', 'pld [pc, #-16]'],
+    ['f991 f004', 'pli [r1, #4]'],
+    ['f8b1 f004', 'nop.w'],
+    // PKHTB with imm5 = 0 shifts by 32
+    ['eac1 0022', 'pkhtb r0, r1, r2, asr #32'],
+    // MSR APSR mask, Armv8-M stack limit registers
+    ['f380 8800', 'msr apsr_nzcvq, r0'],
+    ['f380 8400', 'msr apsr_g, r0'],
+    ['f380 8c00', 'msr apsr_nzcvqg, r0'],
+    ['f380 8808', 'msr msp, r0'],
+    ['f3ef 800a', 'mrs r0, msplim'],
+    // barrier options, hints
+    ['f3bf 8f5b', 'dmb ish'],
+    ['f3bf 8f4e', 'dsb st'],
+    ['f3bf 8f6f', 'isb sy'],
+    ['bf50', 'hint #5'],
+    ['f3af 8005', 'hint.w #5'],
+    ['f3af 80f3', 'dbg #3'],
+    // Armv8-M: SG, TT, TTT (not STREX/LDRD)
+    ['e97f e97f', 'sg'],
+    ['e841 f000', 'tt r0, r1'],
+    ['e841 f040', 'ttt r0, r1'],
+    // VMOV: two registers, 32-bit lane, FLDMX
+    ['ec41 0b10', 'vmov d0, r0, r1'],
+    ['ee23 2b10', 'vmov.32 d3[1], r2'],
+    ['ec90 0b03', 'fldmiax r0, {d0}'],
+    // branch future: the branch point is PC + boff * 2, the BFCSEL else address follows it
+    ['f0c0 e003', 'bf 0x8000106, 0x8000108'],
+    ['f084 e803', 'bfcsel 0x8000106, 0x800010a, 0x8000108, ne'],
+    ['f0e3 e001', 'bfx 0x8000106, r3'],
+    ['f080 c003', 'bfl 0x8000106, 0x8000108'],
+    ['f0f4 e001', 'bflx 0x8000106, r4'],
+    // 8- and 16-bit lanes (MVE) are not VMOV.32
+    ['ee00 0b70', 'vmov.16 q0[1], r0'],
+    ['ee10 0b70', 'vmov.s16 r0, q0[1]'],
+    ['ee90 0b70', 'vmov.u16 r0, q0[1]'],
+    ['ee60 1b30', 'vmov.8 q0[5], r1'],
+    ['ee70 1b30', 'vmov.s8 r1, q0[5]'],
+    ['ea51 8012', 'csel r0, r1, r2, ne'],
+  ];
+  const bad = cases.filter(([hex, want]) => dis(hex) !== want).map(([hex, want]) => `${hex}: ${dis(hex)} ≠ ${want}`);
+  assert.deepEqual(bad, []);
+});
+
+test('decoder: UNDEFINED and UNPREDICTABLE encodings stop the program', () => {
+  const cases = [
+    ['4774', 'BXNS (Security Extension, not modelled)'],
+    ['e841 f080', 'TTA (Security Extension)'],
+    ['c800', 'LDM with an empty list'],
+    ['b400', 'PUSH {}'],
+    ['bc00', 'POP {}'],
+    ['b650', 'SETEND (no CPS)'],
+    ['f361 1003', 'BFI msb < lsb'],
+    ['fa91 f0a2', 'RBIT with two different Rm fields'],
+    ['fb01 f0c2', 'MUL with bits 7:6 set'],
+    ['eb01 8002', 'ADD (register) with bit 15 set'],
+    ['ec41 0b90', 'VMOV two registers with bit 7 set'],
+    ['ec41 0b30', 'VMOV D16'],
+    ['ee71 0b02', 'VADD.F64 D16 (Cortex-M FPUs have D0-D15)'],
+    ['ecd0 fa02', 'VLDM past S31'],
+    ['ec9f 0a01', 'VLDM with PC (VSCCLRM in Armv8.1-M)'],
+    ['ec9f 0a10', 'VSCCLRM {s0-s15, vpr} (Security Extension)'],
+    ['ec30 0a00', 'VLLDM r0 (Security Extension)'],
+    ['ec20 0a00', 'VLSTM r0 (Security Extension)'],
+    ['eef1 cb60', 'VNEG.F64 d28, d16'],
+    ['f04f e001', 'DLS with PC'],
+    ['f040 e003', 'BF with boff = 0'],
+    ['ea51 80e2', 'CSEL with condition 1110'],
+  ];
+  const bad = cases.filter(([hex]) => dis(hex) !== 'UNDEF').map(([hex, why]) => `${hex} (${why}): ${dis(hex)}`);
+  assert.deepEqual(bad, []);
+});
+
+test('decoder: every core decodes only its own instruction set', () => {
+  // [encoding, text, cores implementing it]
+  const ALL = CORE_IDS,
+    T2 = ['m3', 'm4', 'm7', 'm33', 'm55'],
+    DSP = ['m4', 'm7', 'm33', 'm55'],
+    V8 = ['m33', 'm55'];
+  const cases = [
+    ['f7ff fffe', 'bl 0x8000100', ALL],
+    ['f380 8800', 'msr apsr_nzcvq, r0', ALL],
+    ['f3bf 8f5f', 'dmb sy', ALL],
+    ['b108', 'cbz r0, 0x8000106', T2],
+    ['bf08', 'it eq', T2],
+    ['eb01 0002', 'add.w r0, r1, r2', T2],
+    ['fb91 f0f2', 'sdiv r0, r1, r2', T2],
+    ['fbc2 0103', 'smlal r0, r1, r2, r3', T2],
+    ['fa91 f002', 'sadd16 r0, r1, r2', DSP],
+    ['fb11 3002', 'smlabb r0, r1, r2, r3', DSP],
+    ['fbc2 0183', 'smlalbb r0, r1, r2, r3', DSP],
+    ['ee30 0a81', 'vadd.f32 s0, s1, s2', DSP],
+    ['eeb2 0a60', 'vcvtb.f32.f16 s0, s1', DSP],
+    ['ee23 2b10', 'vmov.32 d3[1], r2', DSP],
+    ['ee31 0b02', 'vadd.f64 d0, d1, d2', ['m7', 'm55']],
+    ['eeb7 0ae0', 'vcvt.f64.f32 d0, s1', ['m7', 'm55']],
+    ['feb8 0a60', 'vrinta.f32 s0, s1', ['m7', 'm33', 'm55']],
+    ['fe30 0a81', 'vselgt.f32 s0, s1, s2', ['m7', 'm33', 'm55']],
+    ['e8dd 0faf', 'lda r0, [sp]', V8],
+    ['f3ef 800a', 'mrs r0, msplim', V8],
+    ['e97f e97f', 'sg', V8],
+    ['e841 f000', 'tt r0, r1', V8],
+    ['ef22 0844', 'vadd.i32 q0, q1, q2', ['m55']],
+    ['ee00 0b70', 'vmov.16 q0[1], r0', ['m55']],
+    ['ea50 01cf', 'lsll r0, r1, #3', ['m55']],
+    ['ea51 8012', 'csel r0, r1, r2, ne', ['m55']],
+    ['e89f 0003', 'clrm {r0, r1}', ['m55']],
+    ['f040 e001', 'dls lr, r0', ['m55']],
+    ['f0c0 e003', 'bf 0x8000106, 0x8000108', ['m55']],
+    ['4774', 'bxns lr', []],
+  ];
+  const bad = [];
+  for (const [hex, text, cores] of cases)
+    for (const core of CORE_IDS) {
+      const want = cores.includes(core) ? text : 'UNDEF';
+      if (dis(hex, core) !== want) bad.push(`${core} ${hex}: ${dis(hex, core)} ≠ ${want}`);
+    }
+  assert.deepEqual(bad, []);
+  assert.equal(dis('eb01 0002', 'm0p'), 'UNDEF');
+});
+
+test('decoder: an instruction the core lacks halts the CPU with a message naming it', () => {
+  const run = (hex, core, setup) => {
+    const bytes = [];
+    for (const h of (hex + ' be00').split(/\s+/)) {
+      const v = parseInt(h, 16);
+      bytes.push(v & 0xff, v >>> 8);
+    }
+    const mem = new T.Memory();
+    mem.add(0x08000000, 0x1000, 'flash', true);
+    mem.add(0x20000000, 0x1000, 'ram', false);
+    mem.load(0x08000100, Uint8Array.from(bytes));
+    const c = new T.CPU(mem);
+    c.isa = T.isaOf(CL.Timing.CORES[core]);
+    c.pc = 0x08000100;
+    c.r[13] = 0x20000800;
+    c.r[1] = 0x20000000;
+    if (setup) setup(c);
+    c.run(100);
+    return c;
+  };
+  const m0 = run('fb91 f0f2', 'm0').halted;
+  assert.equal(m0.kind, 'fault');
+  assert.match(m0.msg, /sdiv r0, r1, r2: instrukcja Thumb-2, brak w ARMv6-M/);
+  assert.equal(run('fb91 f0f2', 'm3').halted.kind, 'bkpt');
+  assert.match(run('ee31 0b02', 'm4').halted.msg, /vadd\.f64 d0, d1, d2: FPU tylko pojedynczej precyzji/);
+  assert.match(run('ea51 8012', 'm33').halted.msg, /csel r0, r1, r2, ne: instrukcja Armv8\.1-M/);
+  // MVE lanes: 16-bit lane 1 is the upper half of S0
+  const set = (c) => {
+    c.s[0] = 0x11112222;
+    c.r[0] = 0xabcd;
+  };
+  const ins16 = run('ee00 0b70', 'm55', set);
+  assert.equal(ins16.s[0] >>> 0, 0xabcd2222);
+  assert.equal(run('ee10 0b70', 'm55', set).r[0], 0x1111);
+  assert.match(run('ec30 0a00', 'm55').halted.msg, /vlldm r0: wymaga rozszerzenia Security/);
+  // TT without MPU/SAU: R and RW set for an address outside the PPB
+  const tt = run('e841 f000', 'm33');
+  assert.equal(tt.halted.kind, 'bkpt');
+  assert.equal(tt.r[0], 0x000c0000);
+});
+
+test('Machine.run executes with the instruction set of the selected core', () => {
+  const elfOf = (ex, key) => CL.ELF.parseELF(zlib.gunzipSync(Buffer.from(CL.DEMO.examples[ex].builds[key], 'base64')));
+  const run = (ex, key, core) => CL.Machine.run(elfOf(ex, key), { core: { id: core }, maxIns: 5e6 });
+  assert.ok(run('dot', 'A|O2', 'm4').ok);
+  // a Cortex-M4 build on Cortex-M0 / M3, a Cortex-M7 build (double precision) on M4, a Cortex-M55 build on M33
+  assert.match(run('dot', 'A|O2', 'm0').halted.msg, /brak w ARMv6-M/);
+  assert.match(run('dot', 'A|O2', 'm3').halted.msg, /rdzeń bez FPU/);
+  assert.match(run('double', 'A|m7_O2', 'm4').halted.msg, /FPU tylko pojedynczej precyzji/);
+  assert.match(run('dot', 'A|m55_O2', 'm33').halted.msg, /Armv8\.1-M, brak w tym rdzeniu/);
+  assert.ok(run('dot', 'A|m55_O2', 'm55').ok);
 });

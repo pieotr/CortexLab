@@ -92,19 +92,72 @@
     for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
     return u;
   };
-  let toastT = null;
+  // Powiadomienia: stos w prawym dolnym rogu (nie zasłania środka tabel ani nagłówka strony); na zakładce Kod stos
+  // stoi nad przyklejonym paskiem „Kompiluj i porównaj”. Błędy i ostrzeżenia zostają dłużej, każde powiadomienie ma
+  // przycisk zamknięcia, najechanie myszą wstrzymuje znikanie, ten sam komunikat nie dubluje się, najwyżej 4 naraz.
+  const TOAST_MS = { err: 12000, warn: 10000 };
+  const toastClose = (t) => {
+    clearTimeout(t._tm);
+    t._closing = true;
+    t.classList.remove('show');
+    setTimeout(() => t.remove(), 250);
+  };
+  const toastArm = (t) => {
+    clearTimeout(t._tm);
+    t._tm = setTimeout(() => toastClose(t), t._ms);
+  };
+  /** Stos powiadomień nad widocznym paskiem uruchomienia (zakładka Kod), gdy najszersze powiadomienie zasłoniłoby
+   *  pasek. Liczone przy każdym powiadomieniu, rysowaniu zakładki, przewijaniu i zmianie rozmiaru okna. */
+  U.toastPos = () => {
+    const box = U.$('#toasts');
+    if (!box || !box.children.length) return;
+    const rb = document.querySelector('.side .runbar');
+    const r = rb && rb.getBoundingClientRect();
+    const left = Math.min(...[...box.children].map((t) => t.getBoundingClientRect().left));
+    const H = window.innerHeight,
+      h = box.offsetHeight;
+    // pasek tam, gdzie stoi stos (prawy dół, 16 px od brzegu), i nad paskiem jest miejsce pod nagłówkiem strony
+    const under = r && r.height && r.right > left - 12 && r.top < H - 16 && r.bottom > H - 16 - h;
+    box.style.bottom = under && r.top - 10 - h > 64 ? Math.round(H - r.top + 10) + 'px' : '';
+  };
+  let toastRaf = 0;
+  const toastPosSoon = () => {
+    if (!toastRaf)
+      toastRaf = requestAnimationFrame(() => {
+        toastRaf = 0;
+        U.toastPos();
+      });
+  };
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('scroll', toastPosSoon, { passive: true });
+    window.addEventListener('resize', toastPosSoon);
+  }
   U.toast = (msg, kind) => {
-    const t = U.$('#toast');
-    if (!t) return;
-    t.textContent = msg;
-    t.className = 'toast show ' + (kind || '');
-    clearTimeout(toastT);
-    toastT = setTimeout(
-      () => {
-        t.className = 'toast';
-      },
-      kind === 'err' ? 7000 : 3500,
-    );
+    const box = U.$('#toasts');
+    if (!box) return;
+    let t = [...box.children].find((x) => x._msg === msg && !x._closing);
+    if (!t) {
+      t = document.createElement('div');
+      t._msg = msg;
+      t.className = 'toast ' + (kind || '');
+      const txt = document.createElement('span');
+      txt.textContent = msg;
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.className = 'tx';
+      x.setAttribute('aria-label', 'Zamknij powiadomienie');
+      x.textContent = '×';
+      x.onclick = () => toastClose(t);
+      t.append(txt, x);
+      t.onmouseenter = () => clearTimeout(t._tm);
+      t.onmouseleave = () => toastArm(t);
+      box.append(t);
+      while (box.children.length > 4) box.firstElementChild.remove();
+      requestAnimationFrame(() => t.classList.add('show'));
+    }
+    t._ms = TOAST_MS[kind] || 4000;
+    toastArm(t);
+    U.toastPos();
   };
   // shared tooltip for [data-tip] elements
   U.initTips = () => {

@@ -23,7 +23,7 @@
     <div class="row"><label class="fld">Wariant <select id="sgV">${S.variants.map((v, i) => `<option value="${i}"${i === vi ? ' selected' : ''}>${esc(v.id + ' · ' + v.name)}</option>`).join('')}</select></label>
     <label class="fld">Profil z buildu <select id="sgP"><option value="">bez profilu</option>${profKeys.map((k) => `<option value="${esc(k)}"${k === profKey ? ' selected' : ''}>${esc(M(k).c.label)}</option>`).join('')}</select></label>
     <button class="btn pri" id="sgRun">Analizuj kod</button></div></div>
-    <div id="sgList">${list ? (list.length ? list.map((s, i) => card(s, i, vv)).join('') : '<div class="emptybig"><h2>Nie znalazłem wzorców do poprawy</h2><p>Kod wygląda czysto dla tych reguł. Sprawdź jeszcze zakładkę Potok: tam widać przestoje w gorących pętlach.</p></div>') : '<div class="emptybig"><h2>Kliknij „Analizuj kod”</h2><p>Analiza bierze aktywny wariant i, jeśli jest, profil z ostatniego uruchomienia.</p></div>'}</div>
+    <div id="sgList">${list && S.sgCore ? `<p class="note">Porady i liczby cykli dla rdzenia ${esc(S.sgCore)}.</p>` : ''}${list ? (list.length ? list.map((s, i) => card(s, i, vv)).join('') : '<div class="emptybig"><h2>Nie znalazłem wzorców do poprawy</h2><p>Kod wygląda czysto dla tych reguł. Sprawdź jeszcze zakładkę Potok: tam widać przestoje w gorących pętlach.</p></div>') : '<div class="emptybig"><h2>Kliknij „Analizuj kod”</h2><p>Analiza bierze aktywny wariant i, jeśli jest, profil z ostatniego uruchomienia.</p></div>'}</div>
   </section>`;
     U.$('#sgV', el).onchange = (e) => {
       S.sgVar = +e.target.value;
@@ -36,8 +36,15 @@
     U.$('#sgRun', el).onclick = () => {
       const pk = U.$('#sgP').value;
       const pm = pk ? M(pk) : null;
-      S.suggestions = CL.Suggest.analyze(vv, { tests: S.tests, prof: pm ? { run: pm.run, label: pm.label } : null });
+      // porady i liczby dla rdzenia buildu z profilem, bez profilu dla rdzenia z Ustawień; profil z wybranego benchmarku
+      const core = pm ? pm.core : A.coreFor(S.coreId);
+      S.suggestions = CL.Suggest.analyze(vv, {
+        tests: S.tests,
+        core,
+        prof: pm ? { run: pm.run, label: pm.label, bench: S.benchIdx } : null,
+      });
       S.sgFor = vv.id;
+      S.sgCore = core.name;
       A.render();
     };
     U.$$('[data-mk]', el).forEach(
@@ -186,8 +193,10 @@
       }
       pj.srcs = out;
       const funcs = out.flatMap((f) => CL.C.scanTop(f.code).funcs.filter((fn) => !fn.isStatic));
-      if (!pj.bench || !funcs.some((f) => f.name === pj.bench.calls[0].func))
-        pj.bench = funcs.length ? { N: 256, seed: 1, calls: [H.guessSpec(funcs[0])] } : null;
+      // typy parametrów z plików projektu (typedef, enum, struktury); zapis sprzed formatu 2 przechodzi migrację
+      if (pj.bench) pj.bench = H.migrateSpec(pj.bench);
+      if (!pj.bench || !pj.bench.calls[0] || !funcs.some((f) => f.name === pj.bench.calls[0].func))
+        pj.bench = funcs.length ? H.newSpec(funcs[0], out) : null;
       const call = pj.bench && pj.bench.calls[0];
       U.$('#pjFn').innerHTML = funcs.length
         ? `<label class="fld">Funkcja do pomiaru <select id="pjFnSel">${funcs.map((f) => `<option${call && f.name === call.func ? ' selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label><div class="note">${call ? call.args.map((a) => `<code>${esc(a.name)}</code>: ${a.kind === 'buf' ? esc((H.CTYPE[a.type] || '?') + '[' + a.len + '] ' + a.dir + ', ' + (a.fill || '')) : esc(a.value)}`).join(' · ') : ''}<br>Parametry zmienisz po przeniesieniu do zakładki Kod (przycisk niżej).</div><button class="lnk" id="pjToCode">Edytuj parametry i testy w zakładce Kod →</button>`
@@ -197,7 +206,7 @@
       if (U.$('#pjFnSel'))
         U.$('#pjFnSel').onchange = (e) => {
           const f = funcs.find((x) => x.name === e.target.value);
-          pj.bench = { N: 256, seed: 1, calls: [H.guessSpec(f)] };
+          pj.bench = H.newSpec(f, out);
           loadFuncs();
         };
       if (U.$('#pjToCode'))
@@ -382,11 +391,25 @@
       mem = core.mem || {};
     const hasGcc = tcs.some((t) => t.kind === 'gcc');
     const prov = st.provision && st.provision.state === 'running' ? st.provision : null;
+    // instruction costs that cannot be 0 cycles (a 0 makes e.g. every pipelined LDR free)
+    const MIN1 = new Set([
+      'clockMHz',
+      'ldCycles',
+      'ldPipelined',
+      'stImmCycles',
+      'stRegCycles',
+      'ldrdCycles',
+      'fpLdCycles',
+      'mulCycles',
+      'mlaCycles',
+      'divMin',
+      'divMax',
+    ]);
     const P2 = core.m55
       ? m55Params()
       : [
           ['clockMHz', 'Zegar [MHz]', 'do przeliczenia cykli na µs'],
-          ['branchP', 'P: koszt wykonanego skoku', '1+P cykli'],
+          ['branchP', 'P: koszt wykonanego skoku', '1+P cykli (B, B<war>, CBZ, BL, BX LR)'],
           ['ldCycles', 'LDR', 'cykle pojedynczego odczytu'],
           ['ldPipelined', 'LDR po LDR', 'kolejny niezależny odczyt'],
           ['stImmCycles', 'STR', 'zapis z przesunięciem stałym'],
@@ -398,6 +421,14 @@
           ['irqExit', 'wyjście z przerwania', 'cykle'],
           ['irqTail', 'tail-chaining', 'cykle'],
         ];
+    if (!core.m55 && !core.dual)
+      P2.splice(
+        2,
+        0,
+        ['bxP', 'P: skok z rejestru', 'BX Rm, BLX Rm, MOV PC, ISB'],
+        ['popPcP', 'P: POP {pc} / LDM z PC', '1+N+P'],
+        ['alignP', 'cel skoku: 32-bit pod adresem 4n+2', '+ cykle'],
+      );
     if (core.hasFPU && !core.m55)
       P2.push(
         ['fpAddLat', 'VADD/VSUB latencja', ''],
@@ -407,6 +438,11 @@
         ['fpMacAccLat', 'VFMA → VFMA przez akumulator', 'cykle'],
         ['fpDivOcc', 'VDIV/VSQRT zajętość', ''],
         ['irqLazyFp', 'odłożenie kontekstu FPU', 'cykle'],
+      );
+    if (core.hasFPU && !core.m55 && !core.dual)
+      P2.push(
+        ['fpOoo', 'liczby całkowite w cieniu VFMA/VDIV', '1 = tak (ACTLR.DISOOFP = 0), 0 = nie'],
+        ['fpStCycles', 'VSTR', 'cykle (GCC: 1, tabela TRM: 2)'],
       );
     if (core.dual)
       P2.push(
@@ -449,13 +485,20 @@
         .join('')}</select></label></div>
         <p class="sub">${esc(core.family)} · ${core.stages} etap${core.stages > 4 ? 'ów' : 'y'} potoku${core.dual ? ', dual-issue' : core.m55 ? ', pary 16-bit, Helium (MVE)' : ''} · ${core.hasFPU ? (core.hasDP ? (core.m55 ? 'FPU SP+DP+FP16' : 'FPU SP+DP') : 'FPU SP') : 'bez FPU'} · ${core.hasDSP ? 'DSP' : 'bez DSP'} · <code>-mcpu=${esc(core.gcc.cpu)}${core.gcc.fpu ? ' -mfpu=' + esc(core.gcc.fpu) : ''}</code></p>
         <h3 class="mt">Pamięć programu</h3>
-        <div class="row wrap"><label class="fld">Model <select id="memM"><option value="ideal"${mem.model === 'ideal' ? ' selected' : ''}>idealna (RAM, trafienia ART)</option><option value="flash"${mem.model === 'flash' ? ' selected' : ''}>flash + wait-state'y + ART</option><option value="cache"${mem.model === 'cache' ? ' selected' : ''}>cache I/D (M7)</option><option value="tcm"${mem.model === 'tcm' ? ' selected' : ''}>TCM (bez oczekiwania)</option></select></label>
-        <label class="fld sm">wait-states <input id="memWs" type="number" min="0" max="15" value="${mem.ws}"></label><label class="ck"><input type="checkbox" id="memArt"${mem.art ? ' checked' : ''}> ART</label>
-        <label class="fld sm">chybienie cache <input id="memMiss" type="number" min="0" max="100" value="${mem.miss}"> cyk.</label></div>
-        <div class="scroll"><table class="tbl ptab"><tbody>${P2.map(([k, l, d]) => {
-          const src = CL.Timing.provenance(core.id, k);
-          return `<tr><td>${esc(l)} <span class="src src-${src.key}" title="źródło wartości domyślnej">${esc(src.label)}</span>${d ? `<br><small class="muted">${esc(d)}</small>` : ''}</td><td><input type="number" step="1" min="0" data-cp="${k}" value="${core[k]}" class="sm" aria-label="${esc(l)}"></td></tr>`;
-        }).join('')}</tbody></table></div>
+        <div class="row memrow"><label class="fld">Model <select id="memM"><option value="ideal"${mem.model === 'ideal' ? ' selected' : ''}>idealna (RAM, trafienia ART)</option><option value="flash"${mem.model === 'flash' ? ' selected' : ''}>flash + wait-state'y + ART</option><option value="cache"${mem.model === 'cache' ? ' selected' : ''}>cache I/D (M7)</option><option value="tcm"${mem.model === 'tcm' ? ' selected' : ''}>TCM (bez oczekiwania)</option></select></label>
+        <label class="fld sm" data-tip="Model „flash”: cykle oczekiwania na odczyt z flash przy danym zegarze (np. STM32F4 przy 168 MHz: 5).">wait-states <input id="memWs" type="number" min="0" max="15" value="${mem.ws}"></label><label class="ck" data-tip="Model „flash”: akcelerator ART (bufor prefetch i cache instrukcji STM32) ukrywa większość wait-state'ów."><input type="checkbox" id="memArt"${mem.art ? ' checked' : ''}> ART</label>
+        <label class="fld sm" data-tip="Model „cache I/D” (M7): koszt chybienia w cyklach.">chybienie cache [cykle] <input id="memMiss" type="number" min="0" max="100" value="${mem.miss}"></label></div>
+        <div class="scroll"><table class="tbl ptab">${paramGroups(P2)
+          .map(
+            (g) =>
+              `<tbody><tr class="pgrp"><th colspan="2" scope="rowgroup">${esc(g.name)}</th></tr>${g.rows
+                .map(([k, l, d]) => {
+                  const src = CL.Timing.provenance(core.id, k);
+                  return `<tr><td>${esc(l)} <span class="src src-${src.key}" title="źródło wartości domyślnej">${esc(src.label)}</span>${d ? `<br><small class="muted">${esc(d)}</small>` : ''}</td><td><input type="number" step="1" min="${MIN1.has(k) ? 1 : 0}" data-cp="${k}" value="${core[k]}" class="sm" aria-label="${esc(l)}"></td></tr>`;
+                })
+                .join('')}</tbody>`,
+          )
+          .join('')}</table></div>
         <div class="row"><button class="btn" id="cpReset">Przywróć wartości domyślne</button><button class="btn pri" id="cpApply">Zastosuj i przelicz</button></div>
       </div>
     </div>
@@ -560,7 +603,8 @@
     }
     const readCore = () => {
       U.$$('[data-cp]', el).forEach((i) => {
-        core[i.dataset.cp] = Number(i.value);
+        // a negative cost, or 0 cycles for an instruction that always takes time, is not a model setting
+        core[i.dataset.cp] = Math.max(Number(i.min) || 0, Number(i.value) || 0);
       });
       core.mem = Object.assign({}, core.mem, {
         model: U.$('#memM').value,
@@ -584,6 +628,64 @@
   };
   function TMd() {
     return CL.Timing;
+  }
+  // grupy parametrów modelu w Ustawieniach; identyfikatory (zapisane ustawienia, tests/calib/run.py --set) bez zmian
+  const PARAM_GROUPS = [
+    ['Zegar', ['clockMHz']],
+    [
+      'Skoki',
+      [
+        'branchP',
+        'bxP',
+        'popPcP',
+        'alignP',
+        'blP',
+        'retP',
+        'cbP',
+        'ldPcP',
+        'leFirst',
+        'wlsSkip',
+        'bpMispredict',
+        'bpFirst',
+      ],
+    ],
+    [
+      'Pamięć i magistrala',
+      ['ldCycles', 'ldPipelined', 'stImmCycles', 'aguPenalty', 'ldLat', 'ldAguPenalty', 'tcmBank'],
+    ],
+    ['Mnożenie, dzielenie i ALU', ['mlaCycles', 'mulLat', 'divMin', 'divMax', 'shiftLat', 'cxLat']],
+    [
+      'FPU',
+      [
+        'fpAddLat',
+        'fpMulLat',
+        'fpMacOcc',
+        'fpMacLat',
+        'fpMacAccLat',
+        'fpMlaLat',
+        'fpDivOcc',
+        'fpDivLat',
+        'fpOoo',
+        'fpStCycles',
+        'dpAddLat',
+        'dpMulLat',
+        'dpDivLat',
+      ],
+    ],
+    ['Helium (MVE)', ['mveIntLat', 'mveMulLat', 'mveLdLat', 'mveRedLat', 'mveRedAccLat', 'gatherFwd']],
+    ['Przerwania', ['irqEntry', 'irqExit', 'irqTail', 'irqLazyFp']],
+  ];
+  /** Wiersze parametrów [id, etykieta, opis] w grupach z PARAM_GROUPS (kolejność grup i wierszy z tabeli grup);
+   *  parametr spoza grup trafia do „Inne”. Puste grupy znikają. */
+  function paramGroups(rows) {
+    const byId = new Map(rows.map((r) => [r[0], r]));
+    const used = new Set();
+    const out = PARAM_GROUPS.map(([name, ids]) => ({
+      name,
+      rows: ids.filter((id) => byId.has(id) && !used.has(id) && used.add(id)).map((id) => byId.get(id)),
+    }));
+    out.push({ name: 'Inne', rows: rows.filter((r) => !used.has(r[0])) });
+    return out.filter((g) => g.rows.length);
   }
   /** Editable Cortex-M55 parameters (Arm Cortex-M55 Software Optimization Guide). */
   function m55Params() {

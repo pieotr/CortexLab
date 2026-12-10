@@ -151,3 +151,52 @@ test('importing .c/.h files replaces the empty template and picks the function t
   assert.match(S.variants[0].files[0].code, /0\.5f/);
   assert.match(S.variants[1].files[0].code, /\(void\)x/);
 });
+
+test('one project model: the name follows the example only when the app chose it, loading is explicit', async () => {
+  local.clear();
+  newTab();
+  const asked = [];
+  U.choose = async (title, text) => {
+    asked.push(title + ' ' + text);
+    return answer;
+  };
+  // a list entry saved before the `auto` field, named after its example: still an automatic name
+  const l = P.list();
+  delete l[0].auto;
+  local.setItem('cortexlab:projects', JSON.stringify(l));
+  assert.equal(P.name(), EX.byId('dot').title);
+  assert.equal(P.autoNamed(), true, 'old entries are recognized by their name');
+  answer = null;
+  assert.equal(await P.replaceCode(EX.byId('fir').title, () => A.loadExample('fir', true)), true);
+  assert.equal(asked.length, 0, 'an unchanged example with an automatic name is replaced without a question');
+  assert.equal(P.name(), EX.byId('fir').title, 'project name = the example shown in the header');
+
+  // the user's own name stays: a question, then the code goes in and the name is kept
+  P.rename(P.current(), 'Moje filtry');
+  assert.equal(P.autoNamed(), false);
+  answer = 'replace';
+  assert.equal(await P.replaceCode(EX.byId('irq').title, () => A.loadExample('irq', true)), true);
+  assert.equal(asked.length, 1, 'loading into a project with the user’s name is explicit');
+  assert.match(asked[0], /Moje filtry/);
+  assert.equal(P.name(), 'Moje filtry');
+  assert.equal(S.exId, 'irq');
+  // … or a new project named after the example
+  answer = 'new';
+  const mine = P.current();
+  assert.equal(await P.replaceCode(EX.byId('q15').title, () => A.loadExample('q15', true)), true);
+  assert.notEqual(P.current(), mine);
+  assert.equal(P.name(), EX.byId('q15').title);
+  assert.equal(P.autoNamed(), true);
+  assert.equal(P.name(mine), 'Moje filtry');
+  assert.equal(P.load(mine).exId, 'irq', 'the other project keeps its code');
+
+  // changed code with an automatic name: asked; replacing moves the name to the new example
+  S.tests += '\n// zmiana\n';
+  answer = 'replace';
+  assert.equal(await P.replaceCode(EX.byId('fir').title, () => A.loadExample('fir', true)), true);
+  assert.equal(asked.length, 3);
+  assert.equal(P.name(), EX.byId('fir').title);
+  // renaming to the same title does not produce „(2)” for the project itself
+  assert.equal(P.list().filter((p) => p.name === EX.byId('fir').title).length, 1);
+  U.choose = async () => answer;
+});

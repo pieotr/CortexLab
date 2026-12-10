@@ -33,6 +33,7 @@ extern "C" {
 #define CL_DWT_CTRL   (*(volatile uint32_t *)0xE0001000u)
 #define CL_DWT_CYCCNT (*(volatile uint32_t *)0xE0001004u)
 #define CL_DEMCR      (*(volatile uint32_t *)0xE000EDFCu)
+#define CL_DWT_LAR    (*(volatile uint32_t *)0xE0001FB0u)
 
 #ifdef CL_SIM
 #  define CL__SIM0(code) __asm volatile ("bkpt #" #code ::: "memory")

@@ -1,45 +1,390 @@
-/* CortexLab — zakładka Wyjścia: automatyczna zgodność wyników wszystkich buildów i wariantów (bez testów)
-   oraz podgląd wartości, plików i tekstu wypisanego przez program. */
+/* CortexLab — zakładka Wyjścia: zgodność wyników wszystkich buildów i wariantów (bez pisania testów),
+   tolerancja osobno dla każdego wyjścia, sprawdzenie oczekiwanych wartości i funkcji referencyjnej w C,
+   podgląd wartości, plików i tekstu wypisanego przez program. */
 (function (CL) {
   'use strict';
+  const R = CL.Runner,
+    H = CL.Harness;
+
+  // ================================================================== porównanie (bez DOM, testowane w tests/js)
+  /** Klasy od najlepszej do najgorszej. level: 0 = zgodne, 1 = do sprawdzenia, 2 = błąd. */
+  const OC = {
+    same: { level: 0, sym: '=', label: 'identyczne bit w bit' },
+    round: { level: 0, sym: '≈', label: 'różnica w tolerancji' },
+    skip: { level: 0, sym: '·', label: 'nie do porównania (inny typ albo brak odpowiednika)' },
+    float: { level: 1, sym: '≉', label: 'float poza tolerancją' },
+    text: { level: 2, sym: '≠', label: 'inny tekst' },
+    int: { level: 2, sym: '≠', label: 'wartości różnią się' },
+    shape: { level: 2, sym: '✗', label: 'brak wyjścia albo inna liczba elementów' },
+  };
+  const RANK = ['same', 'round', 'skip', 'float', 'text', 'shape', 'int'];
+  const worst = (list) => list.reduce((w, c) => (RANK.indexOf(c) > RANK.indexOf(w) ? c : w), 'same');
+  const isF = (t) => t === 'f32' || t === 'f64';
+  /** Liczba do opisu tolerancji i błędu: 1e-5, 3.2e-6, 0,25, 16. */
+  function num(x) {
+    if (x == null || Number.isNaN(x)) return '–';
+    if (!Number.isFinite(x)) return '∞';
+    if (x === 0) return '0';
+    const a = Math.abs(x);
+    if (a < 1e-3 || a >= 1e6) return Number(x.toPrecision(3)).toExponential();
+    return String(Number(x.toPrecision(4))).replace('.', ',');
+  }
+  /** Kryterium słowami: „dokładnie”, „|Δ| ≤ 0,001”, „|Δ| ≤ 1e-5 × max|ref|”, „≤ 16 ULP”. */
+  function tolText(t) {
+    if (!t || t.kind === 'exact') return 'dokładnie';
+    if (t.kind === 'abs') return `|Δ| ≤ ${num(t.value)}`;
+    if (t.kind === 'rel') return `|Δ| ≤ ${num(t.value)} × max|ref|`;
+    return `≤ ${num(t.value)} ULP`;
+  }
+  /** Miara błędu, w której podany jest próg (nagłówek kolumny). */
+  const MEASURE = { exact: '|Δ|', abs: '|Δ|', rel: '|Δ| / max|ref|', ulp: 'ULP' };
+  const TOL_HELP = {
+    exact: 'każdy element musi być identyczny (liczby całkowite, bajty struktur)',
+    abs: 'różnica każdego elementu nie większa niż podana liczba',
+    rel: 'największa różnica podzielona przez największą wartość bezwzględną wyjścia w referencji (0,00001 = 0,001%)',
+    ulp: 'odległość w krokach float między liczbami, osobno dla każdego elementu (przy wartościach bliskich zera rośnie)',
+  };
+
+  /** Odległość w ULP: kroki float32 między bitami, dla f64 względem odstępu przy większej wartości. */
+  function ulpDist(a, b, type) {
+    if (Number.isNaN(a) || Number.isNaN(b)) return Number.isNaN(a) && Number.isNaN(b) ? 0 : Infinity;
+    if (a === b) return 0;
+    if (type === 'f32') {
+      const t = CL.Thumb.f32bits;
+      const ia = t(a) | 0,
+        ib = t(b) | 0;
+      const oa = ia < 0 ? -2147483648 - ia : ia,
+        ob = ib < 0 ? -2147483648 - ib : ib;
+      return Math.abs(oa - ob);
+    }
+    if (type === 'f64') {
+      if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
+      return Math.abs(a - b) / R.ulpAt64(Math.max(Math.abs(a), Math.abs(b))) || 0;
+    }
+    return Math.abs(a - b);
+  }
+
+  /**
+   * Porównanie wartości wyjścia z referencją w mierze tolerancji: err = błąd najgorszego elementu (worst) w tej
+   * samej mierze co próg, pass = wszystkie elementy w tolerancji.
+   */
+  function compareVals(o, r, tol) {
+    tol = tol || { kind: 'exact' };
+    const n = Math.min(o.values.length, r.values.length);
+    let diff = 0,
+      first = -1,
+      nanMis = 0,
+      refMax = 0,
+      maxAbs = 0,
+      wAbs = -1,
+      maxU = 0,
+      wU = -1;
+    for (let i = 0; i < n; i++) {
+      const a = o.values[i],
+        b = r.values[i];
+      if (Number.isFinite(b) && Math.abs(b) > refMax) refMax = Math.abs(b);
+      if (a === b || (Number.isNaN(a) && Number.isNaN(b))) continue;
+      diff++;
+      if (first < 0) first = i;
+      if (Number.isNaN(a) !== Number.isNaN(b)) nanMis++;
+      let ad = Math.abs(a - b);
+      if (Number.isNaN(ad)) ad = Infinity;
+      if (wAbs < 0 || ad > maxAbs) {
+        maxAbs = ad;
+        wAbs = i;
+      }
+      if (tol.kind === 'ulp') {
+        const u = ulpDist(a, b, o.type);
+        if (wU < 0 || u > maxU) {
+          maxU = u;
+          wU = i;
+        }
+      }
+    }
+    let err = maxAbs,
+      w = wAbs;
+    if (tol.kind === 'rel') err = refMax > 0 ? maxAbs / refMax : maxAbs ? Infinity : 0;
+    else if (tol.kind === 'ulp') {
+      err = maxU;
+      w = wU;
+    }
+    const lenMismatch = o.values.length !== r.values.length;
+    const exact = diff === 0 && !lenMismatch;
+    const pass = !lenMismatch && (exact || (tol.kind !== 'exact' && !nanMis && err <= tol.value));
+    return {
+      type: o.type,
+      refType: r.type,
+      n,
+      diff,
+      first,
+      nanMis,
+      refMax,
+      maxAbs,
+      err,
+      worst: w,
+      worstRef: w >= 0 ? r.values[w] : null,
+      worstCur: w >= 0 ? o.values[w] : null,
+      tol,
+      lenMismatch,
+      exact,
+      pass,
+    };
+  }
+
+  /** Klasa jednej pary wyjść (p = {o: wyjście buildu, r: referencja}) przy tolerancji tol. */
+  function classify(p, tol) {
+    if (!p.o) return { cls: 'shape', why: 'tego wyjścia nie ma w buildzie', tol };
+    if (!p.r) return { cls: 'skip', why: 'brak odpowiednika w referencji', tol };
+    const fo = isF(p.o.type),
+      fr = isF(p.r.type);
+    if (fo !== fr)
+      return {
+        cls: 'skip',
+        why: `inny typ (${p.r.type} w referencji, ${p.o.type} tutaj), wartości nie są porównywane`,
+        tol,
+      };
+    const s = compareVals(p.o, p.r, tol);
+    const cls = s.lenMismatch ? 'shape' : s.exact ? 'same' : s.pass ? 'round' : fo ? 'float' : 'int';
+    return Object.assign({ cls }, s);
+  }
+
+  /** Tolerancja wyjścia po nazwie: wygenerowane wyjścia z „Co mierzymy”, pozostałe domyślna dla typu. */
+  function tolFor(specs, name, type) {
+    const s = specs && specs.get(H.parseOutName(name).base);
+    return s ? s.tol : H.defTol(type);
+  }
+
+  /**
+   * Spójność wyjść wszystkich buildów względem buildu referencyjnego (refKey), z tolerancją każdego wyjścia.
+   * builds: [{key, variant, outputs, files}] (tylko udane); specs: H.outputSpecs (Map nazwa → {tol, expect…}).
+   * Zwraca wiersze (wyjścia referencji + dodatkowe), komórki każdego buildu, podsumowanie wariantów oraz
+   * sprawdzenia w obrębie buildu (oczekiwane wartości, funkcja referencyjna w C).
+   */
+  function consistency(builds, refKey, specs) {
+    const byKey = new Map(builds.map((b) => [b.key, b]));
+    const ref = byKey.get(refKey) || builds[0];
+    if (!ref) return null;
+    const rows = [];
+    const rowOf = (kind, name, type) => {
+      let i = rows.findIndex((r) => r.kind === kind && r.name === name);
+      if (i < 0) {
+        const p = H.parseOutName(name);
+        const sp = kind === 'out' && specs ? specs.get(p.base) : null;
+        i =
+          rows.push({
+            kind,
+            name,
+            type,
+            base: p.base,
+            set: p.set,
+            refc: p.ref,
+            gen: !!sp,
+            label: sp ? sp.label : null,
+            tol: kind === 'out' ? tolFor(specs, name, type) : null,
+          }) - 1;
+      }
+      return i;
+    };
+    (ref.outputs || []).forEach((o) => rowOf('out', o.name, o.type));
+    (ref.files || []).forEach((f) => rowOf('file', f.name, 'text'));
+    const cmpBuild = (b, r) => {
+      const cells = [];
+      for (const p of R.pairOutputs(r.outputs || [], b.outputs || [])) {
+        const nm = p.r ? p.r.name : p.o.name;
+        const c = classify(p, tolFor(specs, nm, (p.r || p.o).type));
+        cells.push(Object.assign(c, { how: p.how, name: p.o ? p.o.name : nm, refName: p.r && p.r.name, kind: 'out' }));
+      }
+      const rf = r.files || [],
+        bf = b.files || [];
+      for (const f of rf) {
+        const g = bf.find((x) => x.name === f.name);
+        cells.push(
+          g
+            ? Object.assign(R.compareText(f.text, g.text, R.OUT_TOL), { name: f.name, refName: f.name, kind: 'file' })
+            : { cls: 'shape', why: 'program nie utworzył tego pliku', name: f.name, refName: f.name, kind: 'file' },
+        );
+      }
+      for (const g of bf)
+        if (!rf.some((x) => x.name === g.name))
+          cells.push({ cls: 'skip', why: 'pliku nie ma w referencji', name: g.name, kind: 'file' });
+      return cells;
+    };
+    const cells = new Map();
+    for (const b of builds) {
+      const list = b.key === ref.key ? null : cmpBuild(b, ref);
+      const row = new Map();
+      if (list)
+        for (const c of list) {
+          const i = rowOf(c.kind, c.refName || c.name, c.type || c.refType || 'text');
+          row.set(i, c);
+        }
+      else rows.forEach((r, i) => row.set(i, { cls: 'same', ref: true, kind: r.kind, name: r.name }));
+      const cs = [...row.values()];
+      cells.set(b.key, { row, cls: cs.length ? worst(cs.map((c) => c.cls)) : 'same', none: !cs.length });
+    }
+    // warianty: konfiguracje między sobą (względem buildu wariantu z konfiguracją referencji) i względem referencji
+    const refCfg = ref.key.split('|')[1];
+    const variants = [];
+    for (const vid of [...new Set(builds.map((b) => b.variant))]) {
+      const own = builds.filter((b) => b.variant === vid);
+      const vref = own.find((b) => b.key.split('|')[1] === refCfg) || own[0];
+      const inner = own
+        .filter((b) => b !== vref)
+        .map((b) => {
+          const cs = cmpBuild(b, vref);
+          return { key: b.key, cls: cs.length ? worst(cs.map((c) => c.cls)) : 'same' };
+        });
+      variants.push({
+        id: vid,
+        ref: vref.key,
+        n: own.length,
+        inner: inner.length ? worst(inner.map((x) => x.cls)) : 'same',
+        innerBad: inner.filter((x) => OC[x.cls].level > 0).map((x) => x.key),
+        vsRef: cells.get(vref.key).cls,
+      });
+    }
+    const count = {};
+    for (const [, c] of cells) count[c.cls] = (count[c.cls] || 0) + 1;
+    return { ref: ref.key, rows, cells, variants, count, empty: !rows.length, checks: extraChecks(builds, specs) };
+  }
+
+  /**
+   * Sprawdzenia w obrębie jednego buildu: oczekiwane wartości (zestaw 1) i zgodność z funkcją referencyjną w C
+   * (te same dane, każdy zestaw). rows: [{kind: 'expect'|'refc', base, set, label}], cells: key → Map(wiersz → wynik).
+   */
+  function extraChecks(builds, specs) {
+    const rows = [];
+    const rowOf = (kind, base, set) => {
+      let i = rows.findIndex((r) => r.kind === kind && r.base === base && r.set === set);
+      if (i < 0) {
+        const sp = specs && specs.get(base);
+        i =
+          rows.push({
+            kind,
+            base,
+            set,
+            label: sp ? sp.label : base,
+            func: sp ? sp.func : '',
+            ref: sp && sp.ref,
+            order: kind === 'expect' ? -1 : set,
+          }) - 1;
+      }
+      return i;
+    };
+    const cells = new Map();
+    for (const b of builds) {
+      const row = new Map();
+      const outs = b.outputs || [];
+      for (const [base, s] of specs || []) {
+        if (!s.expect) continue;
+        const i = rowOf('expect', base, 0);
+        const o = outs.find((x) => x.name === base);
+        if (!o) {
+          row.set(i, { cls: 'shape', why: 'build nie wysłał tego wyjścia' });
+          continue;
+        }
+        const vals =
+          s.expect.length === 1 && o.values.length > 1 ? new Array(o.values.length).fill(s.expect[0]) : s.expect;
+        row.set(i, classify({ o, r: { name: base, type: o.type, values: vals } }, s.tol));
+      }
+      for (const o of outs) {
+        const p = H.parseOutName(o.name);
+        if (!p.ref) continue;
+        const i = rowOf('refc', p.base, p.set);
+        const mine = outs.find((x) => x.name === H.outName(p.base, p.set, false));
+        row.set(
+          i,
+          mine
+            ? classify({ o: mine, r: o }, tolFor(specs, o.name, o.type))
+            : { cls: 'shape', why: 'brak wyjścia mierzonej funkcji' },
+        );
+      }
+      cells.set(b.key, row);
+    }
+    return { rows, cells };
+  }
+
+  CL.Outputs = Object.assign(CL.Outputs || {}, {
+    OC,
+    RANK,
+    worst,
+    num,
+    tolText,
+    MEASURE,
+    TOL_HELP,
+    ulpDist,
+    compareVals,
+    classify,
+    consistency,
+    extraChecks,
+  });
+  if (!CL.Views || !CL.ViewsHelpers) return; // testy: tylko porównanie
+
+  // ================================================================== widok
   const U = CL.U,
     S = CL.S,
-    R = CL.Runner,
-    H = CL.Harness,
     Ch = CL.Charts,
     A = CL.App,
     V = CL.Views;
   const { M, esc } = CL.ViewsHelpers;
   const SER = Ch.SERIES;
-  const OC = R.OUT_CLASS;
 
-  // ------------------------------------------------------------------ obliczenia (z pamięcią podręczną)
   let cache = { sig: null, val: null };
-  function tol() {
-    return S.outTol > 0 ? S.outTol : R.OUT_TOL;
-  }
   function okKeys() {
     return S.results ? S.results.order.filter((k) => M(k) && M(k).ok) : [];
+  }
+  /** Tolerancje i oczekiwane wartości wyjść z bieżącej konfiguracji „Co mierzymy”. */
+  function specs() {
+    let consts = {};
+    try {
+      const v = S.variants[0];
+      if (v) consts = H.constsOf(H.typeEnv(v.files));
+    } catch (e) {
+      /* bez stałych */
+    }
+    return H.outputSpecs(S.bench, consts);
   }
   /** Spójność wyjść bieżących wyników względem S.ref (null bez wyników). */
   function summary() {
     if (!S.results) return null;
     const keys = okKeys();
     if (!keys.length) return null;
-    const sig = S.results.stamp + '|' + S.ref + '|' + tol() + '|' + keys.length;
+    const sp = specs();
+    const sig = S.results.stamp + '|' + S.ref + '|' + keys.length + '|' + JSON.stringify([...sp]);
     if (cache.sig === sig) return cache.val;
     const builds = keys.map((k) => {
       const m = M(k);
       return { key: k, variant: m.v.id, outputs: m.run.outputs || [], files: m.run.files || [] };
     });
-    const val = R.outputConsistency(builds, keys.includes(S.ref) ? S.ref : keys[0], tol());
+    const val = consistency(builds, keys.includes(S.ref) ? S.ref : keys[0], sp);
     cache = { sig, val };
     return val;
   }
   const level = (cls) => OC[cls].level;
   const badKeys = (c, lv) => [...c.cells].filter(([, x]) => level(x.cls) >= lv).map(([k]) => k);
-  const fmtUlp = (u) => (u < 10 ? U.fmt(u, 1) : U.fmt(u));
 
+  /** Oczekiwane wartości i funkcja referencyjna: najgorszy wynik. */
+  function extraBad(c) {
+    let lv = 0,
+      what = null;
+    for (const [, row] of c.checks.cells)
+      for (const [i, x] of row) {
+        const l = level(x.cls);
+        if (l > lv) {
+          lv = l;
+          what = c.checks.rows[i];
+        }
+      }
+    if (!lv) return { level: 0 };
+    return {
+      level: lv,
+      text:
+        what.kind === 'expect'
+          ? `${what.func} → ${what.label}: wynik różni się od oczekiwanej wartości`
+          : `${what.func} → ${what.label}: wynik różni się od funkcji referencyjnej ${what.ref || ''}`.trim(),
+      note: what.kind === 'expect' ? 'inny niż oczekiwany' : 'inny niż funkcja referencyjna',
+    };
+  }
   /** Jedno zdanie o zgodności (nagłówek, KPI, Kod). */
   function headline(c, n) {
     if (!c) return { text: 'Brak udanych buildów', level: 2 };
@@ -48,10 +393,11 @@
         text: 'Program nie zwraca żadnych wyjść do porównania',
         level: 1,
         short: 'brak',
-        note: 'funkcja nic nie zwraca',
+        note: 'nic nie jest obserwowane',
       };
     const err = badKeys(c, 2),
       warn = badKeys(c, 1).filter((k) => !err.includes(k));
+    const xb = extraBad(c);
     if (err.length)
       return {
         text: `${err.length} z ${n} buildów daje inne wyniki niż referencja ${M(c.ref).label}`,
@@ -59,13 +405,15 @@
         short: `${err.length}/${n}`,
         note: 'buildów z innym wynikiem',
       };
+    if (xb.level === 2) return { text: xb.text, level: 2, short: 'błąd', note: xb.note };
     if (warn.length)
       return {
-        text: `${warn.length} z ${n} buildów: float różni się bardziej niż zaokrąglenia`,
+        text: `${warn.length} z ${n} buildów: float różni się bardziej, niż pozwala tolerancja`,
         level: 1,
         short: `${warn.length}/${n}`,
         note: 'float poza tolerancją',
       };
+    if (xb.level === 1) return { text: xb.text, level: 1, short: 'sprawdź', note: xb.note };
     if (!c.count.round)
       return {
         text: `Wszystkie ${n} buildy dają identyczne wyjścia, bit w bit`,
@@ -74,10 +422,10 @@
         note: 'bit w bit',
       };
     return {
-      text: `Wyjścia zgodne we wszystkich ${n} buildach: liczby całkowite identyczne, float różni się tylko zaokrągleniami`,
+      text: `Wyjścia zgodne we wszystkich ${n} buildach: różnice float mieszczą się w tolerancji`,
       level: 0,
       short: 'zgodne',
-      note: `float ≤ ${fmtUlp(c.maxUlp)} ULP`,
+      note: 'w tolerancji',
     };
   }
 
@@ -94,7 +442,40 @@
     if (!c || c.empty) return '';
     const h = headline(c, okKeys().length);
     if (!h.level) return '';
-    return `<div class="callout ${h.level === 2 ? 'bad' : 'warn'}" role="${h.level === 2 ? 'alert' : 'status'}"><b>${esc(h.text)}.</b> ${h.level === 2 ? 'Czas takiego buildu nic nie znaczy, dopóki wynik jest inny.' : 'Sprawdź, czy to zamierzone (np. przybliżenie zamiast dokładnej funkcji).'} <button class="lnk" data-go="wyjscia">Szczegóły w zakładce Wyjścia →</button></div>`;
+    return `<div class="callout ${h.level === 2 ? 'bad' : 'warn'}" role="${h.level === 2 ? 'alert' : 'status'}"><b>${esc(h.text)}.</b> ${h.level === 2 ? 'Czas takiego buildu nic nie znaczy, dopóki wynik jest inny.' : 'Sprawdź, czy to zamierzone (np. przybliżenie zamiast dokładnej funkcji), albo zmień tolerancję wyjścia.'} <button class="lnk" data-go="wyjscia">Szczegóły w zakładce Wyjścia →</button></div>`;
+  }
+
+  /** Nazwa wiersza: „y · zestaw 2 · ref C” dla wygenerowanych wyjść, inaczej nazwa z programu. */
+  function rowLabel(r) {
+    if (r.kind === 'file') return r.name === 'stdout' || r.name === 'stderr' ? r.name + ' (printf)' : '📄 ' + r.name;
+    if (!r.gen) return r.name;
+    return r.base + (r.set ? ` · zestaw ${r.set + 1}` : '') + (r.refc ? ' · ref C' : '');
+  }
+  /** Błąd najgorszego elementu w mierze kryterium: „element 12: |Δ| / max|ref| = 3.2e-6 (próg 1e-5)”. */
+  function errText(x) {
+    if (!x || x.err == null || x.exact) return '';
+    const t = x.tol || { kind: 'exact' };
+    const el = x.n > 1 && x.worst >= 0 ? `element ${x.worst}: ` : '';
+    return `${el}${MEASURE[t.kind]} = ${num(x.err)}${t.kind === 'exact' ? '' : ` (próg ${num(t.value)})`}`;
+  }
+  function cellTip(x, r) {
+    if (!x) return 'tego wyjścia nie ma w buildzie';
+    if (x.ref) return 'referencja';
+    let t = OC[x.cls].label;
+    if (x.why) t += ': ' + x.why;
+    if (x.kind === 'out' && r && r.tol) t += `<br>kryterium: ${tolText(r.tol)}`;
+    if (x.kind === 'out' && x.diff)
+      t += `<br>${U.fmt(x.diff)} z ${U.fmt(x.n)} elementów różnych${x.err != null ? '<br>najgorszy ' + errText(x) : ''}`;
+    if (x.kind === 'file' && x.cls !== 'same') t += `<br>pierwsza różnica w linii ${x.line}`;
+    if (x.how === 'arg') t += '<br>dopasowane po nazwie parametru';
+    if (x.how === 'pos') t += '<br>dopasowane po kolejności';
+    return t;
+  }
+  /** Symbol komórki: =, ≈ (w tolerancji), ≉, ≠, ✗, ref. */
+  const sym = (x) => (x.ref ? 'ref' : OC[x.cls].sym);
+  function cellCls(x) {
+    const lv = x.ref ? 0 : level(x.cls);
+    return x.ref ? 'na refc' : lv === 2 ? 'fail' : lv === 1 ? 'warn' : x.cls === 'skip' ? 'na' : 'pass';
   }
 
   // ------------------------------------------------------------------ widok
@@ -113,23 +494,18 @@
       .map((v, i) => ({ v, i, ks: keys.filter((k) => k.startsWith(v.id + '|')) }))
       .filter((g) => g.ks.length);
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>${esc(h.text)}</h1><p class="lede">Każdy build i każdy wariant powinien liczyć to samo. CortexLab porównuje wyjścia zawsze, także bez testów: <b>liczby całkowite muszą się zgadzać bit w bit</b>, a float może różnić się o zaokrąglenia (VFMA zamiast VMUL + VADD, inna kolejność dodawania, soft-float zamiast FPU). Wyjścia to wynik i bufory „wyjście” mierzonej funkcji, <code>CL_OUTPUT</code> z własnego harnessu oraz tekst z <code>printf</code> i pliki z <code>fopen</code>.</p></div>
-      <div class="row"><label class="fld">Referencja <select id="oRef">${keys.map((k) => `<option value="${esc(k)}"${k === c.ref ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label>
-      <label class="fld sm" data-tip="Różnica float do tylu kroków ULP przy największej wartości wyjścia liczy się jako zwykłe zaokrąglenie. Domyślnie ${R.OUT_TOL}.">Tolerancja float (ULP) <input id="oTol" type="number" min="0" max="100000" value="${tol()}"></label></div></div>
+    <div class="head2"><div><h1>${esc(h.text)}</h1><p class="lede">Każdy build i każdy wariant powinien liczyć to samo. CortexLab porównuje wyjścia z buildem referencyjnym zawsze, także bez testów: liczby całkowite domyślnie <b>dokładnie</b>, a float z <b>tolerancją ustawioną osobno dla każdego wyjścia</b> (domyślnie względna 1e-5: VFMA zamiast VMUL + VADD, inna kolejność dodawania czy soft-float mieszczą się w niej). Wyjścia to wynik i obserwowane bufory mierzonej funkcji w każdym zestawie danych, <code>CL_OUTPUT</code> z własnego harnessu oraz tekst z <code>printf</code> i pliki z <code>fopen</code>.</p></div>
+      <div class="row"><label class="fld" data-tip="Build, z którym porównujemy wszystkie pozostałe. Domyślnie pierwszy wariant bez optymalizacji (-O0).">Referencja <select id="oRef">${keys.map((k) => `<option value="${esc(k)}"${k === c.ref ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div></div>
     ${c.empty ? emptyHelp() : ''}
     ${!c.empty && h.level ? causesHtml(c) : ''}
     ${!c.empty ? variantsPanel(c, groups) : ''}
     ${!c.empty ? matrixPanel(c, groups) : ''}
+    ${c.checks.rows.length ? checksPanel(c, groups) : ''}
     <div class="panel" id="oprev">${previewHtml(c)}</div>
     ${sourcesPanel(refM)}
   </section>`;
     U.$('#oRef', el).onchange = (e) => {
       S.ref = e.target.value;
-      A.render();
-    };
-    U.$('#oTol', el).onchange = (e) => {
-      S.outTol = Math.max(0, +e.target.value || 0) || R.OUT_TOL;
-      CL.ViewsHelpers.save();
       A.render();
     };
     U.$$('[data-ocell]', el).forEach(
@@ -143,8 +519,8 @@
   };
 
   function emptyHelp() {
-    return `<div class="callout warn"><b>Żaden build nie wysłał wyjść.</b> Tak jest, gdy mierzona funkcja nic nie zwraca i nie ma bufora oznaczonego jako „wyjście”, albo gdy własny harness nie woła <code>CL_OUTPUT</code>. Co zrobić:
-    <ol><li>W zakładce <button class="lnk" data-go="kod">Kod</button>, w panelu „Co mierzymy”, ustaw kierunek bufora wynikowego na <b>wyjście</b> albo <b>we/wy</b>.</li>
+    return `<div class="callout warn"><b>Żaden build nie wysłał wyjść.</b> Tak jest, gdy mierzona funkcja nic nie zwraca i żaden bufor nie jest obserwowany, albo gdy własny harness nie woła <code>CL_OUTPUT</code>. Co zrobić:
+    <ol><li>W zakładce <button class="lnk" data-go="kod">Kod</button>, w panelu „Co mierzymy”, zaznacz <b>obserwuj</b> przy buforze z wynikiem.</li>
     <li>W ręcznym harnessie dodaj np. <code>CL_OUTPUT_F32("wynik", y, n);</code> po <code>CL_BENCH_END</code>.</li>
     <li>Albo wypisz wyniki: <code>printf("%d\\n", x);</code> lub zapisz plik przez <code>fopen("wyniki.csv", "w")</code>. Tekst i pliki też są porównywane.</li></ol></div>`;
   }
@@ -155,7 +531,7 @@
     const items = [];
     if (kinds.has('int') || kinds.has('text'))
       items.push(
-        '<b>Liczby całkowite różnią się</b> tylko wtedy, gdy kod zależy od czegoś, czego standard C nie ustala: przepełnienie <code>int</code> ze znakiem, przesunięcie o ≥ 32 bity albo o liczbę ujemną, odczyt poza tablicą, niezainicjalizowana zmienna, aliasing przez wskaźniki różnych typów. Druga częsta przyczyna to zmienna zmieniana „z zewnątrz” (przerwanie, DMA) bez <code>volatile</code>: przy -O2 i <code>-flto</code> kompilator uznaje ją za stałą (przykład „Pułapka -flto”).',
+        '<b>Liczby całkowite różnią się</b> tylko wtedy, gdy kod zależy od czegoś, czego standard C nie ustala: przepełnienie <code>int</code> ze znakiem (zestaw „wartości skrajne” łatwo je wywołuje), przesunięcie o ≥ 32 bity albo o liczbę ujemną, odczyt poza tablicą, niezainicjalizowana zmienna, aliasing przez wskaźniki różnych typów. Druga częsta przyczyna to zmienna zmieniana „z zewnątrz” (przerwanie, DMA) bez <code>volatile</code>: przy -O2 i <code>-flto</code> kompilator uznaje ją za stałą (przykład „Pułapka -flto”).',
       );
     if (kinds.has('shape'))
       items.push(
@@ -163,15 +539,12 @@
       );
     if (kinds.has('float'))
       items.push(
-        '<b>Float różni się bardziej niż zaokrąglenia</b>: inny algorytm (np. <code>arm_sin_f32</code> z tablicy zamiast <code>sinf</code>, q15 zamiast float), <code>-Ofast</code>/<code>-ffast-math</code> (odwrotność zamiast dzielenia, zerowanie liczb subnormalnych) albo float zamiast double. Jeśli to zamierzone, podnieś tolerancję.',
+        '<b>Float różni się bardziej, niż pozwala tolerancja</b>: inny algorytm (np. <code>arm_sin_f32</code> z tablicy zamiast <code>sinf</code>, q15 zamiast float), <code>-Ofast</code>/<code>-ffast-math</code> (odwrotność zamiast dzielenia, zerowanie liczb subnormalnych) albo float zamiast double. Jeśli to zamierzone, zwiększ tolerancję tego wyjścia (podgląd niżej albo „Co mierzymy”).',
       );
     const lv = Math.max(...[...kinds].map(level));
     return `<div class="callout ${lv === 2 ? 'bad' : 'warn'}"><b>Skąd mogą się brać różnice</b><ol>${items.map((x) => `<li>${x}</li>`).join('')}</ol></div>`;
   }
 
-  function clsName(cls) {
-    return OC[cls].label;
-  }
   function variantsPanel(c, groups) {
     const ref = M(c.ref);
     return `<div class="panel"><h2>Warianty</h2><p class="sub">Najpierw konfiguracje jednego wariantu między sobą (ten sam kod, inne flagi i rdzenie), potem wariant względem referencji (inny kod, ten sam wynik?).</p>
@@ -184,57 +557,52 @@
   }
   function statusHtml(cls) {
     const lv = level(cls);
-    return `<span class="ost l${lv}"><b aria-hidden="true">${OC[cls].sym}</b> ${esc(clsName(cls))}</span>`;
+    return `<span class="ost l${lv}"><b aria-hidden="true">${OC[cls].sym}</b> ${esc(OC[cls].label)}</span>`;
   }
 
-  function rowLabel(r) {
-    return r.kind === 'file'
-      ? r.name === 'stdout' || r.name === 'stderr'
-        ? r.name + ' (printf)'
-        : '📄 ' + r.name
-      : r.name;
-  }
-  function cellTip(x) {
-    if (!x) return 'tego wyjścia nie ma w buildzie';
-    if (x.ref) return 'referencja';
-    let t = clsName(x.cls);
-    if (x.why) t += ': ' + x.why;
-    if (x.kind === 'out' && x.diff)
-      t += `<br>${U.fmt(x.diff)} z ${U.fmt(x.n)} elementów różnych, pierwszy [${x.first}]${x.type === 'f32' || x.type === 'f64' ? `<br>${fmtUlp(x.scaleUlp)} ULP skali, |Δ| ${x.maxAbs.toExponential(2)}` : `, |Δ| do ${U.fmt(x.maxAbs)}`}`;
-    if (x.kind === 'file' && x.cls !== 'same') t += `<br>pierwsza różnica w linii ${x.line}`;
-    if (x.how === 'arg') t += '<br>dopasowane po nazwie parametru';
-    if (x.how === 'pos') t += '<br>dopasowane po kolejności';
-    return t;
-  }
   function matrixPanel(c, groups) {
     const sel = S.outSel || {};
     const cell = (k, i) => {
       const x = c.cells.get(k).row.get(i);
       if (!x) return '<td class="c na" data-tip="brak tego wyjścia">·</td>';
-      const lv = x.ref ? 0 : level(x.cls);
-      const sym = x.ref
-        ? 'ref'
-        : (x.cls === 'round' || x.cls === 'float') && x.scaleUlp && Number.isFinite(x.scaleUlp)
-          ? OC[x.cls].sym + fmtUlp(x.scaleUlp)
-          : OC[x.cls].sym;
-      const cls = x.ref ? 'na refc' : lv === 2 ? 'fail' : lv === 1 ? 'warn' : x.cls === 'skip' ? 'na' : 'pass';
-      return `<td class="c ${cls}${sel.key === k && sel.row === i ? ' on' : ''}" data-ocell="${esc(k)}" data-row="${i}" data-tip="${esc(cellTip(x))}">${sym}</td>`;
+      return `<td class="c ${cellCls(x)}${sel.key === k && sel.row === i ? ' on' : ''}" data-ocell="${esc(k)}" data-row="${i}" data-tip="${esc(cellTip(x, c.rows[i]))}">${sym(x)}</td>`;
     };
-    return `<div class="panel"><h2>Każde wyjście w każdym buildzie</h2><p class="sub">= identyczne bity · ≈n różnica float o n ULP skali wyjścia (zaokrąglenia) · ≉ float poza tolerancją · ≠ inne liczby całkowite lub tekst · ✗ brak wyjścia. Kliknij komórkę, żeby zobaczyć wartości.</p>
+    return `<div class="panel"><h2>Każde wyjście w każdym buildzie</h2><p class="sub">= identyczne bity · ≈ różnica w tolerancji wyjścia · ≉ float poza tolerancją · ≠ inne wartości lub tekst · ✗ brak wyjścia. Pod nazwą wyjścia jest jego kryterium. Kliknij komórkę, żeby zobaczyć wartości.</p>
     <div class="scroll"><table class="tmx"><thead><tr><th rowspan="2">wyjście</th>${groups.map((g) => `<th colspan="${g.ks.length}" class="vg" style="--c:${SER[g.i % 8]}">${esc(g.v.id)} · ${esc(g.v.name)}</th>`).join('')}</tr>
     <tr>${groups.map((g) => g.ks.map((k) => `<th class="cfg"><span>${esc(M(k).c.label)}</span></th>`).join('')).join('')}</tr></thead>
-    <tbody>${c.rows.map((r, i) => `<tr><th class="tn">${esc(rowLabel(r))}${r.type && r.kind === 'out' ? ` <small class="muted">${esc(r.type)}</small>` : ''}</th>${groups.map((g) => g.ks.map((k) => cell(k, i)).join('')).join('')}</tr>`).join('')}
+    <tbody>${c.rows.map((r, i) => `<tr><th class="tn">${esc(rowLabel(r))}${r.kind === 'out' ? `<small class="crit">${esc(r.type)} · ${esc(tolText(r.tol))}</small>` : ''}</th>${groups.map((g) => g.ks.map((k) => cell(k, i)).join('')).join('')}</tr>`).join('')}
     <tr class="outs"><th class="tn">cały build</th>${groups
       .map((g) =>
         g.ks
           .map((k) => {
             const x = c.cells.get(k);
             const lv = k === c.ref ? 0 : level(x.cls);
-            return `<td class="c ${k === c.ref ? 'na refc' : lv === 2 ? 'fail' : lv === 1 ? 'warn' : 'pass'}" data-tip="${esc(k === c.ref ? 'referencja' : clsName(x.cls))}">${k === c.ref ? 'ref' : OC[x.cls].sym}</td>`;
+            return `<td class="c ${k === c.ref ? 'na refc' : lv === 2 ? 'fail' : lv === 1 ? 'warn' : 'pass'}" data-tip="${esc(k === c.ref ? 'referencja' : OC[x.cls].label)}">${k === c.ref ? 'ref' : OC[x.cls].sym}</td>`;
           })
           .join(''),
       )
       .join('')}</tr></tbody></table></div></div>`;
+  }
+
+  /** Etykieta sprawdzenia w obrębie buildu. */
+  function checkLabel(r) {
+    return r.kind === 'expect'
+      ? `${r.label} = oczekiwana wartość`
+      : `${r.label}${r.set ? ` · zestaw ${r.set + 1}` : ''} = ${r.ref || 'funkcja referencyjna'}`;
+  }
+  function checkCell(c, k, i) {
+    const x = (c.checks.cells.get(k) || new Map()).get(i);
+    if (!x) return '<td class="c na">·</td>';
+    const tip = `${OC[x.cls].label}${x.why ? ': ' + x.why : ''}${x.tol ? '<br>kryterium: ' + tolText(x.tol) : ''}${x.diff ? '<br>najgorszy ' + errText(x) : ''}`;
+    return `<td class="c ${cellCls(x)}" data-tip="${esc(tip)}">${sym(x)}</td>`;
+  }
+  /** Oczekiwane wartości i funkcja referencyjna w C: wynik w każdym buildzie. */
+  function checksPanel(c, groups) {
+    const rows = c.checks.rows.map((r, i) => ({ r, i })).sort((a, b) => a.r.order - b.r.order);
+    return `<div class="panel"><h2>Oczekiwane wartości i funkcja referencyjna</h2><p class="sub">Sprawdzane w każdym buildzie osobno: wynik zestawu 1 z wartością wpisaną w „Co mierzymy” i wyniki każdego zestawu z funkcją referencyjną w C, liczoną na tych samych danych.</p>
+    <div class="scroll"><table class="tmx"><thead><tr><th rowspan="2">sprawdzenie</th>${groups.map((g) => `<th colspan="${g.ks.length}" class="vg" style="--c:${SER[g.i % 8]}">${esc(g.v.id)} · ${esc(g.v.name)}</th>`).join('')}</tr>
+    <tr>${groups.map((g) => g.ks.map((k) => `<th class="cfg"><span>${esc(M(k).c.label)}</span></th>`).join('')).join('')}</tr></thead>
+    <tbody>${rows.map(({ r, i }) => `<tr><th class="tn">${esc(checkLabel(r))}</th>${groups.map((g) => g.ks.map((k) => checkCell(c, k, i)).join('')).join('')}</tr>`).join('')}</tbody></table></div></div>`;
   }
 
   // ------------------------------------------------------------------ podgląd wartości
@@ -259,6 +627,34 @@
     const outs = m.run.outputs || [];
     return outs.find((o) => o.name === r.name) || outs.find((o) => o.name === refName) || null;
   }
+  /** Parametr albo wynik w „Co mierzymy”, do którego należy wygenerowane wyjście (zmiana tolerancji). */
+  function specTarget(base) {
+    for (const call of (S.bench && S.bench.calls) || [])
+      for (const o of H.observed(call))
+        if (o.name === base)
+          return {
+            o,
+            set: (t) => {
+              if (o.arg < 0) call.retTol = t;
+              else call.args[o.arg].tol = t;
+            },
+          };
+    return null;
+  }
+  function tolEditor(r) {
+    if (r.kind !== 'out' || !r.gen) return '';
+    const tg = specTarget(r.base);
+    if (!tg || tg.o.bytes)
+      return r.tol
+        ? `<p class="muted">Kryterium: ${esc(tolText(r.tol))} (bajty struktury porównujemy dokładnie).</p>`
+        : '';
+    const t = r.tol;
+    const kinds = H.TOL_KINDS.filter(([k]) => k !== 'ulp' || isF(tg.o.type));
+    return `<div class="row tolrow"><span class="muted">Kryterium dla <b>${esc(r.base)}</b> (każdy zestaw danych):</span>
+      <select id="oTolK" aria-label="Rodzaj tolerancji" data-tip="${esc(TOL_HELP[t.kind])}">${kinds.map(([k, l]) => `<option value="${k}"${k === t.kind ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>
+      ${t.kind !== 'exact' ? `<input id="oTolV" class="sm" value="${esc(String(t.value))}" aria-label="Próg">` : ''}
+      <span class="muted">to samo ustawienie co w „Co mierzymy”; zmiana nie wymaga kompilacji</span></div>`;
+  }
   function previewHtml(c) {
     if (c.empty) return '<h2>Podgląd wyjść</h2><p class="muted">Brak wyjść do pokazania.</p>' + logsHtml(M(S.sel));
     const sel = pickSel(c);
@@ -280,23 +676,38 @@
     let body;
     if (r.kind === 'file') body = fileHtml(base, cur, m, ref, sel.key === c.ref);
     else if (!cur && !base) body = '<p class="muted">Ten build nie wysłał tego wyjścia.</p>';
-    else body = valuesHtml(base, cur, m, ref, x, sel.key === c.ref);
+    else body = valuesHtml(base, cur, m, ref, sel.key === c.ref, r);
     return (
       head +
-      (x && !x.ref ? `<p>${statusHtml(x.cls)}${x.why ? ` <span class="muted">${esc(x.why)}</span>` : ''}</p>` : '') +
+      tolEditor(r) +
+      (x && !x.ref
+        ? `<p>${statusHtml(x.cls)}${x.why ? ` <span class="muted">${esc(x.why)}</span>` : ''}${x.diff && x.err != null ? ` <span class="muted">· najgorszy ${esc(errText(x))}</span>` : ''}</p>`
+        : '') +
       body +
       logsHtml(m)
     );
   }
-  function valuesHtml(base, cur, m, ref, x, isRef) {
+  function valuesHtml(base, cur, m, ref, isRef, r) {
     const a = base ? base.values : [],
       b = cur ? cur.values : [];
     const n = Math.max(a.length, b.length);
-    const fl = /^f/.test((cur || base).type);
+    const type = (cur || base).type;
+    const fl = /^f/.test(type);
+    const tol = (r && r.tol) || { kind: 'exact' };
     const show = (v) => (v == null ? '—' : fl ? fmtNum(v) : U.fmt(v));
+    const refMax = Math.max(0, ...a.filter(Number.isFinite).map(Math.abs));
+    // błąd elementu w tej samej mierze co próg kryterium
+    const errOf = (i) => {
+      if (a[i] === b[i] || (Number.isNaN(a[i]) && Number.isNaN(b[i]))) return 0;
+      const d = Math.abs(a[i] - b[i]);
+      if (tol.kind === 'rel') return refMax > 0 ? d / refMax : Infinity;
+      if (tol.kind === 'ulp') return ulpDist(b[i], a[i], type);
+      return Number.isNaN(d) ? Infinity : d;
+    };
+    const over = (e) => (tol.kind === 'exact' ? e > 0 : !(e <= tol.value));
     if (n === 1) {
       const d = b[0] - a[0];
-      return `<div class="kpis sm"><div class="kpi"><span>Referencja · ${esc(ref.label)}</span><b>${esc(show(a[0]))}</b></div>${isRef ? '' : `<div class="kpi"><span>${esc(m.label)}</span><b>${esc(show(b[0]))}</b></div><div class="kpi"><span>Różnica</span><b>${d === 0 ? '0' : Number.isFinite(d) ? esc(fl ? d.toExponential(3) : U.fmt(d)) : '—'}</b>${x && x.type === 'f32' && x.maxUlp ? `<small>${U.fmt(x.maxUlp)} ULP</small>` : ''}</div>`}</div>`;
+      return `<div class="kpis sm"><div class="kpi"><span>Referencja · ${esc(ref.label)}</span><b>${esc(show(a[0]))}</b></div>${isRef ? '' : `<div class="kpi"><span>${esc(m.label)}</span><b>${esc(show(b[0]))}</b></div><div class="kpi"><span>Różnica</span><b>${d === 0 ? '0' : Number.isFinite(d) ? esc(fl ? d.toExponential(3) : U.fmt(d)) : '—'}</b><small>${esc(MEASURE[tol.kind])} = ${esc(num(errOf(0)))} · kryterium ${esc(tolText(tol))}</small></div>`}</div><p class="note">Wynik skalarny to jeden element${tol.kind === 'rel' ? '; błąd względny = |Δ| / |referencja|' : ''}.</p>`;
     }
     const vi = CL.ViewsHelpers.vIndex ? CL.ViewsHelpers.vIndex(m.v.id) : 0;
     const diffIdx = [];
@@ -304,15 +715,21 @@
       if (a[i] !== b[i] && !(Number.isNaN(a[i]) && Number.isNaN(b[i]))) diffIdx.push(i);
     const lim = 200;
     const rows = [];
+    // różne elementy od największego błędu (w mierze kryterium): od razu widać, co decyduje o werdykcie
     const showIdx = isRef
       ? [...Array(Math.min(n, lim)).keys()]
       : diffIdx.length
-        ? diffIdx.slice(0, lim)
+        ? diffIdx
+            .map((i) => [i, errOf(i)])
+            .sort((p, q) => q[1] - p[1] || p[0] - q[0])
+            .slice(0, lim)
+            .map((p) => p[0])
         : [...Array(Math.min(n, lim)).keys()];
     for (const i of showIdx) {
       const d = b[i] - a[i];
+      const e = errOf(i);
       rows.push(
-        `<tr${!isRef && a[i] !== b[i] ? ' class="diffrow"' : ''}><td class="n">${i}</td><td class="n">${esc(show(a[i]))}</td>${isRef ? '' : `<td class="n">${esc(show(b[i]))}</td><td class="n">${a[i] === b[i] || !Number.isFinite(d) ? (a[i] === b[i] ? '0' : '—') : esc(fl ? d.toExponential(2) : U.fmt(d))}</td>${fl ? `<td class="n">${a[i] === b[i] ? '0' : U.fmt(ulpDist(a[i], b[i], cur.type))}</td>` : ''}`}</tr>`,
+        `<tr${!isRef && a[i] !== b[i] ? ` class="diffrow${over(e) ? ' over' : ''}"` : ''}><td class="n">${i}</td><td class="n">${esc(show(a[i]))}</td>${isRef ? '' : `<td class="n">${esc(show(b[i]))}</td><td class="n">${a[i] === b[i] || !Number.isFinite(d) ? (a[i] === b[i] ? '0' : '—') : esc(fl ? d.toExponential(2) : U.fmt(d))}</td><td class="n">${esc(num(e))}</td>`}</tr>`,
       );
     }
     return `<div class="grid2"><div><h3>Wartości</h3><div class="fig sm" id="oChart"></div>${
@@ -324,20 +741,9 @@
           ])
     }</div>
       ${isRef ? '' : `<div><h3>Różnica: build − referencja</h3><div class="fig sm" id="oDelta"></div></div>`}</div>
-      <h3 class="mt">${isRef ? `Pierwsze ${Math.min(n, lim)} z ${U.fmt(n)} wartości` : diffIdx.length ? `${diffIdx.length >= 2000 ? 'Ponad 2000' : U.fmt(diffIdx.length)} z ${U.fmt(n)} elementów różnych${diffIdx.length > lim ? ` (pokazuję pierwsze ${lim})` : ''}` : `Wszystkie ${U.fmt(n)} elementów identyczne (pierwsze ${Math.min(n, lim)})`}</h3>
-      <div class="scroll tall"><table class="tbl"><thead><tr><th class="n">#</th><th class="n">referencja</th>${isRef ? '' : `<th class="n">ten build</th><th class="n">Δ</th>${fl ? '<th class="n">ULP</th>' : ''}`}</tr></thead><tbody>${rows.join('')}</tbody></table></div>
-      ${fl && !isRef ? '<p class="note">ULP to odstęp między sąsiednimi liczbami float; rośnie razem z wartością. <b>ULP skali</b> (≈n w macierzy powyżej) to max |Δ| podzielone przez ten odstęp przy największej wartości wyjścia: 1–4 to zwykle inna kolejność działań albo VFMA zamiast VMUL + VADD, setki i więcej wskazują inny algorytm (np. przybliżenie z tablicy) albo błąd. Kolumna ULP liczy kroki dla każdej liczby osobno, więc przy wartościach bliskich zera bywa duża, choć różnica jest pomijalna.</p>' : ''}`;
-  }
-  function ulpDist(a, b, type) {
-    if (type === 'f32') {
-      const t = CL.Thumb.f32bits;
-      const ia = t(a) | 0,
-        ib = t(b) | 0;
-      const oa = ia < 0 ? -2147483648 - ia : ia,
-        ob = ib < 0 ? -2147483648 - ib : ib;
-      return Math.abs(oa - ob);
-    }
-    return Math.round(Math.abs(a - b) / R.ulpAt64(Math.max(Math.abs(a), Math.abs(b)))) || 0;
+      <h3 class="mt">${isRef ? `Pierwsze ${Math.min(n, lim)} z ${U.fmt(n)} elementów` : diffIdx.length ? `${diffIdx.length >= 2000 ? 'Ponad 2000' : U.fmt(diffIdx.length)} z ${U.fmt(n)} elementów różnych, od największego błędu${diffIdx.length > lim ? ` (pokazuję ${lim})` : ''}` : `Wszystkie ${U.fmt(n)} elementów identyczne (pierwsze ${Math.min(n, lim)})`}</h3>
+      <div class="scroll tall"><table class="tbl"><thead><tr><th class="n" data-tip="Numer elementu wyjścia: 0 = pierwszy element bufora, wynik skalarny ma tylko element 0. To nie jest numer pomiaru ani zestawu danych.">element</th><th class="n">referencja</th>${isRef ? '' : `<th class="n">ten build</th><th class="n">Δ</th><th class="n" data-tip="${esc('Błąd elementu w tej samej mierze co próg kryterium: ' + TOL_HELP[tol.kind])}">błąd: ${esc(MEASURE[tol.kind])}</th>`}</tr></thead><tbody>${rows.join('')}</tbody></table></div>
+      ${!isRef ? `<p class="note">Kryterium tego wyjścia: <b>${esc(tolText(tol))}</b>. Kolumna „błąd” liczy dokładnie tę miarę dla każdego elementu, więc pierwszy wiersz decyduje o werdykcie (wiersze ponad progiem są wyróżnione).${tol.kind === 'rel' ? ' Względna tolerancja odnosi się do największej wartości wyjścia, więc elementy bliskie zera nie dają sztucznie wielkich błędów.' : ''}</p>` : ''}`;
   }
   function fmtNum(v) {
     if (!Number.isFinite(v)) return String(v);
@@ -374,6 +780,22 @@
       row = c.rows[sel.row],
       m = M(sel.key),
       ref = M(c.ref);
+    const tk = U.$('#oTolK', el),
+      tv = U.$('#oTolV', el);
+    const tg = row && row.kind === 'out' && specTarget(row.base);
+    if (tk && tg) {
+      const setTol = () => {
+        const kind = tk.value;
+        let value = tv && kind === row.tol.kind ? Number(String(tv.value).replace(',', '.')) : NaN;
+        if (kind !== 'exact' && !(value >= 0))
+          value = kind === row.tol.kind ? row.tol.value : kind === 'ulp' ? 16 : kind === 'abs' ? 1e-6 : 1e-5;
+        tg.set(kind === 'exact' ? { kind } : { kind, value });
+        CL.ViewsHelpers.save();
+        A.render();
+      };
+      tk.onchange = setTol;
+      if (tv) tv.onchange = setTol;
+    }
     const x = c.cells.get(sel.key).row.get(sel.row);
     const cur = x && x.name ? findOut(m, Object.assign({}, row, { name: x.name }), row.name) : findOut(m, row);
     const base = findOut(ref, row);
@@ -387,7 +809,7 @@
         }
         const a = base ? base.values : [],
           b = cur ? cur.values : [];
-        const lines = ['indeks;referencja;build;roznica'];
+        const lines = ['element;referencja;build;roznica'];
         for (let i = 0; i < Math.max(a.length, b.length); i++)
           lines.push([i, a[i] ?? '', b[i] ?? '', a[i] != null && b[i] != null ? b[i] - a[i] : ''].join(';'));
         U.download((row.name + '_' + sel.key).replace(/[^\w.-]+/g, '_') + '.csv', lines.join('\n') + '\n', 'text/csv');
@@ -405,11 +827,17 @@
           { label: 'referencja', color: 'var(--faint)', values: a, dash: true },
           { label: m.label, color: SER[vi % 8], values: b },
         ];
-    Ch.line(U.$('#oChart', el), series, { yLabel: 'wartość', tipFmt: fmtTip, fmt: axisFmt(a.concat(b)) });
+    Ch.line(U.$('#oChart', el), series, {
+      yLabel: 'wartość',
+      xLabel: 'element wyjścia',
+      tipFmt: fmtTip,
+      fmt: axisFmt(a.concat(b)),
+    });
     if (!isRef) {
       const d = b.map((v, i) => v - a[i]);
       Ch.line(U.$('#oDelta', el), [{ label: 'Δ', color: SER[vi % 8], values: d }], {
         yLabel: 'Δ',
+        xLabel: 'element wyjścia',
         zero: true,
         tipFmt: (v) => (/^f/.test((cur || base).type) ? v.toExponential(3) : U.fmt(v)),
         fmt: axisFmt(d),
@@ -436,5 +864,19 @@
     <p class="note">W ręcznym harnessie możesz dodać własne: <code>CL_OUTPUT_F32/I32/Q15/F64("nazwa", wsk, n)</code>, <code>printf</code> (stdout) i <code>fopen("plik.csv", "w")</code> + <code>fprintf</code>. GCC z newlib-nano: przy <code>%f</code> CortexLab sam dodaje <code>-u _printf_float</code>. Ostatnia linia bez <code>\\n</code> pojawi się dopiero po <code>fflush(stdout)</code>. Buildy demo (clang bez newlib) nie mają <code>printf</code>.</p></div>`;
   }
 
-  CL.Outputs = { summary, headline, kpiHtml, alertHtml };
+  Object.assign(CL.Outputs, {
+    summary,
+    headline,
+    kpiHtml,
+    alertHtml,
+    rowLabel,
+    errText,
+    cellTip,
+    sym,
+    cellCls,
+    checkLabel,
+    checkCell,
+    specs,
+    okKeys,
+  });
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

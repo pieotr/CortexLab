@@ -143,7 +143,7 @@
       for (let i = 1; i <= lines; i++) {
         const note = this.notes[i],
           mk = this.marks[i];
-        g += `<div class="ln${mk ? ' ' + mk.cls : ''}"${mk && mk.tip ? ` data-tip="${U.esc(mk.tip)}"` : ''}>${note ? `<span class="nt" style="--w:${note.w || 0}">${U.esc(note.t)}</span>` : ''}<span class="no">${i}</span></div>`;
+        g += `<div class="ln${mk && mk.cls ? ' ' + mk.cls : ''}"${mk && mk.tip ? ` data-tip="${U.esc(mk.tip)}"` : ''}>${note ? `<span class="nt" style="--w:${note.w || 0}">${U.esc(note.t)}</span>` : ''}<span class="no">${i}</span></div>`;
       }
       this.gut.innerHTML = g;
       this.host.classList.toggle('has-notes', Object.keys(this.notes).length > 0);

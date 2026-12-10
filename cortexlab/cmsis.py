@@ -156,15 +156,30 @@ def _undefined_symbols(tc: dict, objs: list[str]) -> set[str]:
     raise RuntimeError("nm niedostępny")
 
 
+def lib_flags(tc: dict, cfg: dict) -> list[str]:
+    """Flags of the library objects: those of the user code (core, FPU, ``-O``, ``-flto``) plus ``-g``.
+
+    ``-g`` gives the library DWARF lines, so the pipeline view and the ELF tab can show which line of a CMSIS-DSP
+    source an instruction comes from (also after LTO). It does not change the generated code.
+    """
+    flags = cpu_flags(cfg, tc) + opt_flags(cfg, tc) + ["-g", "-ffunction-sections", "-fdata-sections"]
+    flags += compile_flags()
+    if tc["kind"] == "clang":
+        flags += ["-ffreestanding", "-I", str(CLANG_RUNTIME_DIR / "include")]
+    return flags
+
+
+def cache_key(tc: dict, flags: list[str]) -> str:
+    """Cache directory of the library objects: one per compiler and flag set."""
+    return hashlib.sha1("|".join([tc["path"], tc.get("version", "")] + flags).encode()).hexdigest()[:16]
+
+
 def objects(tc: dict, cfg: dict, user_objs: list[str], user_texts: list[str], log: list[str]) -> list[str]:
     """Compile (with cache) the CMSIS-DSP files needed by ``user_objs`` and return their objects."""
     ix = index()
     sym_to_file, deps = ix["sym"], ix["deps"]
-    flags = cpu_flags(cfg, tc) + opt_flags(cfg, tc) + ["-ffunction-sections", "-fdata-sections"] + compile_flags()
-    if tc["kind"] == "clang":
-        flags += ["-ffreestanding", "-I", str(CLANG_RUNTIME_DIR / "include")]
-    key = hashlib.sha1("|".join([tc["path"], tc.get("version", "")] + flags).encode()).hexdigest()[:16]
-    cache = WORK_DIR / "cmsis_obj" / key
+    flags = lib_flags(tc, cfg)
+    cache = WORK_DIR / "cmsis_obj" / cache_key(tc, flags)
     cache.mkdir(parents=True, exist_ok=True)
 
     def obj_for(rel: str) -> str:
@@ -174,7 +189,17 @@ def objects(tc: dict, cfg: dict, user_objs: list[str], user_texts: list[str], lo
             code, out, _ = run([tc["path"]] + flags + ["-c", str(CMSIS_DSP_DIR / rel), "-o", str(tmp)])
             if code != 0:
                 raise RuntimeError(f"Błąd kompilacji CMSIS-DSP ({rel}):\n{out[-3000:]}")
-            tmp.replace(obj)
+            # never replace an object another build may be linking right now: GCC LTO objects differ between
+            # compilations, and swapping one under a running link gives "lto1: resolution sub id … not in object file"
+            try:
+                os.link(tmp, obj)
+            except FileExistsError:
+                pass
+            except OSError:  # file system without hard links
+                if not obj.exists():
+                    tmp.replace(obj)
+            finally:
+                tmp.unlink(missing_ok=True)
         return str(obj)
 
     try:

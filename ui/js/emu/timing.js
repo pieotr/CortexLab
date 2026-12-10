@@ -31,6 +31,9 @@
     arch: 'v7em',
     branchP: 2,
     blP: 2,
+    bxP: 2,
+    popPcP: 3,
+    alignP: 0,
     itFold: true,
     aluLat: 1,
     mulCycles: 1,
@@ -46,6 +49,14 @@
     stImmCycles: 1,
     stRegCycles: 2,
     ldrdCycles: 3,
+    // TRM M3 3.3.2 / M4 3.3.3 "Load/store timings": LDR PC = 2 + 3 (pipeline reload), TBB/TBH = 2 + 1 (add) + 3
+    ldPcP: 3,
+    tbCycles: 3,
+    // MRS/MSR (TRM: 1 or 2), DMB/DSB 1+B (B >= 0), ISB 1+B with B = P; WFI/WFE 1+W
+    sysCycles: 1,
+    barrierCycles: 1,
+    wfiCycles: 1,
+    ioPort: false,
     aguPenalty: 1,
     ldAguPenalty: 0,
     shiftLat: 0,
@@ -63,7 +74,13 @@
     fpMacAccLat: 3,
     fpDivOcc: 14,
     fpDivLat: 15,
-    fpXferCycles: 1,
+    // ACTLR.DISOOFP = 0 after reset: FP instructions complete out of order with respect to integer instructions, so
+    // integer work continues while VDIV/VSQRT/VFMA/VMLA keep the FPU busy (TRM M4 tab. 4-2, 7.2.3; GCC
+    // cortex-m4-fpu.md). 0 = DISOOFP set: an instruction after them waits until the FPU is free.
+    fpOoo: 1,
+    // TRM M4 tab. 7-1: VMOV one float to/from one core register 2, top/bottom half of a double 1, two registers 2
+    fpXferCycles: 2,
+    fpXferHalfCycles: 1,
     fpXfer2Cycles: 2,
     fpLdCycles: 2,
     fpStCycles: 1,
@@ -81,6 +98,15 @@
     bpMispredict: 0,
     bpFirst: 0,
   };
+  // Taken branches on M3/M4 (and M33 by assumption) cost 1+P, P = 1…3 "depending on the alignment and width of the
+  // target instruction, and whether the processor manages to speculate the address early" (TRM M3/M4 tab. 3-1).
+  // Branch forwarding (TRM M3 r2p0, 1.4–1.5): B, B<c>, CBZ, BL (PC + immediate) and BX LR present the target address in
+  // decode, a cycle before execute: P = 1 (measured by modm: SUBS + taken BPL = 3 cycles on M4 with code on the ICode
+  // bus, STM32F303/G476, and on M33; 4 with code fetched over the System bus, e.g. STM32F4 SRAM, not modelled).
+  // ALU branches (MOV/ADD PC, BX/BLX Rm) are not forwarded: P = 2. A target that is a 32-bit instruction at a
+  // halfword address needs a second fetch: +1 (alignP), P at most 3. Branches through a load (LDR PC, TBB, POP/LDM
+  // with PC) reload the pipeline in 3 cycles (TRM M3 3.3.2, M4 3.3.3: LDR PC = 2 + 3).
+  const V7BR = { branchP: 1, blP: 1, bxP: 2, popPcP: 3, alignP: 1 };
   function core(over) {
     const c = Object.assign({}, BASE, over);
     c.mem = Object.assign({}, MEM_DEF, over.mem || {});
@@ -99,11 +125,17 @@
       stages: 3,
       branchP: 2,
       blP: 3,
+      bxP: 2,
+      popPcP: 3,
+      alignP: 0,
       itFold: false,
       ldCycles: 2,
       ldPipelined: 2,
       stImmCycles: 2,
       stRegCycles: 2,
+      sysCycles: 4,
+      barrierCycles: 4,
+      wfiCycles: 2,
       aguPenalty: 0,
       hwDiv: false,
       hasFPU: false,
@@ -125,11 +157,19 @@
       stages: 2,
       branchP: 1,
       blP: 2,
+      bxP: 1,
+      popPcP: 2,
+      alignP: 0,
       itFold: false,
       ldCycles: 2,
       ldPipelined: 2,
       stImmCycles: 2,
       stRegCycles: 2,
+      sysCycles: 3,
+      barrierCycles: 3,
+      wfiCycles: 2,
+      // single-cycle I/O port (TRM tab. 3-1, note b); STM32G0/L0/C0/U0 map GPIO there at 0x5000_0000
+      ioPort: true,
       aguPenalty: 0,
       hwDiv: false,
       hasFPU: false,
@@ -142,6 +182,7 @@
       gcc: { cpu: 'cortex-m0plus', fpu: null },
     }),
     m3: core({
+      ...V7BR,
       id: 'm3',
       name: 'Cortex-M3',
       short: 'M3',
@@ -159,6 +200,7 @@
       gcc: { cpu: 'cortex-m3', fpu: null },
     }),
     m4: core({
+      ...V7BR,
       id: 'm4',
       name: 'Cortex-M4F (FPv4-SP)',
       short: 'M4F',
@@ -167,6 +209,7 @@
       gcc: { cpu: 'cortex-m4', fpu: 'fpv4-sp-d16' },
     }),
     m33: core({
+      ...V7BR,
       id: 'm33',
       name: 'Cortex-M33 (FPv5-SP)',
       short: 'M33',
@@ -308,20 +351,38 @@
       clockMHz: 'typ',
       branchP: 'trm',
       blP: 'trm',
+      bxP: 'trm',
+      popPcP: 'trm',
       ldCycles: 'trm',
       ldPipelined: 'trm',
       stImmCycles: 'trm',
       mulCycles: 'trm',
+      sysCycles: 'trm',
+      barrierCycles: 'trm',
+      wfiCycles: 'trm',
+      ioPort: 'trm',
       irqEntry: 'arm',
     };
+    // branchP: P = 1 for forwarded branches (TRM M3 1.5) confirmed by measurements (SUBS + BNE loop: 3 cycles);
+    // popPcP: POP/LDM with PC reloads like LDR PC (2 + 3, TRM 3.3.2), an assumption for POP; alignP: the TRM names
+    // the alignment of the target as a factor of P, the +1 for a 32-bit target at a halfword address is the model's;
+    // aguPenalty: TRM M4 3.3.3 "Any load or store that generates an address dependent on the result of a preceding
+    // data processing operation stalls the pipeline for an additional cycle"
     const v7 = {
       clockMHz: 'typ',
-      branchP: 'trm',
+      branchP: 'meas',
+      blP: 'trm',
+      bxP: 'trm',
       ldCycles: 'trm',
       ldPipelined: 'trm',
       stImmCycles: 'trm',
       stRegCycles: 'trm',
-      aguPenalty: 'gcc',
+      ldrdCycles: 'trm',
+      ldPcP: 'trm',
+      tbCycles: 'trm',
+      barrierCycles: 'trm',
+      wfiCycles: 'trm',
+      aguPenalty: 'trm',
       mlaCycles: 'trm',
       divMin: 'trm',
       divMax: 'trm',
@@ -338,15 +399,23 @@
       fpMacOcc: 'trm',
       fpMacLat: 'gcc',
       fpMacAccLat: 'gcc',
+      fpOoo: 'trm',
       fpDivOcc: 'trm',
       fpDivLat: 'gcc',
+      fpXferCycles: 'trm',
+      fpXferHalfCycles: 'trm',
+      fpXfer2Cycles: 'trm',
+      fpLdCycles: 'trm',
+      fpLdDCycles: 'trm',
+      fpStCycles: 'gcc',
     };
     return {
       m0: v6,
       m0p: v6,
       m3: v7,
       m4: Object.assign({}, v7, fp4),
-      m33: { clockMHz: 'typ', irqEntry: 'arm' },
+      // M33: only the taken-branch cost is measured (modm delay loop: SUBS + BPL = 3 cycles on H5/L5/U5)
+      m33: { clockMHz: 'typ', irqEntry: 'arm', branchP: 'meas' },
       m7: {
         clockMHz: 'typ',
         irqEntry: 'arm',
@@ -473,6 +542,14 @@
   const FPARITH = new Set(['fpadd', 'fpmul', 'fparith', 'fpmov', 'fpcvt', 'fpcmp', 'fpmac', 'fpdiv', 'fpflag']);
   const MULCLS = new Set(['mul', 'mac']);
 
+  // Cortex-M7: does the instruction use the shifter? A shifted register operand, a standalone shift, or a Thumb-2
+  // modified immediate that needs a rotation (imm12<11:10> != 00, e.g. #0x124; #2 or #0x00ab00ab do not):
+  // measurements show two of them never dual issue.
+  function m7Shift(ins) {
+    if (ins.shift) return true;
+    const r = ins.raw;
+    return ins.size === 4 && ((r >>> 16) & 0xfa00) === 0xf000 && (r & 0x8000) === 0 && (r & 0x04004000) !== 0;
+  }
   // Reguły parowania Cortex-M7 (dual-issue): dwie instrukcje z jednego cyklu nie mogą być zależne,
   // nie mogą obie dostępować do pamięci, obie mnożyć, obie liczyć FP, obie przesuwać; skok tylko jako druga.
   function pairOK(a, b) {
@@ -493,7 +570,7 @@
     if (MEMCLS.has(ca) && MEMCLS.has(cb)) return false;
     if (MULCLS.has(ca) && MULCLS.has(cb)) return false;
     if (FPARITH.has(ca) && FPARITH.has(cb)) return false;
-    if (a.shift && b.shift) return false;
+    if (m7Shift(a) && m7Shift(b)) return false;
     if (
       ca === 'loadm' ||
       ca === 'storem' ||
@@ -537,13 +614,22 @@
   // Instructions executed in the CX stage (latency 2): SIMD, saturating, PKH, SEL, extend-and-add, TT
   const M55_CX =
     /^((q|uq|sh|uh|s|u)(add|sub)(8|16)|(q|uq|sh|uh|s|u)(asx|sax)|qd?(add|sub)|usada?8|pkh(bt|tb)|sel|[su]xta(b|h|b16)|[su]xtb16|[su]sat16|tta?t?)$/;
-  const M55_SHIFT_MN = /^(lsl|lsr|asr|ror|rrx)/;
-  // Scalar instructions which may not overlap tick 1 of the preceding vector instruction (SOG 4.1)
+  // Data processing (register) instructions whose shifted operand costs latency 2 when the shift amount is non-zero
+  // (SOG tab. 3-3, notes 1 and 2). Standalone shifts, SXTB/UXTB with rotation, SSAT/USAT: latency 1.
+  const M55_DPREG = /^(add|adc|sub|sbc|rsb|and|orr|orn|eor|bic|mvn|cmp|cmn|tst|teq)s?$/;
+  // System instructions: not in the SOG list of scalar instructions that overlap a vector instruction
+  const M55_SYS = /^(mrs|msr|dmb|dsb|isb|cps|svc|wf[ei]|sev|clrex|bkpt|udf)/;
+  // Scalar instructions which may not overlap tick 1 of the preceding vector instruction (SOG 4.1): the SOG lists
+  // the ones that may (immediate branches, LOB, BF, integer arithmetic except DIV/CSEL/PC writes, loads and stores
+  // except load/store multiple, which in the SOG tables include LDRD/STRD); no instruction that checks the stack
+  // limit (SP write); no arithmetic after a vector load/store with base writeback; nothing after the vector
+  // instruction that carries an implicit LE (last instruction of a low-overhead loop).
   function m55NoOverlap(ins, v) {
     const cls = ins.cls;
     if (cls === 'div' || ins.csel || cls === 'loadm' || cls === 'storem' || cls === 'clrm' || cls === 'tb') return true;
+    if (cls === 'loadd' || cls === 'stored' || M55_SYS.test(ins.mn)) return true;
     if (ins.br && ins.br !== 'b' && ins.br !== 'bl' && ins.br !== 'cb') return true;
-    if (ins.wi.indexOf(13) >= 0) return true;
+    if (ins.wi.indexOf(13) >= 0 || v.le) return true;
     return !!(v.wbMem && cls === 'alu');
   }
   function laneBits(mn) {
@@ -566,7 +652,8 @@
       de = 1,
       busy = 0,
       accLat = 0,
-      t1 = false;
+      t1 = false,
+      alt = '';
     const ticks = (p, k) => Array(Math.max(1, k)).fill(p);
     switch (cls) {
       case 'vsys':
@@ -581,7 +668,8 @@
           pipes = ticks('LS', 64 / es);
           lat = st ? 1 : 64 / es + 1;
           de = Math.max(1, pipes.length - 1);
-          t1 = !st && es === 8;
+          // VLDRB gathers (encoding T1, any lane size) cannot read forwarded offsets (SOG tab. 3-20, note 1)
+          t1 = !st && /^MVE_VLDRB/.test(rec);
         } else if (/_qi/.test(rec)) {
           pipes = es === 64 ? ['LS', 'I', 'LS', 'I'] : ['LS', 'I'];
           lat = st || es === 64 || /_pre$/.test(rec) ? 2 : 1;
@@ -593,9 +681,11 @@
       }
       case 'vred':
         if (/^MVE_V(MAX|MIN)(NM)?A?V/.test(rec)) {
-          pipes = ticks(/NM/.test(rec) ? 'F' : 'I', 64 / es);
+          // integer VMAXV…: I pipe, SRF write in E3 (tab. 3-16, note 2); VMAXNMV…: F pipe, E2 (tab. 3-18, note 1)
+          const nm = /NM/.test(rec);
+          pipes = ticks(nm ? 'F' : 'I', 64 / es);
           lat = 64 / es + 1;
-          srf = 'E2';
+          srf = nm ? 'E2' : 'E3';
         } else if (/^MVE_VABAV/.test(rec)) {
           pipes = ['I', 'F', 'I', 'F'];
           lat = 5;
@@ -609,13 +699,19 @@
       case 'vcmp':
         pipes = ['F', 'F'];
         lat = fl ? P.mveFpCmpLat : P.mveCmpLat;
-        noOverI = fl;
+        // floating-point VPT: no forwarding path from F to I (tab. 3-18, note 2; VCMP has no such note)
+        noOverI = fl && /^MVE_VPT/.test(rec);
         break;
       case 'vmovr':
+        // lane -> general-purpose register: F pipe, SRF write in E2; register -> lane: I pipe, or F when I is busy
+        // (SOG tab. 3-17, notes 1 and 2)
         if (ins.wi.length) {
           pipes = ['F'];
           srf = 'E2';
-        } else pipes = ['I'];
+        } else {
+          pipes = ['I'];
+          alt = 'F';
+        }
         lat = 1;
         break;
       case 'lshift':
@@ -686,9 +782,12 @@
         if (/^MVE_V(MULL|QDMULL|QR?DML|QR?DMULH|R?MULH|MLA|MUL)/.test(rec)) {
           pipes = ['F', 'F'];
           lat = P.mveMulLat;
-        }
+        } else if (/^MVE_V[ID]W?DUP/.test(rec)) srf = 'E3'; // VIDUP… write Rn back in E3 (tab. 3-16, note 3)
     }
-    return (ins._m55 = { P, pipes, lat, srf, noOverI, de, busy, accLat, t1 });
+    // instructions which alternate two pipes (VABAV: I/F, VLDRW/VSTRW [Qm, #imm]: LS/I) keep their SOG throughput
+    // (1/2, 1/4) when repeated: no overlap with the previous instruction that uses the same two pipes
+    const mix = new Set(pipes).size > 1 ? [...new Set(pipes)].sort().join() : '';
+    return (ins._m55 = { P, pipes, lat, srf, noOverI, de, busy, accLat, t1, alt, mix });
   }
   // VPT/VPST mask: number of predicated instructions in the block
   function vptLen(m) {
@@ -729,6 +828,7 @@
       this.prevBlocks = false;
       this.prev16 = false;
       this.prevBranch = false;
+      this.brPen = 0;
       this.stats = new Map();
       this.reasonTotals = {};
       this.clsAcc = new Float64Array(256);
@@ -762,6 +862,7 @@
       this.slot = 2;
       this.busy = -1;
       this.lastIns = null;
+      this.dpFree = 0;
       // M55
       this.pf = { LS: 0, I: 0, F: 0, SY: 0 };
       this.ve = null;
@@ -771,6 +872,8 @@
       this.vptLeft = 0;
       this.divFree = 0;
       this.pairCand = null;
+      this.lob = -1;
+      this.lastVec = false;
     }
     now() {
       return this.p.dual ? Math.max(this.cyc + 1, this.busy + 1) : this.exFree;
@@ -856,6 +959,10 @@
       }
       return m.ws;
     }
+    /** Cortex-M0+ single-cycle I/O port (GPIO of STM32G0/L0/C0/U0 at 0x5000_0000). */
+    ioPortAddr(a) {
+      return a >= 0x50000000 && a < 0x60000000;
+    }
     unaligned(ins, c) {
       const a = c.ea,
         k = ins.mem;
@@ -875,12 +982,10 @@
         return pred === taken ? 0 : P.bpMispredict;
       }
       if (!taken) return 0;
-      if (ins.br === 'ret' || ins.br === 'bxr' || ins.br === 'ldrpc' || ins.cls === 'tb') {
-        // pośrednie: stos powrotów / brak predykcji celu
-        if (ins.br === 'ret' || (ins.br === 'bxr' && ins.ops === 'lr'))
-          return this.bpt.has(a) ? 1 : (this.bpt.set(a, 1), P.bpFirst + 1);
-        return P.bpMispredict;
-      }
+      // returns (BX LR, POP/LDM with PC): first +3, then +1; LDR PC and TBB/TBH: target never predicted.
+      // BX Rm / BLX Rm / MOV PC (br 'bx', 'blxr') fall through to the BTAC like direct branches.
+      if (ins.br === 'ret') return this.bpt.has(a) ? 1 : (this.bpt.set(a, 1), P.bpFirst + 1);
+      if (ins.br === 'ldrpc' || ins.cls === 'tb') return P.bpMispredict;
       if (this.bpt.has(a)) return 0;
       this.bpt.set(a, 3);
       return P.bpFirst;
@@ -899,6 +1004,7 @@
       this.prevLoad = false;
       this.prevBlocks = false;
       this.prevBranch = true;
+      this.brPen = 0;
       this.lastLine = -1;
       this.irqCycles += cycles;
       this.reasonTotals.irq = (this.reasonTotals.irq || 0) + cycles;
@@ -989,13 +1095,21 @@
         divOcc = 0;
       if (pass)
         switch (cls) {
-          case 'alu':
+          case 'alu': {
+            const mn = ins.mn.replace(/\.w$/, '');
             if (ins.wi.indexOf(13) >= 0) {
               lat = 2;
               occ = 2;
-            } else if (M55_CX.test(ins.mn.replace(/\.w$/, ''))) lat = P.cxLat;
-            else if (ins.shift && !M55_SHIFT_MN.test(ins.mn) && /, (lsl|lsr|asr|ror) #[1-9]|, rrx$/.test(ins.ops))
-              lat = 2;
+            } else if (M55_CX.test(mn)) lat = P.cxLat;
+            else if (ins.shift && M55_DPREG.test(mn) && /, (lsl|lsr|asr|ror) #[1-9]|, rrx$/.test(ins.ops)) lat = 2;
+            break;
+          }
+          case 'store':
+            // STREX/STLEX status result: latency 2 (SOG tab. 3-11)
+            if (ins.wi.length && !ins.wb) {
+              lat = P.ldLat;
+              wcls = 'load';
+            }
             break;
           case 'mul':
           case 'mac':
@@ -1024,7 +1138,8 @@
             occ = n;
             lat = n + 1;
             wcls = cls === 'loadm' ? 'load' : 'alu';
-            if (cls === 'loadm' && ins.br === 'ret' && taken) bpen = P.ldPcP;
+            // POP {…, PC}: the PC is loaded first (SOG 2.2, CX stage), so the refill overlaps the other transfers
+            if (cls === 'loadm' && ins.br === 'ret' && taken) bpen = Math.max(0, 1 + P.ldPcP - n);
             break;
           }
           case 'tb':
@@ -1039,11 +1154,14 @@
           case 'call': {
             const mn = ins.mn;
             if (mn === 'le' || mn === 'letp') {
-              // low-overhead loop: after the first iteration the loop end is handled in the fetch stage
+              // low-overhead loop: after the first iteration the loop end is handled in the fetch stage, which
+              // remembers one loop (LO_BRANCH_INFO); the last instruction of the body carries an implicit LE
               if (taken) {
-                if (this.bpt.has(a)) occ = 0;
-                else {
-                  this.bpt.set(a, 1);
+                if (this.lob === a) {
+                  occ = 0;
+                  if (this.lastVec && this.ve) this.ve.le = true;
+                } else {
+                  this.lob = a;
                   bpen = P.leFirst - 1;
                 }
               }
@@ -1110,6 +1228,7 @@
       if (extra) this.memCycles += extra;
       this.m55Finish(ins, before, start, stall, why, occ + extra, bpen, fpen, paired, false, occ + extra);
       this.prevBranch = taken;
+      this.lastVec = false;
     }
     // Does `b` (slot 1) depend on `a` (slot 0)?
     m55Dep(a, b, c) {
@@ -1122,27 +1241,49 @@
         cls = ins.cls,
         before = this.exFree;
       const E = m55Epu(ins, P);
-      const k = E.pipes.length;
       const fpen = this.fetchPenalty(ins);
-      let need = before + fpen,
-        why = fpen ? 'fetch' : '';
-      const v = this.ve;
-      if (v) {
-        // tick 0 of this instruction may overlap the last tick of the previous one if the pipes differ
-        const overlap = v.lastPipe !== E.pipes[0] && !(E.srf && E.srf === v.srf) && !(v.noOverI && E.pipes[0] === 'I');
-        const t = v.s + v.k - (overlap ? 1 : 0);
-        if (t > need) {
+      const v = this.ve,
+        base = before + fpen;
+      let pw = '';
+      // earliest start allowed by the pipes: tick 0 may overlap the last tick of the previous vector instruction
+      // if the pipes differ (SOG 4.1; MVE scalar shifts never overlap), and each tick needs its pipe free
+      const pipeReady = (pipes) => {
+        let t = base;
+        pw = '';
+        if (v) {
+          const overlap =
+            cls !== 'lshift' &&
+            v.lastPipe !== pipes[0] &&
+            !(E.mix && E.mix === v.mix) &&
+            !(E.srf && E.srf === v.srf) &&
+            !(v.noOverI && pipes[0] === 'I');
+          const tv = v.s + v.k - (overlap ? 1 : 0);
+          if (tv > t) {
+            t = tv;
+            pw = 'vpipe';
+          }
+        }
+        for (let i = 0; i < pipes.length; i++)
+          if (this.pf[pipes[i]] - i > t) {
+            t = this.pf[pipes[i]] - i;
+            pw = 'fpu-busy';
+          }
+        return t;
+      };
+      let pipes = E.pipes,
+        need = pipeReady(pipes),
+        why = pw || (fpen ? 'fetch' : '');
+      if (E.alt && need > base) {
+        // VMOV register -> lane: the F pipe when the I pipe is busy
+        const alt = [E.alt],
+          t = pipeReady(alt);
+        if (t < need) {
+          pipes = alt;
           need = t;
-          why = 'vpipe';
+          why = pw || (fpen ? 'fetch' : '');
         }
       }
-      for (let i = 0; i < k; i++) {
-        const t = this.pf[E.pipes[i]] - i;
-        if (t > need) {
-          need = t;
-          why = 'fpu-busy';
-        }
-      }
+      const k = pipes.length;
       if (pass) {
         const ri = ins.ri;
         for (let j = 0; j < ri.length; j++) {
@@ -1166,7 +1307,8 @@
           const s = rs[j];
           // store data does not wait for the full latency of its producer (SOG tab. 3-21)
           let t = j < dataN ? this.fs[s] : this.fr[s];
-          if (E.t1 && j >= 4) t += P.gatherFwd; // byte gathers cannot read forwarded offsets
+          // VLDRB gathers cannot read forwarded offsets: +4 on top of the producer's latency (none if never written)
+          if (E.t1 && j >= rs.length - 4 && t > 0) t += P.gatherFwd;
           if (t > need) {
             need = t;
             why = this.fw[s] || 'vec';
@@ -1219,17 +1361,19 @@
         if (ins.wfp) this.fpflagsReady = start + lat;
         if (cls === 'vcmp' || /^MVE_V(CTP|PNOT)|P0|VPR/.test(ins.rec || '')) this.vprReady = start + lat;
       }
-      for (let i = 0; i < k; i++) this.pf[E.pipes[i]] = Math.max(this.pf[E.pipes[i]], start + i + 1);
-      if (E.busy > 1) this.pf[E.pipes[0]] = Math.max(this.pf[E.pipes[0]], start + E.busy);
+      for (let i = 0; i < k; i++) this.pf[pipes[i]] = Math.max(this.pf[pipes[i]], start + i + 1);
+      if (E.busy > 1) this.pf[pipes[0]] = Math.max(this.pf[pipes[0]], start + E.busy);
       const kk = k + extra;
       this.ve = {
         s: start,
         k: kk,
         end: start + kk,
-        lastPipe: E.pipes[k - 1],
+        lastPipe: pipes[k - 1],
         srf: E.srf,
         noOverI: E.noOverI,
+        mix: E.mix,
         wbMem: !!(ins.wb && (cls === 'vld' || cls === 'vst')),
+        le: false,
       };
       if (ins.vptMk) this.vptLeft = vptLen(ins.vptMk);
       else if (ins.vpred && this.vptLeft > 0) this.vptLeft--;
@@ -1238,6 +1382,7 @@
       if (extra) this.memCycles += extra;
       this.m55Finish(ins, before, start, stall, why, kk, 0, fpen, false, true, this.exFree - start);
       this.prevBranch = false;
+      this.lastVec = true;
     }
     m55Finish(ins, before, start, stall, why, ex, bpen, fpen, paired, isFP, de) {
       this.lastStart = start;
@@ -1279,6 +1424,16 @@
         need += fpen;
         why = 'fetch';
       }
+      // first instruction after a taken branch: a 32-bit instruction at a halfword address needs a second fetch
+      // before it can be decoded (alignP; TRM: P = 1…3 depending on the alignment and width of the target)
+      if (this.brPen && ins.size === 4 && ins.addr & 2) {
+        const ap = Math.min(P.alignP || 0, 3 - this.brPen);
+        if (ap > 0) {
+          need += ap;
+          why = why || 'branch';
+        }
+      }
+      this.brPen = 0;
       const isFP = cls.charCodeAt(0) === 102 && cls.charCodeAt(1) === 112;
       const isMem = isMemIns(ins);
       if (!pass) {
@@ -1325,6 +1480,10 @@
           why = 'fpu-busy';
         }
       }
+      if (!isFP && !P.fpOoo && this.fpuFree > need) {
+        need = this.fpuFree;
+        why = 'fpu-busy';
+      }
       const start = need,
         stall = start - free - fpen;
       let ex = 1,
@@ -1334,9 +1493,33 @@
         bpen = 0,
         extra = 0;
       const taken = c.taken;
+      // LDR/STR pipelining (TRM M3 3.3.2, M4 3.3.3): a load, STR with register offset or STREX right after a load
+      // (or STREX) costs one cycle less, unless its address uses the destination of that load
+      const pipeOK =
+        P.ldPipelined < P.ldCycles &&
+        this.prevLoad &&
+        !this.prevBlocks &&
+        (this.prevLoadDst < 0 || ar.indexOf(this.prevLoadDst) < 0);
+      let strex = false;
       switch (cls) {
-        case 'alu':
+        case 'alu': {
+          // MRS/MSR and barriers (M0 4, M0+ 3; M3/M4: MRS/MSR 1, DMB/DSB 1+B, ISB 1+P)
+          const c0 = ins.mn.charCodeAt(0);
+          if (c0 === 109 || c0 === 100 || c0 === 105) {
+            const mn = ins.mn;
+            if (mn === 'mrs' || mn === 'msr') ex = P.sysCycles;
+            else if (mn === 'dmb' || mn === 'dsb') ex = P.barrierCycles;
+            else if (mn === 'isb') {
+              ex = P.barrierCycles;
+              if (P.arch !== 'v6m') bpen = P.bxP;
+            }
+          }
+          break;
+        }
         case 'nop':
+          // WFI/WFE without waiting (M0/M0+ 2, M3/M4 1+W); the sleep itself is Timer.skipTo
+          if (ins.mn.charCodeAt(0) === 119 && /^wf[ie]/.test(ins.mn)) ex = P.wfiCycles;
+          break;
         case 'undef':
           break;
         case 'it':
@@ -1348,7 +1531,11 @@
         case 'mul':
         case 'mac':
           if (ins.long) {
-            const big = c.divA >= 65536 || c.divA < -65536 || c.divB >= 65536 || c.divB < -65536;
+            // M3: UMULL/SMULL/UMLAL/SMLAL terminate early for small source values (TRM; threshold 2^16: model).
+            // Static estimates without multiply operands use the typical division operands instead.
+            const a = c.mulA === undefined ? c.divA : c.mulA,
+              b = c.mulB === undefined ? c.divB : c.mulB;
+            const big = a >= 65536 || a < -65536 || b >= 65536 || b < -65536;
             ex = cls === 'mac' ? (big ? P.longMacSlow : P.longMacFast) : big ? P.longMulSlow : P.longMulFast;
           } else ex = ins.mla ? P.mlaCycles : P.mul32 && ins.size === 2 ? 32 : P.mulCycles;
           lat = Math.max(ex, P.mulLat);
@@ -1365,24 +1552,34 @@
         }
         case 'load':
         case 'fpload': {
-          const pipe =
-            P.ldPipelined < P.ldCycles &&
-            this.prevLoad &&
-            !ins.wb &&
-            !this.prevBlocks &&
-            !(ar.indexOf(this.prevLoadDst) >= 0);
+          // LDR PC is always blocking: 2 cycles for the load + 3 for the pipeline reload (TRM M3 3.3.2, M4 3.3.3)
+          const ldpc = ins.br === 'ldrpc';
+          const pipe = pipeOK && !ins.wb && !ldpc;
           ex = pipe ? P.ldPipelined : cls === 'fpload' ? P.fpLdCycles : P.ldCycles;
+          if (P.ioPort && this.ioPortAddr(c.ea)) ex = 1;
           lat = ex;
           wcls = 'load';
           extra += this.unaligned(ins, c) + this.dataPenalty(c.ea);
-          if (ins.br === 'ldrpc' && taken) bpen = P.branchP;
+          if (ldpc && taken) bpen = P.ldPcP;
           if (cls === 'fpload') occ = ex;
           break;
         }
         case 'store':
+          // STREX (and STLEX) has a result register and is timed like LDR: 2 cycles, pipelined (TRM M3 3.3.2, M4 3.3.3)
+          strex = ins.wi.length > 0 && !ins.wb;
+          if (strex) {
+            ex = pipeOK ? P.ldPipelined : P.ldCycles;
+            lat = ex;
+            wcls = 'load';
+          } else if (ins.regoff) ex = pipeOK ? P.ldPipelined : P.stRegCycles;
+          else ex = P.stImmCycles;
+          if (P.ioPort && this.ioPortAddr(c.ea)) ex = 1;
+          // unaligned word or halfword loads or stores add 1 or 2 cycles (TRM M3 3.3.2, M4 3.3.3)
+          extra += this.unaligned(ins, c);
+          break;
         case 'fpstore':
-          ex = ins.regoff ? P.stRegCycles : cls === 'fpstore' ? P.fpStCycles : P.stImmCycles;
-          if (cls === 'fpstore') occ = ex;
+          ex = P.fpStCycles;
+          occ = ex;
           break;
         case 'loadd':
         case 'stored':
@@ -1402,8 +1599,8 @@
           ex = 1 + ins.n;
           lat = ex;
           wcls = 'load';
-          if (ins.br === 'ret' && taken) bpen = P.branchP + (P.arch === 'v6m' ? 1 : 0);
-          break; // POP{..,PC}: M3/M4 1+N+P, M0 4+N, M0+ 3+N
+          if (ins.br === 'ret' && taken) bpen = P.popPcP;
+          break; // POP{..,PC}: M3/M4 1+N+P (P = 3, like LDR PC), M0 4+N, M0+ 3+N
         case 'storem':
           ex = 1 + ins.n;
           break;
@@ -1415,14 +1612,23 @@
           occ = ex;
           break;
         case 'tb':
-          ex = 2;
-          bpen = P.branchP;
-          break; // TRM M4: TBB/TBH 2+P
-        case 'branch':
-        case 'call':
-          ex = 1;
-          if (taken) bpen = cls === 'call' && ins.size === 4 ? P.blP : P.branchP;
+          // TBB/TBH: 2 cycles for the load, 1 for the add, 3 for the pipeline reload (TRM M3 3.3.2, M4 3.3.3)
+          ex = P.tbCycles;
+          bpen = P.ldPcP;
+          extra += this.dataPenalty(c.ea);
           break;
+        case 'branch':
+        case 'call': {
+          ex = 1;
+          if (!taken) break;
+          // forwarded in decode (V7BR): B, B<c>, CBZ/CBNZ, BL, and BX LR unless the previous instruction wrote LR
+          const br = ins.br;
+          if (br === 'bl') bpen = P.blP;
+          else if (br === 'b' || br === 'cb') bpen = P.branchP;
+          else if (br === 'ret') bpen = this.ir[14] > 0 && this.ir[14] >= start ? P.bxP : P.branchP;
+          else bpen = P.bxP;
+          break;
+        }
         case 'fpadd':
           occ = 1;
           lat = P.fpAddLat;
@@ -1459,7 +1665,8 @@
           wcls = 'fpu';
           break;
         case 'fpxfer':
-          ex = P.fpXferCycles;
+          // VMOV Sn <-> Rt 2 cycles, VMOV.32 Dd[x] <-> Rt 1 (TRM M4 tab. 7-1)
+          ex = ins.mn === 'vmov.32' ? P.fpXferHalfCycles : P.fpXferCycles;
           occ = ex;
           lat = ex;
           wcls = 'fpu';
@@ -1490,11 +1697,12 @@
       if (occ) this.fpuFree = start + occ;
       this.finish(ins, start, stall, why, ex, bpen, isFP, fpen);
       this.exFree = start + ex + bpen;
-      this.prevLoad = (cls === 'load' || cls === 'fpload') && !ins.wb;
-      this.prevLoadDst = cls === 'load' && ins.wi.length ? ins.wi[0] : -1;
+      this.prevLoad = ((cls === 'load' || cls === 'fpload') && !ins.wb && ins.br !== 'ldrpc') || strex;
+      this.prevLoadDst = (cls === 'load' || strex) && ins.wi.length ? ins.wi[0] : -1;
       this.prevBlocks = cls === 'store' && ins.regoff;
       this.prev16 = ins.size === 2;
       this.prevBranch = taken;
+      this.brPen = taken ? bpen : 0;
     }
     writeResults(ins, start, lat, ex, wcls) {
       const P = this.p,
@@ -1602,8 +1810,13 @@
           if (r === 15) continue;
           const isA = isMem && ar.length && ar.indexOf(r) >= 0;
           let t = isA ? this.ia[r] : this.ir[r];
-          if (cls === 'mac' && this.iw[r] === 'mul' && (r === ins.iacc || (ins.iaccs && ins.iaccs.indexOf(r) >= 0)))
-            t -= 1; // akumulator MLA/UMLAL: bypass
+          // accumulator of MLA/SMLAD… (class 'mul', ins.mla) and UMLAL/SMLAL… (class 'mac'): bypass, 1 per cycle
+          if (
+            (cls === 'mac' || ins.mla) &&
+            this.iw[r] === 'mul' &&
+            (r === ins.iacc || (ins.iaccs && ins.iaccs.indexOf(r) >= 0))
+          )
+            t -= 1;
           if (r === ins.shr && this.iw[r] === 'alu') t += P.shiftLat; // przesunięcie wyniku poprzedniej instrukcji
           if (t > need) {
             need = t;
@@ -1629,6 +1842,12 @@
         }
         if (isFP && !isMem && this.fpuFree > need) {
           need = this.fpuFree;
+          why = 'fpu-busy';
+        }
+        // LDM/STM wait for a double-precision operation to leave the FPU (MEAS: VADD.F64 + LDM = 3 cycles,
+        // VADD.F64 + LDR = 2)
+        if ((cls === 'loadm' || cls === 'storem') && this.dpFree > need) {
+          need = this.dpFree;
           why = 'fpu-busy';
         }
       }
@@ -1779,7 +1998,10 @@
       occ += extra;
       if (extra) this.memCycles += extra;
       if (pass) this.writeResults(ins, start, lat + extra, occ, wcls);
+      // F64 VFMA/VMLA have no accumulator shortcut (MEAS: VFMA.F64 10, VMLA.F64 11 through the accumulator too)
+      if (pass && cls === 'fpmac' && ins.dp) for (const s of ins.ws) this.fa[s] = this.fr[s];
       if (fpOcc) this.fpuFree = start + fpOcc;
+      if (fpOcc && ins.dp && cls !== 'fpdiv') this.dpFree = start + fpOcc;
       // stan issue
       if (canPair) {
         this.slot = 2;

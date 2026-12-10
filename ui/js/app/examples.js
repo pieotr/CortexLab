@@ -70,6 +70,7 @@ TEST(pusty_wektor)
 }
 `,
     bench: {
+      v: 2,
       N: 256,
       seed: 1,
       calls: [
@@ -164,6 +165,7 @@ TEST(srednia_ruchoma)
 }
 `,
     bench: {
+      v: 2,
       N: 128,
       seed: 3,
       calls: [
@@ -245,6 +247,7 @@ TEST(wartosci_skrajne)
 }
 `,
     bench: {
+      v: 2,
       N: 256,
       seed: 5,
       calls: [
@@ -340,6 +343,9 @@ TEST(tryb_ustawiony_z_zewnatrz)
 }
 `,
     bench: {
+      v: 2,
+      // harness ze stałymi argumentami, jak przed „Ukryj wartości argumentów”: ta pułapka dotyczy zmiennej globalnej
+      opaque: false,
       N: 256,
       seed: 7,
       calls: [
@@ -417,6 +423,7 @@ TEST(sinus)
 }
 `,
     bench: {
+      v: 2,
       N: 256,
       seed: 9,
       calls: [
@@ -486,6 +493,7 @@ void przetworz(const float *x, float *y, int n)
 }
 `,
     bench: {
+      v: 2,
       N: 256,
       seed: 11,
       calls: [
@@ -514,6 +522,7 @@ void przetworz(const float *x, float *y, int n)
   });
   const val = (name, type, value) => ({ name, kind: 'val', type, supported: true, value });
   function cm(id, title, blurb, a, b, tests, call, extra) {
+    const { benchOpts, ...rest } = extra || {};
     EX.push(
       Object.assign(
         {
@@ -527,9 +536,9 @@ void przetworz(const float *x, float *y, int n)
             { id: 'B', name: 'CMSIS-DSP', files: [{ name: 'kod.c', code: b }] },
           ],
           tests,
-          bench: { N: 256, seed: 1, calls: [call] },
+          bench: Object.assign({ v: 2, N: 256, seed: 1 }, benchOpts, { calls: [call] }),
         },
-        extra || {},
+        rest,
       ),
     );
   }
@@ -692,6 +701,8 @@ void spectrum(const float *x, float *mag, int n)
       ret: null,
       args: [buf('x', 'f32', 256, 'sine'), buf('mag', 'f32', 128, 'zeros', 'out'), val('n', 'i32', 256)],
     },
+    // DFT O(N²) na M0 z soft-float to miliony instrukcji: jeden zestaw danych, żeby emulator zmieścił się w limicie
+    { benchOpts: { sets: 1 } },
   );
 
   cm(
@@ -949,6 +960,7 @@ float praca(const float *x, int n)
     tests: `TEST(praca) { float x[3] = { 1, 2, 3 }; EXPECT_NEAR(praca(x, 3), 14.0f, 1e-5f); }
 `,
     bench: {
+      v: 2,
       N: 1024,
       seed: 1,
       calls: [{ func: 'praca', ret: 'f32', retC: 'float', args: [buf('x', 'f32', 'N', 'sine'), val('n', 'i32', 'N')] }],

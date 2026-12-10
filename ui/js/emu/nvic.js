@@ -7,6 +7,8 @@
 (function (CL) {
   'use strict';
   const T = CL.Thumb;
+  // consecutive tail-chains into source interrupts after which Thread mode counts as starved for good (overload)
+  const STARVED_CHAIN = 20000;
   const NAMES = {
     1: 'Reset',
     2: 'NMI',
@@ -32,6 +34,11 @@
       this.enabled = new Uint8Array(this.nexc);
       this.pending = new Uint8Array(this.nexc);
       this.pendAt = new Float64Array(this.nexc).fill(-1);
+      this.srcPend = new Uint8Array(this.nexc); // pending set by a simulated source or the SysTick counter
+      // Thread mode starved: consecutive tail-chains (any) and consecutive tail-chains into exceptions pended by
+      // the simulated sources; both are reset by a return to the preempted context (Thread mode or a handler)
+      this.chain = 0;
+      this.chainSrc = 0;
       this.active = []; // stos aktywnych wyjątków
       this.dirty = false;
       this.next = Infinity;
@@ -48,6 +55,7 @@
       this.names = this.opts.names || {};
       for (let i = 0; i < 16; i++) this.enabled[i] = 1;
       this.mask = (0xff << (8 - (this.p.prioBits || 4))) & 0xff;
+      this.prigroup = 0; // AIRCR.PRIGROUP: priority bits below 2 << PRIGROUP are subpriority
     }
     name(num) {
       return this.names[num] || NAMES[num] || 'IRQ' + (num - 16);
@@ -59,6 +67,7 @@
           num,
           name: this.name(num),
           n: 0,
+          done: 0, // completed handlers (n also counts one still running when the program stops)
           lat: [0, Infinity, 0],
           dur: [0, Infinity, 0],
           incl: 0,
@@ -83,11 +92,15 @@
       if (num === 3) return -1;
       return this.prio[num] & this.mask;
     }
+    /** Group priority (Arm ARM ExecutionPriority): subpriority bits do not take part in preemption. */
+    group(p) {
+      return p < 0 ? p : p & ~((2 << this.prigroup) - 1);
+    }
     execPrio() {
       const c = this.cpu;
       let p = 256;
-      for (const a of this.active) p = Math.min(p, a.prio);
-      if (c.basepri && c.basepri & this.mask) p = Math.min(p, c.basepri & this.mask);
+      for (const a of this.active) p = Math.min(p, this.group(a.prio));
+      if (c.basepri && c.basepri & this.mask) p = Math.min(p, this.group(c.basepri & this.mask));
       if (c.primask) p = Math.min(p, 0);
       if (c.faultmask) p = Math.min(p, -1);
       return p;
@@ -105,7 +118,7 @@
         }
       return bn ? { num: bn, prio: bp } : null;
     }
-    pend(num, at) {
+    pend(num, at, src) {
       if (num <= 0 || num >= this.nexc) return;
       const s = this.st_(num);
       s.pends++;
@@ -115,6 +128,7 @@
       }
       this.pending[num] = 1;
       this.pendAt[num] = at === undefined ? this.now() : at;
+      this.srcPend[num] = src ? 1 : 0;
       this.dirty = true;
     }
     // ---- źródła zdarzeń ------------------------------------------------------
@@ -162,7 +176,7 @@
     fire(t) {
       for (const s of this.sources) {
         while (s.at <= t && s.left > 0) {
-          this.pend(s.num, s.at);
+          this.pend(s.num, s.at, true);
           s.left--;
           const j = s.jitter ? Math.round((this.rnd(s) * 2 - 1) * s.jitter * s.period) : 0;
           s.at = s.left > 0 ? s.at + Math.max(1, s.period + j) : Infinity;
@@ -171,7 +185,7 @@
       const st = this.st;
       while (st.next <= t) {
         st.flag = 1;
-        if (st.ctrl & 2) this.pend(15, st.next);
+        if (st.ctrl & 2) this.pend(15, st.next, true);
         st.next += st.load + 1;
       }
       this.recalc();
@@ -182,12 +196,12 @@
       if (t >= this.next) this.fire(t);
       this.dirty = false;
       const b = this.best();
-      if (b && b.prio < this.execPrio()) this.enter(cpu, b.num, false);
+      if (b && this.group(b.prio) < this.execPrio()) this.enter(cpu, b.num, false);
     }
     wait(cpu) {
       cpu.sleep = 0;
       const b = this.best();
-      if (b && b.prio < this.execPrio()) return;
+      if (b && this.group(b.prio) < this.execPrio()) return;
       if (this.next === Infinity) return; // brak źródeł: WFI zachowuje się jak NOP
       this.timer.skipTo(this.next);
       this.tl(this.now(), this.now(), 0, 'sleep');
@@ -202,12 +216,16 @@
         P = this.p;
       const s = this.st_(num);
       const pendT = this.pendAt[num] >= 0 ? this.pendAt[num] : this.now();
+      const fromSrc = this.srcPend[num];
       this.pending[num] = 0;
       this.pendAt[num] = -1;
+      this.srcPend[num] = 0;
       cpu.excl = -1; // exception entry clears the local exclusive monitor
       let frame = null;
       if (!tail) {
         const fpFrame = !!(cpu.fpca && P.hasFPU);
+        // PushStack: the frame goes to the current stack (SP_process in Thread mode with CONTROL.SPSEL = 1)
+        const onPsp = !!(cpu.onPsp && cpu.onPsp());
         let sp = cpu.r[13] >>> 0;
         const size = fpFrame ? 0x68 : 0x20;
         let align = 0;
@@ -226,6 +244,8 @@
           if (fpFrame) {
             for (let i = 0; i < 16; i++) mem.w32(sp + 0x20 + 4 * i, cpu.s[i]);
             mem.w32(sp + 0x60, cpu.fpscr);
+            // Armv8.1-M with MVE: VPR in the last word of the extended frame
+            if (cpu.mve) mem.w32(sp + 0x64, ((cpu.p0 & 0xffff) | (cpu.vptMask << 16) | (cpu.vptMask << 20)) >>> 0);
           }
         } catch (e) {
           cpu.halted = {
@@ -235,9 +255,14 @@
           };
           return;
         }
-        cpu.r[13] = sp;
+        // the handler runs on SP_main; EXC_RETURN = FType (bit 4), Mode (bit 3), SPSEL (bit 2)
+        if (onPsp) {
+          cpu.psp = sp;
+          cpu.r[13] = cpu.mspB;
+        } else cpu.r[13] = sp;
+        cpu.control &= ~2;
         const handlerMode = this.active.length > 0;
-        cpu.r[14] = ((fpFrame ? 0xffffffe1 : 0xfffffff1) | (handlerMode ? 0 : 0x8)) >>> 0;
+        cpu.r[14] = ((fpFrame ? 0xffffffe1 : 0xfffffff1) | (handlerMode ? 0 : 0x8) | (onPsp ? 0x4 : 0)) >>> 0;
         frame = { sp, fpFrame, lazy: fpFrame && this.lspen, fpSaved: fpFrame && !this.lspen };
         cpu.fpca = 0;
       } else {
@@ -261,6 +286,9 @@
         this.over.tail += cost;
         this.over.tails++;
         s.tail++;
+        this.chain++;
+        // counted only while every source still firing is periodic without a count limit (the load cannot drop)
+        this.chainSrc = fromSrc && this.periodic() ? this.chainSrc + 1 : 0;
       } else {
         this.over.entry += cost;
         if (frame.fpSaved) this.over.lazy += P.irqLazyFp;
@@ -300,6 +328,17 @@
         chainStart: tail ? this.retChainStart : t0,
       });
       this.dirty = true;
+      if (tail && this.chainSrc >= STARVED_CHAIN) {
+        // Every handler ended with the next source interrupt already pending, STARVED_CHAIN times in a row, and the
+        // sources fire forever: the preempted code can never run again, so the run stops here instead of at the
+        // instruction limit (Machine.run reports it as an interrupt overload).
+        cpu.halted = { kind: 'overload', msg: 'Przeciążenie przerwaniami', pc: cpu.pc };
+      }
+    }
+    /** All sources still firing are periodic without a count limit (the load cannot drop later). */
+    periodic() {
+      for (const s of this.sources) if (s.at !== Infinity && s.left !== Infinity) return false;
+      return true;
     }
     fpUse(cpu) {
       // pierwsza instrukcja FP w ISR przy leniwym odkładaniu
@@ -314,7 +353,8 @@
     }
     // ---- powrót z wyjątku --------------------------------------------------------
     ret(cpu) {
-      const excRet = cpu.pc >>> 0,
+      // BX/POP/LDR to PC clear bit 0 of the EXC_RETURN value; it is 1 in every Armv7-M EXC_RETURN
+      const excRet = (cpu.pc | 1) >>> 0,
         P = this.p,
         mem = this.mem;
       const top = this.active.pop();
@@ -323,12 +363,28 @@
         cpu.halted = { kind: 'fault', msg: 'EXC_RETURN poza trybem obsługi wyjątku', pc: cpu.pc };
         return;
       }
+      // ExceptionReturn: EXC_RETURN<3> = return to Thread mode, <2> = process stack, <4> = 0: extended FP frame
+      const toThread = (excRet >>> 3) & 1,
+        usePsp = (excRet >>> 2) & 1;
+      if (excRet & 2 || (usePsp && !toThread) || !toThread !== this.active.length > 0) {
+        this.active.push(top);
+        cpu.halted = {
+          kind: 'fault',
+          msg:
+            'UsageFault (INVPC): niepoprawna wartość EXC_RETURN ' +
+            T.hx(excRet) +
+            (toThread ? ' (powrót do trybu wątku przy aktywnym innym wyjątku)' : ' (powrót do trybu obsługi)'),
+          pc: cpu.pc,
+        };
+        return;
+      }
       const end = this.now(),
         s = this.st_(top.num);
       const incl = end - top.start,
         excl = incl - top.child;
       s.incl += incl;
       s.excl += excl;
+      s.done++;
       s.dur[0] += excl;
       s.dur[1] = Math.min(s.dur[1], excl);
       s.dur[2] = Math.max(s.dur[2], excl);
@@ -336,19 +392,23 @@
       // tail-chaining: oczekujący wyjątek o priorytecie wyższym niż kontekst, do którego wracamy
       if (this.next <= end) this.fire(end);
       const b = this.best();
-      if (b && b.prio < this.execPrio()) {
+      if (b && this.group(b.prio) < this.execPrio()) {
         this.retFrame = top.frame;
-        this.retLR = (excRet | 1) >>> 0;
+        this.retLR = excRet;
         this.retChainStart = top.chainStart;
         this.enter(cpu, b.num, true);
         return;
       }
-      // zdjęcie ramki
+      this.chain = 0;
+      this.chainSrc = 0;
+      // zdjęcie ramki ze stosu wskazanego przez EXC_RETURN (PopStack)
       const fr = top.frame;
+      const fpFrame = !((excRet >>> 4) & 1) && !!P.hasFPU;
+      const fsp = (usePsp ? cpu.psp : cpu.r[13]) >>> 0;
       let w;
       try {
         w = [];
-        for (let i = 0; i < 8; i++) w.push(mem.r32(fr.sp + 4 * i));
+        for (let i = 0; i < 8; i++) w.push(mem.r32(fsp + 4 * i));
       } catch (e) {
         cpu.halted = { kind: 'fault', msg: 'Błąd odczytu ramki wyjątku: ' + e.message, pc: cpu.pc };
         return;
@@ -359,10 +419,15 @@
       cpu.r[3] = w[3];
       cpu.r[12] = w[4];
       cpu.r[14] = w[5];
-      if (fr.fpFrame) {
+      if (fpFrame) {
         try {
-          for (let i = 0; i < 16; i++) cpu.s[i] = mem.r32(fr.sp + 0x20 + 4 * i);
-          cpu.fpscr = mem.r32(fr.sp + 0x60);
+          for (let i = 0; i < 16; i++) cpu.s[i] = mem.r32(fsp + 0x20 + 4 * i);
+          cpu.setFpscr(mem.r32(fsp + 0x60));
+          if (cpu.mve) {
+            const vpr = mem.r32(fsp + 0x64);
+            cpu.p0 = vpr & 0xffff;
+            cpu.vptMask = (vpr >>> 16) & 15;
+          }
         } catch (e) {
           /* ramka poza pamięcią */
         }
@@ -375,10 +440,12 @@
       cpu.Q = (xpsr >>> 27) & 1;
       cpu.GE = (xpsr >>> 16) & 15;
       cpu.it = (((xpsr >>> 25) & 3) | (((xpsr >>> 10) & 0x3f) << 2)) & 0xff;
-      const size = fr.fpFrame ? 0x68 : 0x20;
-      cpu.r[13] = (fr.sp + size + ((xpsr >>> 9) & 1 ? 4 : 0)) >>> 0;
+      const size = fpFrame ? 0x68 : 0x20;
+      const nsp = (fsp + size + ((xpsr >>> 9) & 1 ? 4 : 0)) >>> 0;
+      if (usePsp) cpu.psp = nsp;
+      else cpu.r[13] = nsp;
       cpu.pc = (w[6] & ~1) >>> 0;
-      cpu.fpca = fr.fpFrame ? 1 : 0;
+      cpu.fpca = fpFrame ? 1 : 0;
       let cost = P.irqExit;
       if (fr.fpFrame && fr.fpSaved) cost += P.irqLazyFp;
       const t0 = this.timer.excEvent('exit', cost, 'wyjście ← ' + this.name(top.num));
@@ -388,6 +455,12 @@
       const parent = this.active[this.active.length - 1];
       if (parent) parent.child += this.now() - top.chainStart;
       cpu.ipsr = parent ? parent.num : 0;
+      // Thread mode on the process stack: CONTROL.SPSEL = 1, R13 = SP_process
+      if (usePsp) {
+        cpu.mspB = cpu.r[13];
+        cpu.r[13] = cpu.psp;
+        cpu.control |= 2;
+      } else cpu.control &= ~2;
       this.dirty = true;
     }
     tl(t0, t1, num, kind) {
@@ -455,7 +528,7 @@
         case 0xe000ed08:
           return this.vtor;
         case 0xe000ed0c:
-          return 0xfa050000;
+          return (0xfa050000 | (this.prigroup << 8)) >>> 0;
         case 0xe000ef34:
           return (((this.aspen ? 1 : 0) << 31) | ((this.lspen ? 1 : 0) << 30)) >>> 0;
         default:
@@ -540,6 +613,13 @@
         case 0xe000ed08:
           this.vtor = v & ~0x7f;
           return true;
+        case 0xe000ed0c:
+          // AIRCR: writes need VECTKEY 0x05FA; PRIGROUP does not exist on Armv6-M
+          if (v >>> 16 === 0x05fa && this.p.arch !== 'v6m') {
+            this.prigroup = (v >>> 8) & 7;
+            this.dirty = true;
+          }
+          return true;
         case 0xe000ef00:
           this.pend(16 + (v & 0x1ff));
           return true;
@@ -559,7 +639,7 @@
       const list = [];
       for (const s of this.stats.values()) {
         if (!s.n && !s.pends) continue;
-        const avgDur = s.n ? s.dur[0] / s.n : 0,
+        const avgDur = s.done ? s.dur[0] / s.done : 0,
           avgLat = s.n ? s.lat[0] / s.n : 0;
         const perCall = avgDur + P.irqEntry + P.irqExit;
         list.push({
@@ -575,7 +655,7 @@
           latMin: s.n ? s.lat[1] : 0,
           latMax: s.lat[2],
           durAvg: avgDur,
-          durMin: s.n ? s.dur[1] : 0,
+          durMin: s.done ? s.dur[1] : 0,
           durMax: s.dur[2],
           busy: s.excl,
           load: s.excl / W,
@@ -632,5 +712,5 @@
     return { byName: out, names };
   }
 
-  CL.NVIC = { Exc, handlerMap, NAMES };
+  CL.NVIC = { Exc, handlerMap, NAMES, STARVED_CHAIN };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));
