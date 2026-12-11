@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 /* liczba kerneli fazy H (g474_kernels.c: g4_kern_run[], nazwy w g4_kern_names) */
-#define G4_NKERN 12u
+#define G4_NKERN 14u
 
 typedef void (*g4_kern_fn)(void);
 /* kernele: każdy czyta przygotowane dane wejściowe i zapisuje wynik w swoim buforze */

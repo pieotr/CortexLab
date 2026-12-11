@@ -11,7 +11,8 @@
 // models the registers the program waits on (G4Periph below) and runs the program several times, each run with the
 // model parameters of the conditions of some phases (G4_RUNS), then merges the phases into one block.
 // Usage: node tests/calib/board_emu.js FILE.elf [--core=m4] [--pass=<k>:<param>=<value>[,...]]...
-//        [--mbox=w0,w1,...,w15] [--maxins=N] [--devid=0x...] [--runs=0,3]
+//        [--mbox=w0,w1,...,w15] [--maxins=N] [--devid=0x...] [--runs=0,3] [--set=<param>=<value>[,...]]
+// --set: model parameters for every run (on top of those of the run), e.g. to try a value against a board report
 const fs = require('fs');
 const path = require('path');
 const { CL } = require(path.join(__dirname, '..', 'js', 'load.js'));
@@ -41,6 +42,22 @@ for (const p of opt('pass')) {
     passParams[m[1]][k] = Number(v);
   }
 }
+
+// mem.<name>=<value> sets a parameter of the memory model (on top of the run's own mem); true/false are booleans
+const setParams = {};
+const setMem = {};
+for (const p of opt('set'))
+  for (const kv of p.split(',')) {
+    const [k, v] = kv.split('=');
+    const val = v === 'true' ? true : v === 'false' ? false : /^[a-z]/i.test(v) ? v : Number(v);
+    if (k.startsWith('mem.')) setMem[k.slice(4)] = val;
+    else setParams[k] = val;
+  }
+const coreParams = (params) => {
+  const c = Object.assign({ id: core }, params, setParams);
+  if (Object.keys(setMem).length) c.mem = Object.assign({}, params.mem, setMem);
+  return c;
+};
 
 const elf = CL.ELF.parseELF(fs.readFileSync(elfFile));
 const isG474 = elf.symbols.some((s) => s.name === 'g4_vectors');
@@ -142,12 +159,17 @@ CL.Thumb.Memory = class extends Orig {
     this.g4 = devid !== null ? new G4Periph() : null;
   }
   load(addr, bytes) {
+    // SRAM2 of the G474 (0x2001_4000, 16 KB): the ELF has nothing there, X cases s2_s_ld and s_s2_st use 0x2001_7F00
+    if (this.g4)
+      for (let a = 0x20014000; a < 0x20018000; a += 0x1000)
+        if (!this.find(a)) this.add(a, 0x20018000 - a, 'ram', false);
     super.load(addr, bytes);
     runMbox.forEach((w, i) => this.find(MBOX + 4 * i) && this.w32(MBOX + 4 * i, w));
   }
   bad(a, w, size) {
     a >>>= 0;
-    if (this.g4 && (a === 0xe0042000 || (a >= 0x40000000 && a < 0x60000000))) {
+    // DBGMCU_IDCODE and DBGMCU_CR (g4_sleep_seq clears DBG_SLEEP for a while and writes the old value back)
+    if (this.g4 && ((a & ~4) >>> 0 === 0xe0042000 || (a >= 0x40000000 && a < 0x60000000))) {
       if (!w) return this.g4.read(a, size, this) >>> 0;
       this.g4.write(a, w.v >>> 0, size, this);
       return 0;
@@ -164,7 +186,7 @@ const words = (mem, addr, n) => Array.from({ length: n }, (_, i) => mem.r32(addr
 function runOnce(params) {
   let res, mem;
   for (let maxIns = maxIns0; ; maxIns *= 4) {
-    res = CL.Machine.run(elf, { maxIns, core: Object.assign({ id: core }, params) });
+    res = CL.Machine.run(elf, { maxIns, core: coreParams(params) });
     mem = lastMem;
     const st = mem.find(BLOCK) ? mem.r32(STATE) : 0;
     if (st === 3 || st === 4 || maxIns >= 64 * maxIns0) break;
@@ -217,13 +239,15 @@ function runGeneric() {
 }
 
 // ---- NUCLEO-G474RE firmware (block version 2) -------------------------------------------------------------------
-// g474.c: header (44 words), extension g4_ext_t (32 words), 9 phase descriptors g4_phase_t (16 words each), data.
-// Descriptor words: 2 status (1 = OK), 6 npasses, 7 nreps, 8 nitems, 9 offset, 10 words.
+// g474.c: header (44 words), extension g4_ext_t (32 words), 14 phase descriptors g4_phase_t (16 words each), data.
+// Descriptor words: 1 kind, 2 status (1 = OK), 5 code, 6 npasses, 7 nreps, 8 nitems, 9 offset, 10 words. Phase I (kind
+// 5) keeps its data outside the block: `words` words at address `code` (instruction results, g474_func.S).
 const G4 = {
   EXT: HDR_WORDS,
   PH: HDR_WORDS + 32,
   PH_WORDS: 16,
-  PHASES: ['A', 'B', 'G', 'H16', 'C', 'D', 'E', 'F', 'H170'],
+  PHASES: ['A', 'B', 'G', 'H16', 'X16', 'C', 'D', 'E', 'F', 'H170', 'XC', 'XD', 'G170', 'I'],
+  K_FUNC: 5,
   MB_F_ONEPASS: 1 << 2,
   MB_F_PHASES: 1 << 4,
   MB_F_NOUART: 1 << 5,
@@ -231,20 +255,37 @@ const G4 = {
 };
 const phaseBits = (ids) => ids.reduce((m, id) => m | (1 << G4.PHASES.indexOf(id)), 0);
 // Runs: model parameters, phases measured, what the merged block takes from the run (a phase, or "A:<k>": the values
-// of the normal pass of A go to the slot of pass k). A, B, E, F, G, H16: model "ideal" (A, B: 16 MHz, 0 WS; E, F: code
-// in CCM / SRAM, where the model has no wait states); the ACTLR passes of A: single-pass runs (MB_F_ONEPASS) with the
-// parameters that stand for the bit (as for the generic firmware); C, H170: flash with 4 WS and ART; D: 4 WS, no ART.
+// of the normal pass of A go to the slot of pass k). A, B, E, G, H16, X16, I: model "ideal" (A, B, X16: 16 MHz,
+// 0 WS; E: code in CCM, where the model has no wait states; I: results only); the ACTLR passes of A: single-pass runs
+// (MB_F_ONEPASS) with the parameters that stand for the bit (as for the generic firmware); C, H170, XC, G170: flash
+// with 4 WS and ART; D, XD: 4 WS, no ART; F: code in SRAM1, fetched over the System bus (sFetch). The memory
+// parameters of the flash runs are those of the STM32G4 preset (G4_MEM, timing.js MEM_G4).
+const G4_MEM = CL.Timing.MEM_G4;
 const G4_RUNS = [
   {
+    // memory without wait states, with the bus matrix of the G4 (swPen: X16 groups i, m)
     label: 'model idealny',
-    params: {},
-    phases: ['A', 'B', 'G', 'H16', 'E', 'F'],
-    take: ['A:0', 'B', 'G', 'H16', 'E', 'F'],
+    params: { mem: { swPen: G4_MEM.swPen } },
+    phases: ['A', 'B', 'G', 'H16', 'X16', 'E', 'I'],
+    take: ['A:0', 'B', 'G', 'H16', 'X16', 'E', 'I'],
   },
   { label: 'ACTLR.DISOOFP', params: { fpOoo: 0 }, phases: ['A'], onePass: true, take: ['A:1'] },
   { label: 'ACTLR.DISFOLD', params: { itFold: 0 }, phases: ['A'], onePass: true, take: ['A:2'] },
-  { label: 'flash ws=4, ART', params: { mem: { model: 'flash', ws: 4, art: true } }, phases: ['C', 'H170'] },
-  { label: 'flash ws=4, bez ART', params: { mem: { model: 'flash', ws: 4, art: false } }, phases: ['D'] },
+  {
+    label: 'flash ws=4, ART',
+    params: { mem: Object.assign({}, G4_MEM, { ws: 4, art: true }) },
+    phases: ['C', 'H170', 'XC', 'G170'],
+  },
+  {
+    label: 'flash ws=4, bez ART',
+    params: { mem: Object.assign({}, G4_MEM, { ws: 4, art: false }) },
+    phases: ['D', 'XD'],
+  },
+  {
+    label: 'kod w SRAM1 (magistrala S)',
+    params: { mem: Object.assign({}, G4_MEM, { ws: 4, art: true }) },
+    phases: ['F'],
+  },
 ];
 
 function g4Mailbox(mask, flags) {
@@ -262,7 +303,7 @@ function g4Mailbox(mask, flags) {
 function runG474Once(params, mbx, maxIns) {
   runMbox = mbx;
   const t0 = Date.now();
-  const res = CL.Machine.run(elf, { maxIns, core: Object.assign({ id: core }, params) });
+  const res = CL.Machine.run(elf, { maxIns, core: coreParams(params) });
   const mem = lastMem;
   const v2 = mem.r32(BLOCK) === CB_MAGIC && mem.r32(BLOCK + 4) === 2;
   const n = v2 ? mem.r32(BLOCK + 4 * (G4.EXT + 4)) : HDR_WORDS; // ext.block_words
@@ -289,7 +330,8 @@ function runG474() {
   const maxIns = Number(opt('maxins')[0] || 2e9);
   const runs = [];
   let merged = null,
-    base = null;
+    base = null,
+    funcData = null;
   G4_RUNS.forEach((spec, k) => {
     if ((only && !only.includes(k)) || (spec.onePass && onePass)) return;
     const mask = phaseBits(spec.phases) & userMask;
@@ -323,6 +365,13 @@ function runG474() {
         per = r.block[d + 7] * r.block[d + 8];
       if (pass === undefined) {
         for (let i = 0; i < G4.PH_WORDS; i++) merged[d + i] = r.block[d + i];
+        if (r.block[d + 1] === G4.K_FUNC) {
+          // data outside the block: take it from this run's memory
+          const at = r.block[d + 5] >>> 0,
+            n = r.block[d + 10];
+          if (at && n && r.mem.find(at)) funcData = { addr: at, words: words(r.mem, at, n) };
+          continue;
+        }
         for (let i = 0; i < r.block[d + 10]; i++) merged[off + i] = r.block[off + i];
       } else {
         const k2 = Number(pass);
@@ -342,6 +391,7 @@ function runG474() {
   region(merged[14], merged[15]); // calib_name_blob
   region(ext(20), ext(21)); // g4_kern_names
   region(ext(22), ext(23)); // g4_irq_names
+  region(ext(30), ext(31)); // calib_name_blob_x (phases X16, XC, XD)
   return {
     core,
     board: 'nucleo-g474re',
@@ -351,6 +401,7 @@ function runG474() {
     namesAddr: merged[14],
     names: regions[merged[14]] || [],
     regions,
+    func: funcData,
     uart: base.uart,
     runs,
     passes: runs.filter((r) => r.phases.includes('A')).map((r) => ({ params: r.params, halted: r.halted })),

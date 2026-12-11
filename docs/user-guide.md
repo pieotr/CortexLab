@@ -45,6 +45,28 @@ W zakładce **Ustawienia**:
   soft-float i `-Ofast`), uruchamia go w emulatorze i porównuje wyniki z oczekiwanymi. Przy błędzie pełny log
   i polecenia są pod „pełny log i polecenia”.
 
+## Nawigacja
+
+Zakładki są w panelu po lewej, w grupach: **Pomiar** (Kod, Przegląd, Porównanie, Analiza, Wyjścia, Potok,
+Przerwania, Testy), **Optymalizacja** (Sugestie, Optymalizator), **Twój projekt** (Projekt, ELF) i **Wiedza**
+(CMSIS-DSP, Instrukcje, Nauka), na końcu Ustawienia. Ctrl+B zwija panel do ikon; poniżej 900 px szerokości panel jest
+poziomym paskiem pod nagłówkiem. Przycisk **Kompiluj i porównaj** i postęp kompilacji są w nagłówku na każdej
+zakładce. Obok jest przełącznik jasnego i ciemnego motywu (zapamiętywany w przeglądarce).
+
+**Paleta poleceń** (Ctrl+K albo pole „Szukaj i polecenia” w nagłówku) przeszukuje zakładki, polecenia (uruchomienie,
+motyw, panel), przykłady, buildy ostatniego porównania (otwiera Potok buildu), grupy instrukcji (np. „smlad”) i funkcje
+CMSIS-DSP (np. „arm_fir_f32”). Wielkość liter i polskie znaki nie mają znaczenia. Strzałki wybierają, Enter otwiera,
+Esc zamyka.
+
+| Skrót | Działanie |
+|---|---|
+| Ctrl+K | paleta poleceń |
+| Ctrl+Enter | kompiluj i porównaj |
+| Alt+1…9 | zakładka o tym numerze w panelu |
+| Ctrl+B | zwiń albo rozwiń panel zakładek |
+| ← → / ↑ ↓ | poprzednia, następna zakładka (gdy fokus jest na panelu) |
+| ? | lista skrótów |
+
 ## Zakładka Kod
 
 Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i porównanie wyjść.
@@ -141,6 +163,59 @@ Dostępne makra: `EXPECT_EQ`, `EXPECT_NE`, `EXPECT_TRUE`, `EXPECT_FALSE`, `EXPEC
 
 Ten sam harness (`runtime/cl_harness.h`) skompilowany bez `CL_SIM` działa na płytce: benchmark mierzy czas licznikiem
 `DWT->CYCCNT` (M3, M4, M7, M33, M55), a liczba nieudanych testów trafia do `cl_tests_failed`.
+
+## Zakładka Przegląd
+
+Pulpit ostatniego porównania. Bez wyników pokazuje trzy kroki na start i przykłady do otwarcia jednym kliknięciem.
+
+![Przegląd](img/przeglad.png)
+
+- **Liczby na górze**: najszybszy build (cykle, czas przy zegarze rdzenia), najmniejszy flash, testy, zgodność wyjść
+  i liczba spraw do sprawdzenia (błędy i ostrzeżenia; ta sama liczba jest na znaczku przy zakładce).
+- **Wnioski**, od najważniejszych: nieudane buildy, niezaliczone testy, różne wyjścia, przeciążenie przerwaniami;
+  potem najszybszy build, porównania wariantów kodu (para buildów z tą samą konfiguracją: średnia geometryczna
+  przyspieszenia, zakres, liczba par na korzyść), wpływ opcji (`-flto`, `-O2` kontra `-Os`, FPU kontra soft-float:
+  pary buildów różniące się tylko tą opcją) i kompromis rozmiar–czas. Dla wybranego buildu także programowa
+  arytmetyka float/double, dominujący przestój, skoki do niewyrównanych instrukcji, zapisy pod adresem 4n+2 (poza
+  modelem), czas zależny od danych i wolne pierwsze wywołanie. Każdy wniosek prowadzi do zakładki ze szczegółami.
+- **Ranking**: 16 najszybszych buildów z krotnością najszybszego, flashem, testami i oznaczeniem frontu Pareto
+  (żaden inny build nie jest jednocześnie szybszy i mniejszy). Gdy buildy mają różne rdzenie, ranking porównuje czas,
+  nie cykle. Kliknięcie wiersza wybiera build do analizy.
+- **Skrót wybranego buildu**: podział cykli (wykonanie i przestoje) i rodzaje instrukcji.
+
+## Zakładka Analiza
+
+Jeden build (wybór w prawym górnym rogu, domyślnie najszybszy) i jeden benchmark w głąb.
+
+![Analiza](img/analiza.png)
+
+- **Gdzie idą cykle**: wykonanie instrukcji i przestoje potoku według przyczyny, przy każdej przyczynie porada.
+- **Rodzaje instrukcji**: cykle wykonania (bez przestojów) według rodzaju: ALU, mnożenie i dzielenie, odczyty,
+  zapisy, skoki, FPU (obliczenia oraz pamięć i przesłania), Helium. Na M7 suma bywa większa niż czas (dual-issue).
+  Pod tabelą udział programowej arytmetyki float/double (`__aeabi_*`), jeśli jest.
+- **Najdroższe funkcje** z kategorią jak w zakładce ELF i czas według kategorii (Twój kod, CMSIS-DSP, biblioteki,
+  harness). Po LTO kod benchmarku bywa wstawiony do `main` z harnessu; Potok pokazuje go z liniami Twojego pliku.
+- **Pętle** w najdroższych funkcjach (skoki wstecz): liczba instrukcji, iteracji (wykonania skoku zamykającego
+  pętlę), cykle na obieg i udział w czasie.
+- **Wyrównanie celów skoków**: skok do 32-bitowej instrukcji leżącej pod adresem 4n+2 trwa o cykl dłużej (TRM M4,
+  sprawdzone na NUCLEO-G474RE). Tabela pokazuje każde takie miejsce w pomiarze (początek pętli, wejście do funkcji,
+  powrót z wywołania, inny cel skoku), liczbę wykonań i koszt. „Sprawdź eksperymentem” przelicza program z modelem bez
+  tej kary; zysk równa się sumie z tabeli. Jak poprawić: GCC `-falign-loops=4` (przy `-O2` i `-O3`; przy `-Os` GCC
+  ignoruje wyrównanie), clang wyrównuje pętle sam.
+- **Poza modelem: instrukcje pamięci i FPU pod 4n+2** (M4, M33): na płytce ciągi 32-bitowych odczytów, zapisów
+  i VMUL (LDR.W, STR.W, VLDR, VSTR) leżące pod adresem 4n+2 trwały dłużej niż pod 4n. Panel liczy wykonania takich
+  instrukcji i podaje górną granicę, o ile płytka może być wolniejsza: do 0,3 cyklu na wykonanie (w kernelach
+  zmierzonych na płytce od 0 do 0,26). Tabela pętli pokazuje, ile takich instrukcji na obieg leży pod 4n+2 teraz
+  i ile zostałoby po przesunięciu pętli o 2 bajty. Przy flashu bez ART granicy nie ma (płytka nie pokazała tam kary).
+- **Co jeśli: zegar i pamięć flash**: przycisk przelicza ten sam program przy 16, 34, 68, 102, 136 i 170 MHz
+  z wait-states STM32G4 (RM0440, zakres 1 w trybie boost: 0 WS do 34 MHz, potem +1 co 34 MHz) i akceleratorem ART,
+  przy 170 MHz także bez ART i z kodem w RAM. Flash liczy model pamięci STM32G4 (jak preset w Ustawieniach). Tabela:
+  cykle, czas, przestoje pobierania. Model buildu się nie zmienia.
+- **Zmienność i budżet czasu**: przy kilku pomiarach (Co mierzymy → Zaawansowane) min, średnia, max, pierwszy
+  (zimny) pomiar i czas każdego pomiaru. Kalkulator budżetu: przy podanej liczbie wywołań na sekundę obciążenie CPU
+  (także w najgorszym przypadku) i największa liczba wywołań, na jaką starczy czasu.
+- **Pewność modelu**: co dla rdzenia buildu sprawdzono na płytce, a co pochodzi z TRM, innych dokumentów Arm, modelu
+  potoku GCC albo założeń (liczba parametrów według źródła; szczegóły w Ustawieniach).
 
 ## Zakładka Porównanie
 
@@ -428,3 +503,9 @@ Kompilatory, parametry modeli rdzeni (z oznaczeniem źródła każdej wartości 
 pamięć i magistrala, mnożenie/dzielenie/ALU, FPU, Helium, przerwania) i model pamięci:
 idealna, flash z wait-state'ami i akceleratorem ART, cache I/D (M7) albo TCM. Zmiana modelu przelicza wyniki
 bez ponownej kompilacji. Opis modeli: [timing-model.md](timing-model.md).
+
+Dla Cortex-M4 przycisk **STM32G4 (NUCLEO-G474RE)** ustawia model pamięci dopasowany do pomiarów na tej płytce:
+flash czytany po 64 bity, ART z I-cache 1 KB i D-cache 256 B, bufor pobrań rdzenia (3 słowa), kod w SRAM1 przez
+magistralę S i cykl za zmianę pamięci na matrycy magistral; wait-state'y według zegara modelu. Rozwijana sekcja
+„Zaawansowane” pokazuje te parametry z zakresem, wartością STM32G4 i źródłem (RM0440 albo pomiar). Bufor pobrań 0
+wyłącza model jednostki pobierania (prostszy model linii 128-bit, jak przed wersją 3.0).

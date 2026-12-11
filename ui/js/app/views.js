@@ -1744,7 +1744,7 @@
     };
 
     el.innerHTML = `<section class="band potok">
-    <div class="head2"><div><h1>Potok: ${esc(m.label)}</h1><p class="lede">${m.core.dual ? 'Model Cortex-M7: 6 etapów, dual-issue (instrukcje w parze oznaczone ∥), predykcja skoków.' : m.core.m55 ? 'Model Cortex-M55: 4 etapy, pary instrukcji 16-bitowych (∥), Helium w taktach po 64 bity (wektor 128-bit = 2 takty), nakładanie się instrukcji wektorowych z różnych potoków, pętle LE/LETP bez kary po pierwszej iteracji.' : 'Model in-order ' + esc(m.core.name) + ' (' + m.core.stages + ' etapy).'} Najedź na komórkę, żeby zobaczyć, czemu instrukcja czekała.</p></div>
+    <div class="head2"><div><h1>Potok: ${esc(m.label)}</h1><p class="lede">${m.core.dual ? 'Model Cortex-M7: 6 etapów, dual-issue (instrukcje w parze oznaczone ∥), predykcja skoków.' : m.core.m55 ? 'Model Cortex-M55: 4 etapy (FPU i Helium: 5), pary instrukcji 16-bitowych (∥), Helium w taktach po 64 bity (wektor 128-bit = 2 takty), nakładanie się instrukcji wektorowych z różnych potoków, pętle LE/LETP bez kary po pierwszej iteracji.' : 'Model in-order ' + esc(m.core.name) + ' (' + m.core.stages + ' etapy).'} Najedź na komórkę, żeby zobaczyć, czemu instrukcja czekała.</p></div>
     <div class="row"><label class="fld">Build <select id="pkSel">${ks.map((k) => `<option value="${esc(k)}"${k === ps.key ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label>
     ${benches.length > 1 ? `<label class="fld">Benchmark <select id="pbSel">${benches.map((x, i) => `<option value="${i}"${i === ps.bench ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>` : ''}</div></div>
     <div class="panel ptarget"><h2>Co analizuję</h2>

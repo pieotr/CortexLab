@@ -19,41 +19,70 @@ Model to scoreboard:
    następnego odczytu nie kosztuje dodatkowego cyklu (TRM M3 r2p0 1.3: „address generation forwarding for pointer
    indirection”); taki odczyt tylko nie nakłada się z poprzednim (punkt 4).
 4. Sąsiednie odczyty LDR nakładają fazy adresu i danych: N niezależnych odczytów kosztuje N+1 cykli. Tak samo po
-   LDR nakładają się STR z przesunięciem rejestrowym i LDREX/STREX (TRM M3 3.3.2, M4 3.3.3). Nakładanie przerywa odczyt
-   z zapisem bazy (TRM M3 r2p0 18.3: „LDR Rx!,[any] is not normally pipelined”), adres zależny od poprzedniego odczytu,
-   LDR PC, a po STR z przesunięciem rejestrowym nic się nie nakłada. Pojedynczo: STR z przesunięciem stałym 1 cykl, STR z przesunięciem rejestrowym
-   2, STREX 2.
+   odczycie nakładają się zapisy i LDREX/STREX (TRM M3 3.3.2, M4 3.3.3: „if the next instruction is an LDR or STR … one
+   cycle is removed from the cost of the next instruction”): STR z przesunięciem stałym i VSTR zaraz po LDR/VLDR
+   kosztują 0 cykli, STR z przesunięciem rejestrowym 1. Pomiar na NUCLEO-G474RE (M4): LDR + STR 2 cykle, LDR + STR +
+   ADDS 3, STR + LDR 2, 32-bitowe LDR.W + STR.W 2, VLDR + VSTR 2. Cztery przykłady z TRM M4 3.3.3 zmierzone w tej
+   samej postaci (przypadki `trm_*`): trzy się zgadzają (3, 3 i 4 cykle), a `LDR R0,[R1,R2]; STR R0,[R3,#20]` trwa
+   2 cykle, nie „normally three cycles total” (szczegóły w [SOURCES.md](SOURCES.md)). Nakładanie
+   przerywa adres zależny od poprzedniego odczytu i LDR PC; po zapisie nic się nie nakłada. Odczyt z zapisem bazy
+   (`[Rn,#imm]!`, `[Rn],#imm`) na M3 się nie nakłada (TRM M3 DDI0337I 3.3.2 i r2p0 18.3: „LDR Rx!,[any] is not normally
+   pipelined”), na M4 i M33 tak jak inne odczyty: TRM M4 3.3.3 nie ma tego wyjątku, a pomiar daje 2 cykle za dwa LDRH z
+   zapisem bazy (pętla `dot_q15_c`, przypadek `ldrh_wb2`). Zapisana baza trafia od razu do adresu następnego odczytu: na
+   M4 i M33 seria `LDR r0, [r3], #4` kosztuje 1 cykl na instrukcję (pomiar; parametr `wbAgu` = 0, na M3 model liczy
+   dodatkowy cykl jak dla adresu z ALU). Pojedynczo: STR z przesunięciem stałym 1 cykl, STR z przesunięciem rejestrowym
+   2, STREX 2. Odczyt z obszaru PPB (0xE000_0000–0xE00F_FFFF: DWT, SysTick, NVIC, SCB) na M4 i M33 czeka na zakończenie
+   poprzedniego zapisu i zajmuje jednostkę odczytu/zapisu cykl dłużej (pomiar: LDR DWT_CYCCNT + STR 3 cykle, LDR
+   DWT_CYCCNT + VADD 3, LDR + STR po STR 4); emulowany DWT_CYCCNT zwraca czas, w którym odczyt naprawdę startuje. Po
+   zapisie do PPB następna instrukcja czeka cykl, jeśli zapisuje rejestr rdzenia i nie jest odczytem ani zapisem
+   (pomiar: STR do NVIC_IPR24 + ADDS albo MOV 3 cykle, + NOP 2, przypadki `pst_*`; parametr `ppbSt`).
 5. Niewyrównany LDR/STR/LDRH/STRH (M3/M4/M33) kosztuje +1 cykl (słowo pod adresem parzystym, półsłowo pod
-   nieparzystym) albo +2 (słowo pod adresem nieparzystym).
+   nieparzystym) albo +2 (słowo pod adresem nieparzystym). Na M4 i M33 niewyrównany STR/STRH nie trafia do bufora
+   zapisu: kosztuje tyle co odczyt plus ta kara, a następny odczyt albo zapis nakłada się na niego (pomiar: STR.W pod
+   4n+1 + ADDS 5 cykli, dwa takie STR.W 6, STRH.W pod adres nieparzysty + ADDS 4; parametr `stUnalLd`).
 6. Wykonany skok kosztuje 1+P cykli (P = ponowne napełnienie potoku). Tabele TRM M3/M4 podają P = 1…3 „zależnie od
    wyrównania i szerokości instrukcji docelowej oraz od tego, czy procesor zdąży wcześniej wyznaczyć adres”. Model
    (M3, M4 i, z braku danych, M33):
    - **P = 1** dla skoków, których adres jest znany w dekodowaniu (*branch forwarding*, TRM M3 r2p0 1.4–1.5; tab. 18-1
-     uwaga a: „Taken branches with an immediate are normally 1 cycle of pipeline reload”): B,
-     skoki warunkowe (BNE…), CBZ/CBNZ, BL (PC + stała) i BX LR. Gdy LR zmieniła instrukcja tuż przed BX LR, adres
-     nie jest jeszcze gotowy: P = 2. Zgadza się z pomiarami: pętla SUBS + BPL kosztuje 3 cykle na obrót (strojenie
-     pętli opóźniającej w bibliotece modm: M4 z kodem na magistrali ICode, STM32F303 i G476, oraz M33). Z kodem
-     w SRAM pobieranym przez magistralę System (np. STM32F4, L4) ta sama pętla trwa 4 cykle; model tej kary nie liczy.
+     uwaga a: „Taken branches with an immediate are normally 1 cycle of pipeline reload”): B, skoki warunkowe (BNE…),
+     CBZ/CBNZ, BL (PC + stała) i BX LR. Gdy LR zmieniła instrukcja tuż przed BX LR, adres nie jest jeszcze gotowy:
+     P = 2. Na M4 i M33 wykonany CBZ/CBNZ też ma P = 2 (pomiar: wykonany CBNZ 3 cykle, wykonany B&lt;war&gt; 2;
+     parametr `cbP`). Zgadza się z pomiarami: pętla SUBS + BPL kosztuje 3 cykle na obrót (strojenie pętli opóźniającej w
+     bibliotece modm: M4 z kodem na magistrali ICode, STM32F303 i G476, oraz M33). Z kodem w SRAM pobieranym przez
+     magistralę System (np. STM32F4, L4) ta sama pętla trwa 4 cykle; model tej kary nie liczy.
    - **P = 2** dla skoków liczonych w ALU („ALU branch not forwarded”, TRM M3 rys. 1-2; tab. 18-1 uwaga a: „Taken
      branches with register operand are normally 2 cycles of pipeline reload”): BX Rm, BLX Rm, MOV/ADD PC;
      ISB opróżnia potok tak samo (3 cykle; TRM M4 tab. 3-1: ISB 1+B, „For ISB, the minimum number of cycles is
      equivalent to the number required for a pipeline refill”; TRM M3 r2p0 tab. 18-1 uwaga g: „acts as branch”;
-     P = 2 to założenie).
+     pomiar na M4: 3 cykle).
    - **P = 3** dla skoków przez odczyt: LDR PC 2 + 3 = 5 cykli, TBB/TBH 2 + 1 + 3 = 6 (TRM M3 3.3.2, M4 3.3.3);
      POP/LDM z PC 1+N+3 przez analogię do LDR PC (założenie).
    - **+1**, gdy instrukcją docelową jest 32-bitowa instrukcja pod adresem 4n+2 (potrzebne drugie słowo pobrania),
-     przy czym P nie przekracza 3. TRM M3 r2p0 tab. 18-1 uwaga a: „Pipeline reload is longer when branching to
-     unaligned 32-bit instructions”; wielkość kary (+1) to założenie modelu.
+     przy czym P nie przekracza 3 (na M4 i M33 4: POP {r4, pc} do LDR.W pod 4n+2 trwa na NUCLEO-G474RE cykl dłużej
+     niż do 4n). TRM M3 r2p0 tab. 18-1 uwaga a: „Pipeline reload is longer when branching to unaligned 32-bit
+     instructions”; wielkość kary (+1) potwierdza pomiar na M4 dla celu ALU (`b_unal32`, `loop_unal32`) i dla celu,
+     który jest odczytem (LDR.W i VLDR, także względem PC: przypadki `b42_*` o 1 cykl dłuższe od `b40_*`). Wyjątek:
+     skok, który czekał w dekodowaniu za VSTMIA albo VLDMIA, tej kary nie płaci (`vstm_b42_*`, pętla
+     `matmul_f32_c`; parametr `brSpec`); po pojedynczym VSTR albo STR kara jest (`vstr_b42_*`, `str_b42_ldrw`).
+     Tak samo po ISB.
 
    Poprzednia wersja modelu przyjmowała P = 2 dla wszystkich skoków (parametry `branchP`, `blP`, `bxP`, `popPcP`,
    `alignP` w Ustawieniach pozwalają ją odtworzyć). Nowe wartości dają od 0,4 % mniej cykli (arm_rfft_fast_f32 na M4)
    przez 4,5 % (ta sama funkcja na M3, soft-float) do 11 % (krótka pętla iloczynu skalarnego na M4).
    Blok IT po 16-bitowej instrukcji nie kosztuje nic (folding). DMB/DSB i MRS/MSR 1 cykl (TRM: 1+B oraz „1 albo 2”;
-   model przyjmuje minimum), WFI/WFE 1 cykl plus czas uśpienia.
+   model przyjmuje minimum), WFI/WFE 1 cykl plus czas uśpienia. Na M4 i M33 (pomiar): DSB czeka na zakończenie
+   wcześniejszych zapisów (STR + DSB 3 cykle, STR + DMB 2; parametr `dsbSt`), a WFI/WFE, które nie usypia (zdarzenie
+   już czeka), trwa 2 cykle (`wfiCycles`). Prawdziwy sen nie ma kosztu budzenia (pomiar na M4, noc 10/11.12): WFI
+   i WFE przy DBGMCU_CR.DBG_SLEEP = 0 i przy DBG_SLEEP = 1, obudzone przez SysTick, wchodzą w procedurę 12 taktów po
+   przeładowaniu licznika (LOAD − SYST_CVR w pierwszej instrukcji procedury), tak samo jak bez snu, przy 16 i 170 MHz.
+   CYCCNT liczy także we śnie. Model tak samo: WFI przeskakuje do zdarzenia i od razu zaczyna wejście.
 7. Instrukcje wielocyklowe: LDM/STM/PUSH/POP 1+N, LDRD/STRD 3 (bez nakładania z sąsiadami), dzielenie 2–12 (M3/M4;
-   model: 2 + ⌈b/4⌉, gdzie b to różnica długości dzielnej i dzielnika w bitach; Arm nie publikuje wzoru). Minimum,
-   2 cykle, przy dzielniku większym od dzielnej i przy dzielniku 0 (TRM M3 r2p0 tab. 18-1 uwaga e: „Minimum time is
-   for cases of divisor larger than dividend and divisor of zero”). Na M3 MUL 1, MLA/MLS 2, a długie mnożenia kończą
+   Arm nie publikuje wzoru). M4 i M33 (pomiar na NUCLEO-G474RE): 4 + ⌈q/4⌉, gdzie q to liczba bitów ilorazu
+   (1000/999 → 5, 1000/7 → 6, 0xFFFF/0xFF → 7, 0xFFFFFF/0xFF → 9, 0xFFFFFFFF/3 → 12), 3 przy ilorazie 0 (dzielnik
+   większy od dzielnej), 2 przy dzielniku 0; SDIV liczy z modułów (−1000/7 → 6). M3 (bez pomiaru): 2 + ⌈b/4⌉, gdzie
+   b to różnica długości dzielnej i dzielnika w bitach, minimum 2 cykle przy dzielniku większym od dzielnej i przy
+   dzielniku 0 (TRM M3 r2p0 tab. 18-1 uwaga e: „Minimum time is for cases of divisor larger than dividend and divisor
+   of zero”; na M4 pierwszy z tych przypadków trwa 3). Na M3 MUL 1, MLA/MLS 2, a długie mnożenia kończą
    się wcześniej, gdy oba argumenty mnożenia mają moduł mniejszy niż 2¹⁶ (TRM M3 r2p0 tab. 18-1 uwaga c:
    „ABS(inputs) < 64K terminates early”): UMULL/SMULL 3, w przeciwnym razie 5; UMLAL 4 albo 6, SMLAL 5 albo 7
    (uwaga c: MLAL 4–7, „the signed version is one cycle longer than the unsigned”). Model zna tylko wartości skrajne;
@@ -72,9 +101,14 @@ Model to scoreboard:
    mieszczą się 2 cykle pracy całkowitej. Każda instrukcja FPU, także VLDR/VSTR/VMOV/VMRS, czeka, aż FPU się zwolni.
    Parametr `fpOoo` = 0 odtwarza ACTLR.DISOOFP = 1 (wszystko czeka na FPU).
    VLDR.32 2 (kolejny odczyt LDR/VLDR bez zależności adresu: 1, jak LDR; GCC i pomiary), VLDR.64 3,
-   VLDM/VSTM/VPUSH/VPOP 1+N (N = liczba słów), VSTR 1 (model GCC; tabela TRM podaje 2, do sprawdzenia na płytce).
-   VMOV między rejestrem rdzenia a rejestrem FPU 2 cykle (także para rejestrów ↔ dwa rejestry S albo jeden D),
-   połówka rejestru D (VMOV.32 Dd[x]) 1, VCMP 1, VMRS/VMSR 1.
+   VLDM/VSTM/VPUSH/VPOP 1+N (N = liczba słów), VSTR 1 (pomiar: 4 VSTR = 4 cykle; GCC też 1, tabela TRM podaje 2),
+   zaraz po odczycie 0 (punkt 4).
+   VMOV między jednym rejestrem rdzenia a rejestrem S 1 cykl (pomiar na NUCLEO-G474RE: VMOV r0, s8 + ADDS z r0
+   2 cykle, dwa VMOV 2, VMOV s0, r1 + VADD 2; tabela TRM M4 7-1 podaje 2), para rejestrów rdzenia ↔ dwa rejestry S
+   albo jeden D 2 (TRM; pomiar VMOV r0, r1, d4 + ADDS 3), połówka rejestru D (VMOV.32 Dd[x]) 1 (TRM; pomiar
+   z ADDS 2), VCMP 1, VMRS/VMSR 1. VMRS czeka na wynik każdej wcześniejszej operacji arytmetycznej FPU, bo ta może
+   ustawić flagi FPSCR (pomiar na M4: VADD + VMRS r0, FPSCR 3 cykle, VDIV + VMRS 16; parametr `vmrsWait`; bez niego
+   tylko na VCMP i VMSR).
 
 M0 i M0+ nie nakładają odczytów (każdy LDR/STR 2 cykle), skok kosztuje 3 (M0) albo 2 (M0+) cykle, BL 4 albo 3,
 POP z PC 4+N albo 3+N (N liczy także PC). MRS/MSR, DMB/DSB/ISB trwają 4 (M0) albo 3 (M0+) cykle, WFI/WFE 2, MULS 1
@@ -85,18 +119,19 @@ wyrównania do rozmiaru dostępu wymagają LDM/STM, LDRD/STRD, LDREX/STREX, LDA/
 oraz zapisy Helium (w sprzęcie UsageFault); zwykłe LDR/STR/LDRH/STRH od M3 mogą być niewyrównane.
 
 **M33**: ARM nie publikuje czasów instrukcji. Model używa wartości M4 (jednocyklowy MAC, +1 za adres z wyniku ALU, te
-same reguły P i nakładania FPU) i FPv5 zamiast FPv4. Potok M33 też ma trzy etapy, ale podzielone inaczej niż w M4 (karta
-katalogowa Arm Cortex-M33, rys. 3; „Cortex-M for Beginners”: „redesigned efficient pipeline”): pobranie z kolejką 5
-instrukcji 16-bitowych, „Decode and Simple Execute” (ALU, przesunięcia, generowanie adresu) i „Complex Execute” (SIMD,
-MAC, dzielenie, jednocyklowe mnożenie 32×32). Wynik MUL/MAC i instrukcji SIMD może więc być gotowy cykl później niż w
-M4, a adres z wyniku ALU bez kary. Arm nie podaje tego liczbami, więc model zostaje przy wartościach M4; rozstrzygną to
-przypadki kalibracyjne `muls`, `mla`, `smlad`, `agu` i `lsl_use`. Ograniczone równoległe wydawanie par instrukcji
-16-bitowych („limited dual issue”, karta katalogowa M33 i Generic User Guide) nie jest modelowane, bo Arm nie publikuje
-reguł parowania. Oszacowanie górne na śladach z emulatora: gdyby M33 parował jak M55 (druga instrukcja z klasy „11” SOG
-M55, bez zależności), w arm_rfft_fast_f32, arm_cfft_q31, arm_fir_f32 i arm_dot_prod_f32 odpadłoby 0,1–1,3 % cykli; gdyby
-parował każde dwie niezależne jednocyklowe instrukcje 16-bitowe (poza parą odczyt/zapis), do 9 % (cfft_q31). Dla kodu
-sterującego z wieloma krótkimi instrukcjami różnica może być większa. Model M33 może więc zawyżać liczbę cykli;
-przypadek `alu_pair` w zestawie kalibracyjnym pokazuje, czy rdzeń paruje.
+same reguły P i nakładania FPU, także wartości zmierzone na NUCLEO-G474RE: VMOV, dzielenie, odczyty z zapisem bazy, PPB,
+leniwe odkładanie FPU, liczenie wejścia i powrotu z przerwania) i FPv5 zamiast FPv4. Potok M33 też ma trzy etapy, ale
+podzielone inaczej niż w M4 (karta katalogowa Arm Cortex-M33, rys. 3; „Cortex-M for Beginners”: „redesigned efficient
+pipeline”): pobranie z kolejką 5 instrukcji 16-bitowych, „Decode and Simple Execute” (ALU, przesunięcia, generowanie
+adresu) i „Complex Execute” (SIMD, MAC, dzielenie, jednocyklowe mnożenie 32×32). Wynik MUL/MAC i instrukcji SIMD może
+więc być gotowy cykl później niż w M4, a adres z wyniku ALU bez kary. Arm nie podaje tego liczbami, więc model zostaje
+przy wartościach M4; rozstrzygną to przypadki kalibracyjne `muls`, `mla`, `smlad`, `agu` i `lsl_use`. Ograniczone
+równoległe wydawanie par instrukcji 16-bitowych („limited dual issue”, karta katalogowa M33 i Generic User Guide) nie
+jest modelowane, bo Arm nie publikuje reguł parowania. Oszacowanie górne na śladach z emulatora: gdyby M33 parował jak
+M55 (druga instrukcja z klasy „11” SOG M55, bez zależności), w arm_rfft_fast_f32, arm_cfft_q31, arm_fir_f32 i
+arm_dot_prod_f32 odpadłoby 0,1–1,3 % cykli; gdyby parował każde dwie niezależne jednocyklowe instrukcje 16-bitowe (poza
+parą odczyt/zapis), do 9 % (cfft_q31). Dla kodu sterującego z wieloma krótkimi instrukcjami różnica może być większa.
+Model M33 może więc zawyżać liczbę cykli; przypadek `alu_pair` w zestawie kalibracyjnym pokazuje, czy rdzeń paruje.
 
 ## Cortex-M7: dual-issue
 
@@ -232,35 +267,114 @@ Wykorzystanie potoku = ideał / rozgrzany, CPI = cykle / instrukcje.
 | Model | Zachowanie |
 |---|---|
 | idealna | brak oczekiwania (RAM, trafienia w ART); **domyślna dla M0–M33**: wszystkie liczby w tym opisie zakładają kod i dane w pamięci bez wait-state'ów (0 WS) |
-| flash | wait-state'y (domyślnie 5, jak STM32F4 przy 168 MHz) dla linii 128-bitowych; akcelerator ART (bufor instrukcji 64 linie, danych 8 linii) ukrywa je przy powtórnym dostępie; dostęp sekwencyjny jest częściowo ukryty przez prefetch |
+| flash | wait-state'y (domyślnie 5, jak STM32F4 przy 168 MHz). Bez bufora pobrań (`fetchQ` = 0, domyślnie): linie 128-bitowe, akcelerator ART (bufor instrukcji 64 linie, danych 8 linii) ukrywa wait-state'y przy powtórnym dostępie, dostęp sekwencyjny jest częściowo ukryty przez prefetch. Z buforem pobrań (`fetchQ` > 0, ustawienie „STM32G4”): model jednostki pobierania rdzenia, flasha 64-bitowego, ART i magistral, opisany niżej |
 | cache | M7 i M55: cache I dwudrożny i D czterodrożny (TRM M7 5.9, TRM M55 10.9; domyślnie po 16 KB, linia 32 B, w zbiorze LRU — założenie, Arm nie opisuje algorytmu wymiany), kara za chybienie 10 cykli; dotyczy flash, AXI SRAM, SRAM1–3 i pamięci zewnętrznej (mapa adresów STM32H7) |
 | TCM | brak oczekiwania (domyślny dla M7) |
 
 Wartości są edytowalne w Ustawieniach. Na płytce flash ma wait-state'y przy wyższych taktowaniach (STM32F4 przy
 168 MHz: 5, G4 przy 170 MHz: 4, L4 przy 80 MHz: 4); prefetch i ART ukrywają je w kodzie liniowym i w małych pętlach,
-ale nie po każdym skoku. Wyniki z płytki porównuj z modelem „idealna” tylko przy 0 WS (niskie taktowanie albo kod
-w SRAM/CCM), patrz [calibration.md](calibration.md).
+ale nie po każdym skoku. Wyniki z płytki porównuj z modelem „idealna” przy 0 WS (niskie taktowanie albo kod
+w CCM), a na STM32G4 przy 170 MHz z ustawieniem „STM32G4”, patrz [calibration.md](calibration.md).
+
+### STM32G4: flash 64-bitowy, ART, magistrale
+
+Ustawienie „STM32G4” (`CL.Timing.MEM_G4`: ws = 4, ART włączony, `fetchQ` = 3) liczy dostęp do pamięci tak jak
+układ: rdzeń pobiera kod słowami 32-bitowymi z jednego źródła naraz, a flash, ART i magistrale odpowiadają z własnymi
+opóźnieniami. Reguły i ich źródła (RM = RM0440; „pomiar” = przypadki z [calibration.md](calibration.md),
+NUCLEO-G474RE, 10/11.12.2026; parametry z etykietami i źródłami w `CL.Timing.MEM_META`):
+
+- **Bufor pobrań rdzenia**: 3 słowa 32-bitowe (`fetchQ`; pomiar, faza D: `b_al32`, `b_unal16`, `dual_mov_b`,
+  `loop_al32`, `loop_unal32`; 2 i 4 słowa pasują gorzej). Rdzeń pobiera jedno słowo naraz i nie przerywa
+  rozpoczętego pobrania; wykonany skok kasuje słowa pobrane naprzód i żąda celu cykl przed swoim wykonaniem (wcześniej,
+  gdy skok czekał w dekodowaniu: `brHide`).
+- **Flash**: odczyt ma 64 bity (`fline` = 8 B, RM 3.3.2) i trwa ws + 1 cykli (RM 3.3.3); ostatnio przeczytana linia
+  zostaje w buforze (trafienie: 1 cykl). Kod liniowy bez ART kosztuje 6 cykli na 8 B (D: `alu` 1,5 cykla na ADDS,
+  `add32` 3 na ADD.W).
+- **ART** (RM 3.3.3, 3.3.4): I-cache 1 KB (`artLines` = 64 × 16 B; model: LRU w kawałkach 64-bitowych; XC najlepiej
+  zgadza się właśnie przy 1 KB), prefetch następnej linii, gdy port flasha jest wolny (kod liniowy spoza cache: 8 B na
+  5 cykli, XC: `cl_fir4` 60, `cl_mm4` 50 cykli na obieg). D-cache 8 linii × 4 × 64 bity (`dLines`, `dcLine` = 32 B;
+  bity ważności co 64 bity, LRU linii). Odczyt danych z flasha wyprzedza prefetch, który jeszcze nie ruszył, a czeka
+  na odczyt już trwający (założenie dopasowane do `ldr_flash*`, `vldr_flash`). Bez ART dane mają własny bufor jednej
+  linii.
+- **Kod w SRAM1 przez magistralę S** (faza F): jedno pobranie naraz, słowo kodu kosztuje 1 + `sFetch` cykli
+  (`sFetch` = 1; pomiar: `add32` 2 cykle, `vadd_x4` 8, `b_fwd` 4), faza adresu pobrania wypada `sOff` = 1 cykl po
+  żądaniu. Dane na magistrali S czekają na wolny slot pobrania (`vldr_x4` 8, `ldr_x4` 6, `ldr_use` 4); przy kodzie
+  w SRAM kolejne dostępy do danych też idą po kolei (`str_ldr`, `ldr_str` 3).
+- **Matryca magistral** (`swPen` = 1; w kalibracji także w modelu „idealna” fazy X16): dostęp, którego faza adresu
+  wypada w fazie danych poprzedniego dostępu do innego slave'a (flash, CCM SRAM, SRAM1, SRAM2, peryferia; mapa
+  pamięci RM 2.1, 2.2), czeka 1 cykl, jeśli poprzedni dostęp też był nakładany albo bieżący jest zapisem (pomiar X16:
+  `ldr_flash_ldr`, `str_ldr_flash`, `s2_s_ld`, `s_s2_st`, `l_s_st`; bez kary: `f_s_ld`, `s_f_ld`). PPB nie jest
+  slave'em matrycy (prywatna magistrala rdzenia) i nie płaci (faza G: przypadki `la_*`).
+
+Zgodność z płytką (raport gcc z 11.12.2026, ponowna analiza `board.py --reanalyze`; w nawiasach program z clanga):
+
+| Faza | Warunki | Wcześniej | Model „STM32G4” |
+|---|---|---|---|
+| C | 170 MHz, 4 WS, ART | 91/91 | 91/91 |
+| D | 170 MHz, 4 WS, bez ART | 21/91 | 84/91 (84) |
+| E | 170 MHz, kod w CCM SRAM (ICode/DCode), ART | 91/91 | 91/91 |
+| F | 170 MHz, kod w SRAM1 | 31/91 (model „idealna”) | 79/91 (82) |
+| X16 | 16 MHz, 0 WS (`swPen`) | 284/349 | 294/349 (296) |
+| XC | 170 MHz, 4 WS, ART | 256/349 | 293/349 (297) |
+| XD | 170 MHz, 4 WS, bez ART | 42/349 | 240/349 (257) |
+| G170 | wyjątki, 170 MHz, ART | 139/178 | 133/178 (132) |
+
+Kernele przy 170 MHz z ART (H170, płytka − model, gcc): `arm_fir_f32` +337 → +211, `arm_cfft_f32` +583 → +201,
+`arm_biquad_cascade_df1_f32` +145 → +133, funkcje w C −7…+21 → +1…+13. Program z clanga: `arm_cfft_f32` +935 → +241,
+`arm_biquad_cascade_df1_f32` +252 → −1, `arm_fir_f32` +829 → +545. Reszta to głównie kara za 32-bitowe instrukcje pod
+4n+2, widoczna też przy 0 WS (H16: `arm_fir_f32` +213, `arm_biquad_cascade_df1_f32` +131; sekcja „Niepewności”).
+
+Różnice, które zostały:
+
+- D (7): `bl_pushpop` −3 (model wolniejszy), `b_unal32` −0,5, `ldrh_wb2` +0,4, `ldr_unal` +0,25, reszta ±0,1.
+- F (12): dostępy wielosłowowe (`vldm4`, `vldr64` +1, `vpush_vpop4` +2), `ldr_unal` +2,5, `str_x2` +0,75, odczyt
+  zależny od odczytu (`ldr_ldr_dep`, `dual_add_ldr` +1), `bl_pushpop` +1.
+- XD (109): 77 różni się o najwyżej 0,5 cykla na kopię. To skutki brzegowe: koszt kopii liczony jest z różnicy bloków
+  N1 i N2, a położenie granic linii 8 B względem początku bloku zmienia pobieranie pierwszej i ostatniej kopii.
+  Większe: literały (`ldr_lit` +2, `ldr_litw`, `ldr_lit_x2` +1), `tbb` +2, `tbh` +3, `fir_outer8` +17.
+- XC (56): CCM SRAM +1 w 16 przypadkach i ciągi pod 4n+2 (`u_*`, `a_*`; te same różnice co X16, sekcja
+  „Niepewności”), `crc_iter` +11, `fir_outer8` +13…+19, literał po skoku (`b42_vldr_pc`, `b42_ldrw_pc` +4), `tbb` +3,
+  `ldr_flash_s32` i `ldr_flash_s128` +2,4.
+- G170: pozycje bazowe `cpsie_base` i `ret_base`, od których liczy się kilkanaście pozostałych. Kod jednej rundy
+  pomiaru wyjątków jest większy niż 1 KB, więc LRU modelu usuwa go z I-cache między rozgrzewką a pomiarem (`ret_base`:
+  model 21, płytka 8; z I-cache ≥ 8 KB model daje 5). Na płytce część kodu przetrwa, czyli wymiana w I-cache ART nie
+  działa jak czyste LRU; algorytmu wymiany nie ustalono.
 
 ## Przerwania (NVIC)
 
 `ui/js/emu/nvic.js` modeluje: priorytety (2 bity na M0/M0+, 4 bity na pozostałych), PRIMASK, BASEPRI, FAULTMASK,
 SysTick, SVC i PendSV, rejestry ISER/ICER/ISPR/ICPR/IPR/STIR/SHPR/ICSR/VTOR/FPCCR.
 
-- **Wejście**: odłożenie ramki 8 słów (R0–R3, R12, LR, PC, xPSR) z wyrównaniem do 8 bajtów, EXC_RETURN w LR,
-  pobranie wektora. Koszt (pamięć bez wait-state'ów): M0 16 (blog Arm o opóźnieniu przerwań), M0+ 15 (TRM M0+ 3.6.1:
-  „The worst case interrupt latency … is 15 cycles”), M3 i M4 12 (TRM M3 i M4 3.9.2), M33 12 i M7 12 (dane Arm),
-  M55 12 (założenie).
+- **Wejście**: odłożenie ramki 8 słów (R0–R3, R12, LR, PC, xPSR) z wyrównaniem do 8 bajtów, EXC_RETURN w LR, pobranie
+  wektora. Koszt (pamięć bez wait-state'ów): M0 16 (blog Arm o opóźnieniu przerwań), M0+ 15 (TRM M0+ 3.6.1: „The worst
+  case interrupt latency … is 15 cycles”), M3 i M4 12 (TRM M3 i M4 3.9.2), M33 12 i M7 12 (dane Arm), M55 12
+  (założenie). Na M3, M4 i M33 czas wejścia liczy się od początku instrukcji, przy której przerwanie zostało przyjęte;
+  gdy czekało zablokowane przez PRIMASK, BASEPRI albo FAULTMASK, od początku odblokowującego CPSIE i albo MSR. Zanim
+  procesor wejdzie do procedury, wykonują się jeszcze instrukcje z następnych 4 bajtów (dwie 16-bitowe, jedna 32-bitowa,
+  także ISB), ale nie CPSID: przerwanie między CPSIE i a CPSID i jest przyjmowane (AN321 §4.7: „can execute up to TWO
+  additional instructions before entering the interrupt service routine”). Pomiar na NUCLEO-G474RE: pierwsza instrukcja
+  procedury startuje 12 cykli po początku CPSIE i albo MSR PRIMASK, niezależnie od tego, czy w tym czasie wykonały się
+  dwie instrukcje 16-bitowe, LDR.W czy ISB. Na M3 model robi to samo (założenie, ten sam tekst TRM). EXC_RETURN w LR:
+  Armv6-M i Armv7-M 0xFFFFFFF1 / F9 / FD (procedura / wątek z MSP / wątek z PSP; z ramką FPU E1 / E9 / ED), Armv8-M bez
+  TrustZone (M33, M55, stan Non-secure) 0xFFFFFFB0 / B8 / BC, z ramką FPU A0 / A8 / AC (ARMv7-M ARM B1.5.8, Armv8-M ARM
+  DDI0553B.z, pseudokod `PushStack` i `ExceptionTaken`). Powrót rozpoznaje instrukcja (BX, POP, LDM, LDR do PC w trybie
+  procedury), a nie sam adres; niepoprawna wartość daje UsageFault INVPC.
 - **Wyjście**: zdjęcie ramki. M3 12 cykli (TRM M3 3.9.2: „Returns from interrupts similarly take twelve cycles”),
   M4 10 (TRM M4 3.9.2: „ten cycles”). Na M0, M0+, M33, M7 i M55 Arm nie podaje liczby: model przyjmuje koszt równy
-  wejściu (założenie).
+  wejściu (założenie). Na M3, M4 i M33 ten czas obejmuje samą instrukcję powrotu i napełnienie potoku: liczy się
+  od początku BX LR, a przy POP/LDM z PC od końca odczytów (1+N cykli). Pomiar na NUCLEO-G474RE: wątek wraca 10 cykli
+  po starcie BX LR i 10 po odczytach POP {r4, pc}, tail-chaining zaczyna procedurę 6 cykli po starcie BX LR;
+  wyrównanie adresu powrotu nie zmienia czasu.
 - **Ramka FPU**: gdy przerwany kod używał FPU (CONTROL.FPCA = 1), ramka ma 26 słów (S0–S15, FPSCR i słowo
   rezerwowe); rejestry są naprawdę zapisywane i odtwarzane. Zapis i odczyt rejestrów FPU kosztują po 17 cykli
   (M4: TRM 3.9.2 podaje wejście 29 = 12 + 17 przy aktywnym kontekście FPU bez leniwego odkładania i powrót 27 = 10 + 17;
-  na M33 i M7 17, na M55 18 to założenia).
-  - Leniwe odkładanie (FPCCR.LSPEN = 1, domyślnie): wejście rezerwuje miejsce, a zapis (17 cykli) następuje dopiero
-    przy pierwszej instrukcji FPU w procedurze. Wyzwala go także pierwsza instrukcja FPU procedury o wyższym
-    priorytecie, która wywłaszczyła procedurę bez FPU: FPCAR wciąż wskazuje miejsce w pierwszej ramce (AN298, rozdz. 3,
-    rys. 5). Gdy procedura nie użyła FPU, powrót nie odtwarza rejestrów FPU i kosztuje tyle, co zwykły (AN298: LSPACT).
+  na M33 i M7 17, na M55 18 to założenia). Pomiar na NUCLEO-G474RE potwierdza 29 i 27.
+  - Leniwe odkładanie (FPCCR.LSPEN = 1, domyślnie): wejście rezerwuje miejsce, a zapis następuje dopiero przy pierwszej
+    instrukcji FPU w procedurze. Trwa on 19 cykli na M4 (pomiar na NUCLEO-G474RE: pierwsza instrukcja FPU procedury trwa
+    o 19 cykli dłużej niż bez zapisu; parametr `irqLazySave`) i, przez analogię, na M33; na M7 i M55 tyle co zapis przy
+    wejściu. Wyzwala go także pierwsza instrukcja FPU procedury o wyższym priorytecie, która wywłaszczyła procedurę bez
+    FPU: FPCAR wciąż wskazuje miejsce w pierwszej ramce (AN298, rozdz. 3, rys. 5). Gdy procedura nie użyła FPU, powrót
+    nie odtwarza rejestrów FPU i kosztuje tyle, co zwykły (AN298: LSPACT).
   - FPCCR.LSPEN = 0: rejestry FPU zapisywane przy wejściu (M4: 29 cykli) i odtwarzane przy powrocie (27).
   - Tail-chaining zeruje CONTROL.FPCA tak jak zwykłe wejście (ARMv7-M ARM B1.5.6 i B1.5.12: TailChain wywołuje
     ExceptionTaken), więc procedura, do której przeszedł tail-chaining, zaczyna bez kontekstu FPU.
@@ -273,13 +387,34 @@ SysTick, SVC i PendSV, rejestry ISER/ICER/ISPR/ICPR/IPR/STIR/SHPR/ICSR/VTOR/FPCC
 - **Późne zgłoszenie** (*late arrival*): zgłoszenie o wyższym priorytecie grupowym, które przyjdzie w czasie wejścia
   (zanim ruszy pierwsza instrukcja procedury), przejmuje rozpoczęte wejście: ramka nie jest odkładana drugi raz,
   procesor pobiera nowy wektor, a pierwotne przerwanie czeka i wchodzi potem przez tail-chaining (TRM M3 r2p0 5.7,
-  ARMv7-M i ARMv6-M ARM B1.5.11). Koszt w modelu: procedura późnego przerwania startuje po pełnym czasie wejścia,
-  ale nie wcześniej niż 6 cykli (jak tail-chaining) po zgłoszeniu (założenie; Arm nie podaje liczby).
+  ARMv7-M i ARMv6-M ARM B1.5.11). Koszt: procedura późnego przerwania startuje po pełnym czasie wejścia, ale nie
+  wcześniej niż 8 cykli po zgłoszeniu na M4 (pomiar na NUCLEO-G474RE, pozycje `la_NN`: SysTick przychodzi w czasie
+  wejścia do przerwania o niższym priorytecie; parametr `irqLate`) i przez analogię na M33, a 6 cykli (jak
+  tail-chaining, założenie; Arm nie podaje liczby) na pozostałych rdzeniach. Na M4 zgłoszenie w ostatnich 2 cyklach
+  wejścia nie jest już późnym zgłoszeniem (`lateCut`): wywłaszcza nową procedurę drugim odłożeniem ramki, 12 cykli
+  po zgłoszeniu, przed jej pierwszą instrukcją, a w ostatnim cyklu wejścia po niej (`firstCut`).
 - **Zgłoszenie w czasie powrotu** (*pop pre-emption*): przerwanie, które przyjdzie w czasie zdejmowania ramki
   i może wywłaszczyć przerwany kod, przerywa powrót i jest obsługiwane jak tail-chaining (TRM M3 r2p0 5.8.1: „abandons
   the stack pop, rewinds the stack pointer, and services the exception as a tail-chain case”; ARMv7-M ARM B1.5.12).
-  Model: procedura startuje 6 cykli po zgłoszeniu (założenie). Na M0/M0+ model postępuje tak samo; ARMv6-M ARM
-  na to pozwala, TRM M0/M0+ tego nie opisuje.
+  Procedura startuje 8 cykli po zgłoszeniu na M4 (pomiar `la_NN`) i M33, 6 na pozostałych rdzeniach (założenie).
+  Na M0/M0+ model postępuje tak samo; ARMv6-M ARM na to pozwala, TRM M0/M0+ tego nie opisuje.
+- **Zgłoszenie tuż przed powrotem** (M4, pomiar `la_31`–`la_33`; M33 przez analogię): przerwanie o wyższym
+  priorytecie, które przyjdzie, gdy jedną z dwóch następnych instrukcji procedury jest jej powrót (BX LR,
+  POP {…, pc}), nie wywłaszcza jej. Procedura kończy się, a przerwanie wchodzi przez tail-chaining 8 cykli po
+  zgłoszeniu (parametr `retLook`). Na płytce: SysTick 1–3 cykle przed BX LR procedury kończącej się
+  LDR.W (DWT), STR, BX LR.
+- **Moment przyjęcia** (M4, pomiar; M33 przez analogię): wejście zaczyna się w chwili zgłoszenia, także w środku
+  instrukcji albo w czasie jej oczekiwania (np. VDIV czekającej na FPU). UDIV/SDIV są porzucane i po powrocie
+  wykonują się od nowa. LDM/STM/PUSH/POP są przerywane i po powrocie dokańczane (adres powrotu wskazuje na nie):
+  cykle wykonane przed wejściem nie powtarzają się. Pomiar 2026-12-11 (`st_ldm_N.end`: SysTick w każdym z 9 cykli
+  LDM z 8 rejestrami w ciągu 40 takich LDM): cały ciąg trwa na płytce 401 cykli niezależnie od miejsca przerwania,
+  tylko przy dwóch miejscach 398 i 399. Gdyby LDM wykonywał się od nowa, trwałby 402–409. Model liczy 401 (emulator
+  wykonuje LDM jeszcze raz, ale bez cykli sprzed wejścia: `contCredit` w `nvic.js` i `timing.js`; test w
+  `tests/js/emulator.test.js`). Skąd 2–3 cykle mniej w dwóch miejscach, pomiar nie mówi. Pozostałe instrukcje kończą się
+  w czasie odkładania ramki (parametr `irqAtPend`; pozycje `win_*` i `st_*`: opóźnienie SysTick jest stałe w ciągach
+  UDIV, LDM i VDIV). Zapis ustawiający oczekiwanie (ISPR, ICPR, ICSR, STIR) działa 2 cykle po starcie zapisu
+  (`ppbPend`), więc PendSV ustawiony przez ICSR wchodzi po następnej instrukcji. SysTick liczy od cyklu po zapisie
+  włączającym (`stStart`): procedura startuje LOAD + 16 cykli po starcie tego zapisu.
 - **Statystyki narzutu** (wejście, wyjście, zapis FPU) liczą koszt rejestrów FPU tylko raz, w pozycji „zapis FPU”;
   ich suma równa się cyklom spędzonym na obsłudze wyjątków.
 
@@ -288,32 +423,97 @@ przeciążony.
 
 ## Niepewności (M3/M4/M33) i kalibracja
 
-Rzeczy, których nie rozstrzygają dokumenty ani dostępne pomiary; zestaw `tests/calib` mierzy je na płytce
-([calibration.md](calibration.md)):
+Zestaw `tests/calib` mierzy na płytce to, czego nie rozstrzygają dokumenty ([calibration.md](calibration.md)).
+Pomiar na NUCLEO-G474RE (STM32G474RE, Cortex-M4F r0p1, 2026-12-10;
+[wyniki](../tests/calib/measurements/nucleo_g474re_2026-12-10.md),
+[sprawozdanie](../tests/calib/measurements/nucleo_g474re_2026-12-10_sprawozdanie.md), noc 10/11.12:
+[sprawozdanie](../tests/calib/measurements/nucleo_g474re_2026-12-11_sprawozdanie.md)) rozstrzygnął dla M4: VSTR
+1 cykl, VMOV 1, dzielenie, STR i VSTR po odczycie, odczyty z zapisem bazy, PPB, P = 3 dla POP z PC, ISB 3 cykle,
+VCMP + VMRS, 2 cykle pracy całkowitej (także LDR/STR) w cieniu VFMA, VSTR po VFMA, karę za 32-bitowy cel skoku pod
+4n+2 także dla odczytów, niewyrównane zapisy, wejście 12, wyjście 10 i tail-chaining 6 cykli, późne zgłoszenie
+i zgłoszenie w czasie powrotu (8 cykli). Wszystkie 91 przypadków zestawu zgadzają się z modelem co do cykla
+(przy 16 MHz, przy 170 MHz z ART i z kodem w CCM), także w przebiegach ACTLR.DISOOFP i DISFOLD; z 307 przypadków
+dodatkowych (faza X16) 261, z 162 pozycji wyjątków 158 (w nocy 10/11.12, z nowymi przypadkami: 294 z 349 i 171
+ze 178; nowe różnice to prawie wyłącznie ciągi pod 4n+2 opisane niżej). Test funkcjonalny (2622 testy instrukcji: rejestry, flagi,
+FPSCR) zgadza się bit po bicie we wszystkich 2622 testach, bez wykluczeń: emulator liczy też flagi wyjątków FPSCR,
+tryby zaokrąglania, FZ, DN i AHP (przed wersją 3.0 370 testów różniło się tylko tymi polami). Otwarte zostają:
 
-- VSTR: 1 cykl (GCC) czy 2 (tabela TRM); VCMP + VMRS: czy VMRS czeka cykl na flagi.
-- Liczba cykli pracy całkowitej w cieniu VFMA (model: 2) i to, czy LDR/STR też się w nim mieszczą.
-- Wynik VFMA użyty przez VSTR po jednej lub dwóch instrukcjach całkowitych: model liczy uwagę 2 TRM („+1, gdy wynik
-  zużywa następna instrukcja”) w czasie, więc VSTR czeka do 4. cyklu po VFMA także wtedy, gdy między nimi są
-  instrukcje całkowite z cienia VFMA; dosłowne czytanie uwagi (w kolejności instrukcji) dałoby cykl mniej
-  (`vfma_alu_vstr`, `vfma_2alu_vstr`).
-- POP/LDM z PC (model: P = 3 jak LDR PC), kara za 32-bitowy cel pod adresem 4n+2 (model: +1).
-- Kod wykonywany z SRAM przez magistralę System (M3/M4, adresy 0x2000_0000…): każdy wykonany skok co najmniej +1
-  (modm: 4 zamiast 3 cykli na obrót pętli na STM32F4/L4), dostępy do danych w tej samej SRAM rywalizują
-  z pobieraniem instrukcji. Model liczy kod tak, jakby był pobierany przez ICode.
-- LDR Rx,[PC,#imm] może kosztować cykl więcej przez rywalizację z pobieraniem instrukcji (TRM M4 3.3.3), model tego
-  nie liczy; tak samo przestojów pobierania przy wielu 32-bitowych instrukcjach odczytu/zapisu po sobie (TRM M3 1.5).
-- Czas UDIV/SDIV między minimum a maksimum (Arm podaje zakres 2–12 i warunki minimum) i czasy pośrednie długich
-  mnożeń na M3 (Arm podaje zakresy 3–5 i 4–7; model zna tylko skrajne wartości).
-- ISB: P = 2 (TRM: „minimum … equivalent to the number required for a pipeline refill”, bez liczby).
-- TRM M4 r0p1 tab. 3-1: odczyty mogą nakładać się gorzej, gdy 32-bitowe instrukcje leżą pod adresami 4n+2
-  („might not pipeline optimally”); model tego nie liczy.
-- Niewyrównany STR/STRH: model dolicza +1/+2 jak dla odczytu; TRM mówi też, że STR i STRH nie zatrzymują procesora
-  dzięki buforowi zapisu, ale w kontekście oczekiwania pamięci, więc nie wiadomo, czy kara jest widoczna.
-- Przerwania: koszt późnego zgłoszenia i zgłoszenia w czasie powrotu (model: 6 cykli od zgłoszenia), wyjście
-  i tail-chaining na M0/M0+ (model: wyjście równe wejściu, tail-chaining 6), wyjście 10 cykli na M4 r0p1
-  (z TRM; warto potwierdzić na płytce).
-- M33: wszystkie czasy (brak danych Arm), w tym parowanie instrukcji 16-bitowych.
+- **32-bitowe instrukcje pod adresem 4n+2** (instrukcja zaczyna się w połowie słowa). Na płytce zależą od
+  wyrównania, model tego nie liczy. Ciągi N jednocyklowych 32-bitowych instrukcji z NOP przed albo za nimi, cykle na
+  kopię (przypadki `a_*` pod 4n, `u_*` pod 4n+2; długości 3–8, VMUL i pojedyncze odczyty `al_*` doszły w nocy
+  10/11.12):
+
+  | Ciąg | N | płytka 4n | płytka 4n+2 | model |
+  |---|---|---|---|---|
+  | ADD.W | 4, 8 | 6, 10 | 6, 10 | 6, 10 |
+  | VFMA (3 cykle) | 4 | 12 | 12 | 12 |
+  | LDR.W | 3, 4, 5, 6, 8 | 5, 6, –, –, 10 | 5, 7, 8, 10, 13 | 6, 7, 8, 9, 11 |
+  | STR.W | 3, 4, 5, 6, 8 | 5, 6, –, –, 10 | 5, 7, 8, 9, 12 | 5, 6, 7, 8, 10 |
+  | VMUL | 4, 6, 8 | 6, –, 10 | 7, 9, 12 | 6, 8, 10 |
+  | VLDR, VSTR, VSTR i VLDR na przemian | 4 | 6, 6, 6 | 7, 7, 7 | 7, 6, 7 |
+  | (LDR.W, STR.W) × 4, (STR.W, LDR.W) × 4 | 8 | 10, 10 | 13, 12 | 10, 11 |
+  | (LDR.W, ADD.W) × 2 | 4 | 8 | 8 | 8 |
+
+  Dwie rzeczy naraz. Po pierwsze NOP zaraz po odczycie z SRAM1 nie kosztuje cyklu: LDR + NOP 2 cykle, LDR.W + NOP +
+  NOP 3, VLDR + NOP + NOP 3, także pod 4n+2 i po odczycie nakładanym na poprzedni (`al_*`); po ADDS, STR albo drugim
+  NOP-ie NOP kosztuje 1. Model liczy 1, stąd −1 w ciągach odczytów pod 4n. Reguły nie dodano: po odczycie z flasha
+  albo z CCM i po parze odczytów z różnych pamięci NOP kosztuje cykl (`c_ld_nop`, `ldr_ccm_nop2`, `f_s_ld`, `vf_vs`,
+  `l_s_ld`, `pst_s_ld`), a bez kary pod 4n+2 zepsułyby się `u_ldr4`, `u_vldr4`, `u_vstr_vldr` (próba: 13 przypadków
+  poprawionych, 13 zepsutych). Po drugie pod 4n+2 dochodzi kara zależna od długości ciągu: do 3 instrukcji nic, potem
+  przy odczytach 1 cykl na każde 2 następne (⌊(N−2)/2⌋: 4 → 1, 6 → 2, 8 → 3, licząc od kosztu z darmowym NOP), przy
+  zapisach i VMUL 1 na każde 3 (⌊(N−1)/3⌋: 4 → 1, 6 → 1, 8 → 2). ADD.W pod 4n+2 kary nie ma (8 po sobie), VFMA też nie
+  (3 cykle, pobieranie nadąża), a ADD.W między odczytami ją usuwa. Wygląda to na ograniczenie pobierania kodu:
+  instrukcja odczytu, zapisu albo FPU pod 4n+2 potrzebuje dwóch słów kodu, a przy jednej instrukcji na cykl
+  pobieranie nie nadąża. Dlaczego ADD.W tego nie ma, pomiary nie mówią.
+
+  To tłumaczy różnice kerneli przy 0 WS. W `arm_biquad_cascade_df1_f32` cała pętla (VLDR, VMUL/VFMA, VSTR) leży pod
+  4n+2: płytka +133 cykle (2,8 %) = 64 obiegi × 2 + 5. Ta sama pętla przepisana jako przypadek pomiaru daje +2 na
+  obieg pod 4n+2 (`bq_iter_b42s`) i 0 pod 4n (`bq_iter_b40`). W `arm_fir_f32` (+245…+248 zależnie od położenia kodu,
+  3 %) nadwyżka nie zależy od liczby współczynników (8, 16 i 24: ta sama w każdym przebiegu), więc nie leży w pętli
+  wewnętrznej (przypadek `fir_iter` zgadza się z modelem), tylko w zewnętrznej (16 obiegów, kopiowanie stanu parami
+  LDR.W/STR.W i 8 × VSTR pod 4n+2): jeden jej obieg odtworzony z tymi samymi wyrównaniami trwa na płytce 15–17 cykli
+  dłużej niż w modelu (`fir_outer8`), także z literałem w SRAM zamiast we flashu. `arm_cfft_f32` (64 punkty, +57,
+  1,4 %) nie był rozbijany; ma wiele VLDR/VSTR pod 4n+2 i czyta współczynniki z flasha. Kernele C skompilowane
+  clangiem (noc 10/11.12): clang na M4 nie używa VFMA (VMUL + VADD) i częściej kładzie 32-bitowe instrukcje FPU pod
+  4n+2; `biquad_f32_c` +260 cykli (5 %), `matmul_f32_c` +509 (2,7 %), `fir_f32_c` +642 (2,9 %), z gcc +13, +1, +2.
+  Pętle wewnętrzne odtworzone jako przypadki (`cl_*`: ciąg kopii, `lp_*`: prawdziwa pętla ze skokiem wstecz): w fir
+  wszystko leży pod 4n i obieg zgadza się z modelem (33 i 35 cykli), w matmul płytka +1 na obieg (432 obiegi), w biquad
+  +4 na obieg (64 obiegi, czyli 256 z 260). Nadwyżka `fir_f32_c` leży poza pętlą wewnętrzną (w zewnętrznej są LDR.W
+  i ADD.W pod 4n+2), nie była rozbijana. Pary VMUL/VADD z VLDR, VSTR albo ALU pomiędzy (10 przypadków) zgadzają się
+  z modelem, więc reguły potoku FPU są dobre. Reguły dla 4n+2 nie dodano: do niej potrzebny jest model bufora
+  pobierania instrukcji, który zgadza się też z przypadkami mieszanymi (przeplot odczytów z zapisami, pętle kerneli).
+  Model bufora pobrań z sekcji „Pamięć” liczy tylko czekanie na pamięć (flash z wait-state'ami, kod w SRAM), więc tej
+  kary nie daje: przy 170 MHz z ART różnice są te same co przy 16 MHz, a bez ART (XD) płytka i model zgadzają się, bo
+  tempo i tak wyznacza flash.
+- **Dostępy do różnych pamięci STM32G4 po sobie** (dane, przy 16 MHz i 0 WS; tak samo przy 170 MHz). Przejścia
+  flash ↔ SRAM1, SRAM2 ↔ SRAM1 i zapis po dostępie do innej pamięci liczy reguła matrycy magistral (`swPen`, sekcja
+  „Pamięć”). Otwarte zostają CCM SRAM (0x1000_0000, 16 przypadków, model o 1 za szybki) i PPB:
+  - odczyt z CCM, po którym następna instrukcja zapisuje rejestr: +1 (`ldr_ccm`, `ldr_ccm_use`, `c_ld_mov`,
+    `vldr_ccm`, `c_alu_c`, `c_alu2_c`); z NOP-em zamiast niej 0 (`c_ld_nop`, `ldr_ccm_nop2`), z odczytem z SRAM1 po
+    ADDS też 0 (`c_alu_s_ld`);
+  - CCM nakładany z inną pamięcią: +1 w obie strony (`c_s_ld`, `s_c_ld`, `c_f_ld`, `f_c_ld`, po zapisie do CCM:
+    `cst_s_ld`, `cst_sst`), ale zapis do CCM po innej pamięci bez kary (`s_cst`, `sst_cst`); para CCM + SRAM1
+    powtarzana bez przerwy kosztuje 5 cykli (`ldr_ccm_ldr`, `ldr_ldr_ccm`, `ldr_ccm_str`, `ldr_sram_str_ccm`; model 4);
+  - zapis do PPB i zaraz dostęp do SRAM1 +2 (`str_ppb_str`, `str_ppb_ldr`), odczyt z SRAM1 albo zapis do SRAM1 i zaraz
+    zapis do PPB +1 (`s_pst`, `sst_pst`).
+
+  Jednej prostej reguły dla CCM nie znaleziono. Część przypadków nakłada się z efektem potoku „LDR, ALU, LDR”, który
+  na płytce bywa o cykl szybszy od modelu (`f_alu_s_ld` −1, `pst_nop_s_ld` −1).
+- Pozycje wyjątków różniące się o ±1 cykl zależnie od ułożenia kodu: `exit` (płytka 9, model 8), `win_udiv_entry`,
+  `st_udiv_0`, `st_vdiv_13`. Przy 170 MHz z ART (faza G170) 133 ze 178 z modelem „STM32G4” (139 z prostszym modelem
+  linii 128-bitowych): wejście, wyjście i tail-chaining są dłuższe o czas pobierania wektora i kodu procedury,
+  a pozycje bazowe zależą od tego, ile kodu rundy pomiaru zostaje w I-cache ART (sekcja „Pamięć”).
+- M3: reguła STR po odczycie (stPipe) i liczenie wejścia i powrotu od CPSIE/BX pochodzą z TRM i z pomiaru M4, nie
+  z pomiaru M3. Bez pomiaru zostają też: odczyty z zapisem bazy bez nakładania (TRM M3 DDI0337I), wzór dzielenia
+  (2 + ⌈b/4⌉), P najwyżej 3, odczyty z PPB bez dodatkowego cyklu, czasy pośrednie długich mnożeń (Arm podaje zakresy
+  3–5 i 4–7; model zna tylko skrajne wartości), niewyrównane zapisy (model: jak zapis wyrównany plus kara).
+- M33: wszystkie czasy (brak danych Arm; model używa wartości M4, także zmierzonych na G474), w tym parowanie
+  instrukcji 16-bitowych.
+- Kod wykonywany z SRAM przez magistralę System i flash 64-bitowy z wait-state'ami bez ART liczy tylko ustawienie
+  „STM32G4” (pomiar na G474). Inne układy (np. STM32F4: linie 128-bitowe, inny ART) mają tylko prostszy model „flash”
+  bez pomiaru.
+- Przerwania na M0/M0+: wyjście (model: równe wejściu), tail-chaining, późne zgłoszenie i zgłoszenie w czasie powrotu
+  (model: 6 cykli).
 
 ## Czego model nie obejmuje
 
@@ -321,12 +521,13 @@ Rzeczy, których nie rozstrzygają dokumenty ani dostępne pomiary; zestaw `test
   przełączanie kontekstu RTOS przez PSP.
 - Peryferia: odczyty z obszaru 0x4000_0000–0x5FFF_FFFF zwracają 0, zapisy są ignorowane i liczone.
 - Rywalizacja o magistralę (DMA, drugi rdzeń), stany uśpienia głębsze niż WFI.
-- Skalarne FPU zaokrągla zawsze do najbliższej (FPSCR.RMode uwzględnia tylko VCVTR), nie stosuje bitów FZ i DN
-  i nie ustawia skumulowanych flag wyjątków (IOC, DZC, OFC, UFC, IXC). NaN zachowują się jak w sprzęcie po resecie
-  (DN = 0): sygnalizujący NaN ma pierwszeństwo i jest wyciszany, ładunek zostaje. VFMA/VFMS/VFNMA/VFNMS mają jedno
-  zaokrąglenie także dla double.
-- Kodowania, które Arm opisuje jako UNPREDICTABLE, nie naśladują konkretnego układu: część zatrzymuje program
-  (np. UBFX z lsb + width > 32), część liczy wynik tak, jakby ograniczenia nie było (np. VQDMULLT z Qd = Qn). Kompilatory ich
-  nie generują.
+- Instrukcje zmiennoprzecinkowe Helium (MVE) nie ustawiają skumulowanych flag wyjątków FPSCR (IOC, DZC, OFC, UFC,
+  IXC, IDC). Nie sprawdziliśmy w pseudokodzie DDI 0553B.z, czy sprzęt je ustawia i dla których pasów (predykacja).
+  Skalarne FPU (M4, M7, M33, M55) liczy wszystkie te flagi, FPSCR.RMode, FZ, DN i AHP według pseudokodu Arm (DDI 0403E
+  A2.7, DDI 0553): na NUCLEO-G474RE zgadza się 2622 z 2622 testów fazy I. Skalarna połowa precyzji M55 (FZ16 zeruje
+  subnormalne bez IDC) jest sprawdzona tylko z pseudokodem, nie na sprzęcie.
+- Kodowania, które Arm opisuje jako UNPREDICTABLE, nie naśladują konkretnego układu: część zatrzymuje program (np. UBFX
+  z lsb + width > 32), część liczy wynik tak, jakby ograniczenia nie było (np. VQDMULLT z Qd = Qn). Kompilatory ich nie
+  generują.
 - Dokładne czasy funkcji bibliotecznych zależą od użytej biblioteki: GCC linkuje newlib-nano i libgcc, clang
   uproszczony runtime z `runtime/clang`.

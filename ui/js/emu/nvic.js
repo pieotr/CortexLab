@@ -43,12 +43,17 @@
       this.chainSrc = 0;
       this.active = []; // stos aktywnych wyjątków
       this.dirty = false;
+      // the last CPSIE / MSR to a mask register (excRetFold): { t: when it started, pc: address of the next instruction }
+      this.unmask = null;
       this.next = Infinity;
       this.vtor = this.opts.vtor || 0;
       this.lspen = this.opts.lazyFp !== false;
       this.aspen = true;
       this.st = { ctrl: 0, load: 0, start: 0, flag: 0, next: Infinity };
       this.sources = [];
+      // set-pending and clear-pending writes to the NVIC / SCB that take effect ppbPend cycles after the store
+      // started ({num, at, clr}, in program order)
+      this.later = [];
       this.windowOn = this.opts.window !== 'bench';
       this.stats = new Map();
       this.timeline = [];
@@ -173,12 +178,24 @@
     recalc() {
       let n = Infinity;
       for (const s of this.sources) if (s.at < n) n = s.at;
+      for (const l of this.later) if (l.at < n) n = l.at;
       if (this.st.next < n) n = this.st.next;
       this.next = n;
     }
     /** Pends the source and SysTick events due at time t (before t when `before` is set). */
     fire(t, before) {
       if (before) t -= 1e-9;
+      if (this.later.length) {
+        const keep = [];
+        for (const l of this.later) {
+          if (l.at > t) keep.push(l);
+          else if (l.clr) {
+            this.pending[l.num] = 0;
+            this.pendAt[l.num] = -1;
+          } else this.pend(l.num, l.at);
+        }
+        this.later = keep;
+      }
       for (const s of this.sources) {
         while (s.at <= t && s.left > 0) {
           this.pend(s.num, s.at, true);
@@ -201,7 +218,126 @@
       if (t >= this.next) this.fire(t);
       this.dirty = false;
       const b = this.best();
-      if (b && this.group(b.prio) < this.execPrio()) this.enter(cpu, b.num, false);
+      const go = b && this.group(b.prio) < this.execPrio();
+      let adj = 0;
+      const u = this.unmask;
+      if (u) {
+        // AN321 4.7: after CPSIE i or MSR the processor "can execute up to TWO additional instructions before
+        // entering the interrupt service routine", but an interrupt is taken between CPSIE and CPSID. Measured on M4
+        // (STM32G474): the next 4 bytes execute (one 32-bit LDR, ISB or two 16-bit ADDS), CPSID does not; the
+        // handler starts irqEntry cycles after the CPSIE / MSR began, whatever executed in between.
+        const pc = cpu.pc,
+          shadow = pc >= u.pc && pc < u.pc + 4;
+        if (shadow && go && cpu.decodeAt(pc, (cpu.it & 15) !== 0).mn !== 'cpsid') {
+          this.dirty = true;
+          return;
+        }
+        if (go || !shadow) this.unmask = null;
+        else this.dirty = true;
+        if (go) adj = Math.max(-this.p.irqEntry, u.t - t);
+      }
+      // retLook (measured on M4, phase G la_31..33): an exception that arrives when one of the next two instructions
+      // of a handler is its exception return (BX LR, POP {.., pc}) does not preempt it; the handler finishes and the
+      // exception is taken by tail-chaining, irqLate cycles after it arrived. Not before the first instruction of a
+      // handler: that window follows firstCut (measured), the combination was not measured.
+      const le0 = this.lastEntry;
+      if (go && !u && this.p.retLook && this.active.length && !(le0 && cpu.icount === le0.ic)) {
+        const d = this.retDefer;
+        if (d && d.num === b.num && cpu.pc >= d.pc && cpu.pc < d.pc + 8) {
+          this.dirty = true;
+          return;
+        }
+        this.retDefer = null;
+        const tp = this.pendAt[b.num],
+          lf = this.timer.lastFree === undefined ? this.timer.lastStart : this.timer.lastFree;
+        if (tp >= 0 && tp >= lf && this.retNear(cpu)) {
+          this.retDefer = { num: b.num, pc: cpu.pc, tp };
+          this.dirty = true;
+          return;
+        }
+      }
+      if (go) {
+        // irqAtPend (measured on M4): the entry starts when the exception arrives, also in the middle of an
+        // instruction; UDIV/SDIV are abandoned (executed again after the return) and LDM/STM/PUSH/POP interrupted and
+        // continued (the return address is the instruction itself; G474, st_ldm_N.end: the cycles it ran before the
+        // entry are not repeated, rollback + contCredit), other instructions complete during the stacking
+        // (it also starts during a stall before the instruction, e.g. VDIV waiting for the FPU). One that arrives in
+        // the last firstCut cycles of another entry lets the first instruction of that handler execute first.
+        const sn = cpu.snap,
+          P = this.p;
+        if (P.irqAtPend) {
+          const tp = this.pendAt[b.num],
+            le = this.lastEntry;
+          if (u) {
+            if (sn && sn.on && sn.t >= u.t) this.rollback(cpu, sn);
+          } else if (le && cpu.icount === le.ic && tp >= le.h - (P.firstCut || 0)) {
+            this.dirty = true;
+            return;
+          } else {
+            const lf = this.timer.lastFree === undefined ? this.timer.lastStart : this.timer.lastFree;
+            const from = le && cpu.icount <= le.ic + 1 ? Math.min(le.t0, lf) : lf;
+            if (tp >= 0 && tp < t && tp >= from) {
+              if (sn && sn.on) this.rollback(cpu, sn, tp);
+              adj = Math.max(-P.irqEntry, tp - t);
+            }
+          }
+        }
+        if (sn) sn.on = false;
+        this.enter(cpu, b.num, false, adj);
+        // one that arrived during this entry, too late for a late arrival and before its last firstCut cycles,
+        // preempts the new handler before its first instruction
+        if (P.irqAtPend && !cpu.halted && this.lastEntry) {
+          const t2 = this.now();
+          if (t2 >= this.next) this.fire(t2);
+          const b2 = this.best();
+          if (b2 && this.group(b2.prio) < this.execPrio() && this.pendAt[b2.num] < this.lastEntry.h - (P.firstCut || 0))
+            this.poll(cpu);
+        }
+      }
+    }
+    /** retLook: is one of the next two instructions an exception return (BX Rm or POP {.., pc} with EXC_RETURN)? */
+    retNear(cpu) {
+      let a = cpu.pc;
+      for (let k = 0; k < 2; k++) {
+        let ins;
+        try {
+          ins = cpu.decodeAt(a, false);
+        } catch (e) {
+          return false;
+        }
+        if (ins.br === 'ret') {
+          let v = 0;
+          try {
+            v = ins.mn === 'bx' ? cpu.r[ins.ri[0]] : cpu.mem.r32((cpu.r[13] + 4 * (ins.n - 1)) >>> 0);
+          } catch (e) {
+            return false;
+          }
+          return v >>> 0 >= 0xf0000000;
+        }
+        if (ins.br) return false;
+        a += ins.size;
+      }
+      return false;
+    }
+    /** Undoes the instruction recorded in cpu.snap (abandoned UDIV/SDIV, interrupted LDM/STM): registers, PC, IT.
+     *  `tp`: when the exception arrived. An LDM/STM continues after the return (Armv7-M ICI; G474 phase G,
+     *  st_ldm_N.end): it is executed again in full here, but its cycles before `tp` are not paid twice
+     *  (cpu.contCredit, used by timing.js when the instruction at sn.pc runs next). */
+    rollback(cpu, sn, tp) {
+      cpu.r.set(sn.r);
+      cpu.pc = sn.pc;
+      cpu.it = sn.it;
+      sn.on = false;
+      cpu.contCredit =
+        tp !== undefined && (sn.cls === 'loadm' || sn.cls === 'storem') && tp > sn.t
+          ? { pc: sn.pc, c: tp - sn.t }
+          : null;
+      this.over.abandoned = (this.over.abandoned || 0) + 1;
+    }
+    /** CPSIE / MSR to PRIMASK, BASEPRI or FAULTMASK, executed now; `pc`: address of the next instruction. */
+    unmasked(pc) {
+      this.dirty = true;
+      if (this.p.excRetFold) this.unmask = { t: this.now(), pc };
     }
     wait(cpu) {
       cpu.sleep = 0;
@@ -298,16 +434,22 @@
         cpu.fpca = 0;
       }
       cpu.it = 0;
+      this.unmask = null;
+      // delay: abandoned unstacking before a tail-chain (> 0) or cycles since CPSIE / MSR (< 0, poll)
       let cost = (tail ? P.irqTail : P.irqEntry) + (delay || 0);
       if (!tail && frame.fpSaved) cost += P.irqLazyFp;
       // Late arrival (Armv6-M/Armv7-M ARM B1.5.11-12, TRM M3 r2p0 5.7): an exception of higher group priority than
       // `num` that arrives before the first instruction of the handler is taken instead, with the same stacking (no
       // second frame); `num` stays pending and is tail-chained after it. Its handler starts when the stacking is done,
-      // but not earlier than irqTail cycles after it arrived (new vector fetch and pipeline fill, like a tail-chain:
-      // an assumption of the model, Arm gives no number).
+      // but not earlier than irqLate cycles after it arrived (new vector fetch and pipeline fill; irqLate defaults to
+      // irqTail, an assumption of the model, Arm gives no number). lateCut: the last lateCut cycles of the entry no
+      // longer accept a late arrival (measured on M4: until 6 cycles before the handler, then 8 cycles after it
+      // arrived; a later one preempts the new handler before its first instruction or after it).
       const t0 = this.now();
-      while (this.next < t0 + cost) {
-        this.fire(t0 + cost, true);
+      const lateEnd = t0 + cost - (P.lateCut || 0),
+        late = P.irqLate || P.irqTail;
+      while (this.next < lateEnd) {
+        this.fire(lateEnd, true);
         const b = this.best();
         if (!b || this.group(b.prio) >= this.group(this.prioOf(num))) break;
         this.pending[num] = 1;
@@ -319,9 +461,11 @@
         this.pending[num] = 0;
         this.pendAt[num] = -1;
         this.srcPend[num] = 0;
-        cost = Math.max(cost, pendT - t0 + P.irqTail);
+        cost = Math.max(cost, pendT - t0 + late);
         this.over.late++;
       }
+      // entry start, handler start, instruction count: poll() (irqAtPend)
+      this.lastEntry = { t0: t0 + Math.min(0, delay || 0), h: t0 + cost, ic: cpu.icount };
       const s = this.st_(num);
       // wywłaszczenie
       if (!tail && this.active.length) {
@@ -418,9 +562,12 @@
         if (!f || !f.fpFrame) continue;
         if (f.lazy && !f.fpSaved) {
           f.fpSaved = true;
-          const t0 = this.timer.excEvent('lazy', this.p.irqLazyFp, 'lazy stacking FPU (' + this.name(top.num) + ')');
-          this.over.lazy += this.p.irqLazyFp;
-          this.tl(t0, t0 + this.p.irqLazyFp, top.num, 'lazy');
+          // irqLazySave: M4 19 measured (STM32G474), 2 more than the stacking at entry (irqLazyFp, TRM 3.9.2); cores
+          // without the measurement: irqLazyFp
+          const c = this.p.irqLazySave ?? this.p.irqLazyFp;
+          const t0 = this.timer.excEvent('lazy', c, 'lazy stacking FPU (' + this.name(top.num) + ')');
+          this.over.lazy += c;
+          this.tl(t0, t0 + c, top.num, 'lazy');
         }
         break;
       }
@@ -479,18 +626,27 @@
       if (fr.fpFrame && fr.fpSaved) cost += P.irqLazyFp;
       let b = this.best(),
         delay = 0;
+      const dr = this.retDefer;
+      this.retDefer = null;
+      if (b && dr && b.num === dr.num && this.group(b.prio) < this.execPrio())
+        // retLook: deferred at its arrival, the handler starts irqLate cycles after it (may be less than irqTail after
+        // the start of the return)
+        delay = Math.max(1 - P.irqTail, dr.tp + (P.irqLate || P.irqTail) - end - P.irqTail);
       if (!(b && this.group(b.prio) < this.execPrio())) {
         b = null;
         // Pop pre-emption (TRM M3 r2p0 5.8.1: "If a higher priority exception occurs during the stack pop, the
         // processor abandons the stack pop, rewinds the stack pointer, and services the exception as a tail-chain
-        // case"; Armv6-M/Armv7-M ARM B1.5.12: the exception "might arrive during the exception return"): tail-chain
-        // irqTail cycles after it arrives (model).
-        if (this.next < end + cost) {
-          this.fire(end + cost, true);
+        // case"; Armv6-M/Armv7-M ARM B1.5.12: the exception "might arrive during the exception return"): its handler
+        // starts irqLate cycles after it arrives, not earlier than a tail-chain (irqLate defaults to irqTail: model;
+        // measured on M4: 8).
+        const popEnd = end + cost,
+          late = P.irqLate || P.irqTail;
+        if (this.next < popEnd) {
+          this.fire(popEnd, true);
           const p = this.best();
           if (p && this.group(p.prio) < this.execPrio()) {
             b = p;
-            delay = Math.max(0, this.pendAt[p.num] - end);
+            delay = Math.max(0, this.pendAt[p.num] - end + late - P.irqTail);
             this.over.popPre++;
           }
         }
@@ -602,7 +758,7 @@
       }
       switch (a) {
         case 0xe000e010: {
-          const t = this.now();
+          const t = this.timer.ppbNow(this.cpu.curIns());
           if (t >= this.next) this.fire(t);
           const v = (this.st.ctrl & 7) | (this.st.flag ? 0x10000 : 0);
           this.st.flag = 0;
@@ -612,7 +768,7 @@
           return this.st.load;
         case 0xe000e018: {
           if (!(this.st.ctrl & 1)) return this.st.load;
-          const el = Math.floor(this.now() - this.st.start);
+          const el = Math.floor(this.timer.ppbNow(this.cpu.curIns()) - this.st.start);
           return (this.st.load - (el % (this.st.load + 1))) >>> 0;
         }
         case 0xe000e01c:
@@ -654,12 +810,12 @@
         return true;
       }
       if (a >= 0xe000e200 && a < 0xe000e240) {
-        bits((a - 0xe000e200) * 8 + 16, (n) => this.pend(n));
+        bits((a - 0xe000e200) * 8 + 16, (n) => this.setPend(n));
         return true;
       }
       if (a >= 0xe000e280 && a < 0xe000e2c0) {
         bits((a - 0xe000e280) * 8 + 16, (n) => {
-          if (n < this.nexc) this.pending[n] = 0;
+          if (n < this.nexc) this.clrPend(n);
         });
         return true;
       }
@@ -682,7 +838,7 @@
           const was = this.st.ctrl & 1;
           this.st.ctrl = v & 7;
           if (v & 1 && !was) {
-            this.st.start = this.now();
+            this.st.start = this.now() + (this.p.stStart || 0);
             this.st.next = this.st.start + this.st.load + 1;
           }
           if (!(v & 1)) this.st.next = Infinity;
@@ -705,10 +861,10 @@
           }
           return true;
         case 0xe000ed04:
-          if (v & (1 << 28)) this.pend(14);
-          if (v & (1 << 26)) this.pend(15);
-          if (v & (1 << 27)) this.pending[14] = 0;
-          if (v & (1 << 25)) this.pending[15] = 0;
+          if (v & (1 << 28)) this.setPend(14);
+          if (v & (1 << 26)) this.setPend(15);
+          if (v & (1 << 27)) this.clrPend(14);
+          if (v & (1 << 25)) this.clrPend(15);
           return true;
         case 0xe000ed08:
           this.vtor = v & ~0x7f;
@@ -721,7 +877,7 @@
           }
           return true;
         case 0xe000ef00:
-          this.pend(16 + (v & 0x1ff));
+          this.setPend(16 + (v & 0x1ff));
           return true;
         case 0xe000ef34:
           this.aspen = !!(v >>> 31);
@@ -730,6 +886,23 @@
         default:
           return false;
       }
+    }
+    /** Set-pending by a store to ISPR, ICSR or STIR: at once, or ppbPend cycles after the store started (measured on
+     *  M4: PendSV set through ICSR is taken after the next instruction, 2 cycles after the store). */
+    setPend(num) {
+      const d = this.p.ppbPend || 0;
+      if (!d) return this.pend(num);
+      this.later.push({ num, at: this.now() + d, clr: false });
+      this.recalc();
+    }
+    clrPend(num) {
+      const d = this.p.ppbPend || 0;
+      if (!d) {
+        this.pending[num] = 0;
+        return;
+      }
+      this.later.push({ num, at: this.now() + d, clr: true });
+      this.recalc();
     }
     // ---- raport ---------------------------------------------------------------------
     report(totalCycles, windowCycles) {

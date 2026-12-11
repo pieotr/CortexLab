@@ -3,6 +3,264 @@
 Format według [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracja według
 [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [3.0.0] - 2026-12-11
+
+Nowy interfejs i dużo szersza analiza wyników. Aplikacja ma boczny panel zakładek w grupach (Pomiar, Optymalizacja,
+Twój projekt, Wiedza), paletę poleceń (Ctrl+K), stały przycisk uruchomienia w nagłówku i jasny motyw. Dwie nowe
+zakładki zbierają wnioski: Przegląd (pulpit wszystkich buildów) i Analiza (jeden build w głąb). Wnioski opierają się na
+pomiarach z NUCLEO-G474RE: model pokazuje, co sprawdzono na płytce, a analiza szacuje to, czego model jeszcze nie
+liczy.
+
+### Dodane
+
+- **Przegląd**: najważniejsze liczby (najszybszy build, najmniejszy flash, testy, wyjścia, liczba spraw do
+  sprawdzenia), lista wniosków od najważniejszych z przejściem do szczegółów, ranking buildów z frontem Pareto
+  (czas zamiast cykli, gdy buildy mają różne rdzenie i zegary) oraz skrót wybranego buildu. Wnioski:
+  - błędy kompilacji i emulacji, niezaliczone testy, różne wyjścia, przeciążenie przerwaniami;
+  - porównania par buildów różniących się jednym elementem: wariant kodu (średnia geometryczna, zakres, liczba par
+    na korzyść), `-flto`, `-O2` kontra `-Os`, FPU kontra soft-float; kompromis rozmiar–czas;
+  - programowa arytmetyka float/double w pomiarze (`__aeabi_*`, libgcc) z poradą zależną od rdzenia;
+  - dominujący przestój potoku z poradą, co z nim zrobić;
+  - skoki do niewyrównanych 32-bitowych instrukcji, czas zależny od danych, wolne pierwsze wywołanie;
+  - rdzenie, których model nie był sprawdzany na płytce.
+  Znaczek przy zakładce pokazuje liczbę błędów i ostrzeżeń.
+- **Analiza** wybranego buildu i benchmarku:
+  - gdzie idą cykle: wykonanie i przestoje według przyczyny, z poradą przy każdej;
+  - rodzaje instrukcji (ALU, mnożenie i dzielenie, odczyty, zapisy, skoki, FPU, Helium);
+  - najdroższe funkcje z kategorią (Twój kod, CMSIS-DSP, biblioteki, harness…) i czas według kategorii;
+  - pętle w najdroższych funkcjach: iteracje, cykle na obieg, udział w czasie;
+  - wyrównanie celów skoków: każda 32-bitowa instrukcja pod adresem 4n+2, do której skacze program (początek pętli,
+    wejście do funkcji, powrót z wywołania), z liczbą wykonań i kosztem. Suma zgadza się co do cykla z eksperymentem
+    „ten sam program z wyrównanymi celami” (przycisk w panelu). Porada sprawdzona kompilatorami: GCC 14 przy `-O2`
+    zostawia część pętli pod 4n+2, `-falign-loops=4` je wyrównuje (przy `-Os` GCC ignoruje wyrównanie), clang
+    wyrównuje pętle sam;
+  - poza modelem: 32-bitowe odczyty, zapisy i VMUL/VADD pod 4n+2 policzone w pomiarze, z górną granicą, o ile płytka
+    może być wolniejsza (do 0,3 cyklu na wykonanie; granica sprawdzona na kernelach programu płytki, gcc i clang),
+    oraz pętle, które warto przesunąć o 2 bajty (ile takich instrukcji zostanie pod 4n+2 po przesunięciu);
+  - co jeśli, zegar i flash: ten sam program przy 16, 34, 68, 102, 136 i 170 MHz z wait-states STM32G4 (RM0440,
+    zakres 1 boost), przy 170 MHz także bez ART i z kodem w RAM; cykle, czas i przestoje pobierania;
+  - zmienność czasu: zimny i rozgrzany potok, rozrzut między zestawami danych, czas każdego pomiaru;
+  - pewność modelu rdzenia: co sprawdzono na płytce, a co pochodzi z TRM i innych dokumentów Arm (liczba
+    parametrów według źródła).
+- Paleta poleceń (Ctrl+K): zakładki, polecenia, przykłady, buildy, grupy instrukcji ISA i funkcje CMSIS-DSP,
+  wyszukiwanie bez polskich znaków. Skróty: Alt+1…9 (zakładki), Ctrl+B (zwinięcie panelu), ? (lista skrótów).
+- Jasny motyw (przełącznik w nagłówku, zapamiętywany), z własnymi odcieniami serii danych i kolorami składni.
+- Lekcja „Co pokazała płytka NUCLEO-G474RE” (rdzeń M4): wyniki kalibracji, różnice z TRM i ich przyczyna,
+  wyrównanie kodu, czego model nie liczy.
+- Testy `tests/js/insights.test.js`: analizy na buildach demo, w tym zgodność kosztu wyrównania z eksperymentem,
+  wait-states STM32G4, porównania par, wyszukiwanie palety i jeden numer wersji w całym projekcie.
+
+- Kalibracja na NUCLEO-G474RE, noc 10/11.12:
+  - cztery przykłady z TRM M4 3.3.3 zmierzone dokładnie w tej postaci: trzy są zgodne z TRM, a
+    `LDR R0,[R1,R2]; STR R0,[R3,#20]` trwa 2 cykle zamiast „zwykle trzech” (model liczy 2);
+  - program płytki zbudowany także clangiem: te same sumy kontrolne kerneli, a różnice czasu wynikają z 32-bitowych
+    instrukcji pod 4n+2;
+  - prawdziwy sen WFI/WFE budzony przez SysTick: procedura startuje 12 cykli po przeładowaniu, tak jak bez snu,
+    a CYCCNT liczy we śnie;
+  - zmierzone ciągi 32-bitowych odczytów, zapisów i VMUL pod 4n+2 (opis w „Niepewnościach” modelu czasowego);
+  - 349 przypadków dodatkowych i 178 pozycji fazy G; sprawozdanie i oczyszczone wyniki obu przebiegów
+    w `tests/calib/measurements/`.
+- **Model pamięci STM32G4** (preset „STM32G4 (NUCLEO-G474RE)” w Ustawieniach, rdzeń M4): pobieranie kodu jak
+  w układzie: bufor pobrań rdzenia (3 słowa), flash czytany po 64 bity (ws + 1 cykli na odczyt), ART z I-cache 1 KB,
+  D-cache 8 × 32 B i prefetchem, kod w SRAM1 pobierany magistralą S oraz cykl za zmianę pamięci na matrycy magistral.
+  Wait-state'y według zegara modelu (RM0440). Parametry są w Ustawieniach (rozwijana sekcja „Zaawansowane”)
+  z zakresem i źródłem (RM0440 albo pomiar). Zgodność z płytką przy 170 MHz: bez ART 84 z 91 przypadków (było 21),
+  kod w SRAM1 79 z 91 (wcześniej bez modelu), przypadki dodatkowe z ART 293 z 349 (było 256), bez ART 240 z 349
+  (było 42); `arm_cfft_f32` różni się od płytki o 201 cykli zamiast 583. Eksperyment „zegar i flash” w Analizie
+  używa tego modelu. Program kalibracyjny porównuje teraz fazę F (kod w SRAM1) z emulatorem.
+- Test `tests/js/fpexc.test.js`: skalarne FPU emulatora porównane z niezależnym modelem BigInt (flagi, zaokrąglanie,
+  FZ, DN, połowa precyzji). Test `tests/js/memory.test.js`: model pamięci STM32G4.
+
+### Poprawione
+
+- **Skalarne FPU jak w sprzęcie.** Emulator liczy skumulowane flagi wyjątków FPSCR (IOC, DZC, OFC, UFC, IXC, IDC),
+  stosuje tryb zaokrąglania RMode we wszystkich skalarnych operacjach FP i obsługuje FZ (zerowanie liczb
+  podnormalnych, z IDC i UFC), DN (domyślny NaN) i AHP (alternatywna połowa precyzji). Działa to dla FPv4-SP (M4F,
+  M33) i FPv5 (M7 SP i DP, skalarne M55 z FP16). Wyniki są dokładne, bez podwójnego zaokrąglania. Test funkcjonalny
+  na NUCLEO-G474RE zgadza się bit po bicie we wszystkich 2622 testach, bez wykluczeń (w 2.5 było 370 różnic we
+  flagach, zaokrąglaniu, FZ i DN). Pola „known” w metadanych testu zniknęły (wersja 2 formatu).
+- Przerwany LDM/STM jest dokańczany, a nie wykonywany od nowa (sprawdzone na płytce w każdym z 9 cykli LDM):
+  emulator nie liczy już drugi raz cykli wykonanych przed przerwaniem.
+- `board.py` czyta wyniki płytki w częściach po 32 KB (tyle STM32_Programmer_CLI odczytuje naraz).
+- Ranking w Przeglądzie: przy czasach różniących się ponad ×20 (np. M0 obok M7) paski w skali logarytmicznej.
+
+### Znane ograniczenia
+
+- 32-bitowe instrukcje pamięci i FPU pod adresem 4n+2: model ich nie liczy (Analiza podaje górną granicę).
+- CCM SRAM: +1 cykl w części dostępów; zapisy do PPB tuż przed dostępem do SRAM +1–2.
+- Wyjątki przy 170 MHz z ART: 133 ze 178 pozycji (było 139): I-cache ART wymienia linie inaczej niż LRU modelu.
+- MVE (Helium): wektorowe instrukcje FP nie ustawiają skumulowanych flag FPSCR; FP16 (FZ16, VCVT stałoprzecinkowe
+  do f16) według pseudokodu Arm, niesprawdzone na sprzęcie.
+
+### Zmienione
+
+- Nawigacja: pionowy panel zakładek z ikonami w grupach zamiast poziomego paska; zwijany do ikon, a poniżej 900 px
+  znów poziomy. Przycisk „Kompiluj i porównaj” i postęp kompilacji są w nagłówku na każdej zakładce.
+- Stopka i nagłówek pokazują wersję aplikacji.
+
+## [2.5.0] - 2026-12-10
+
+Cały program sprawdzony ponownie z dokumentacją procesorów (TRM, podręczniki architektury Armv6-M/v7-M/v8-M,
+Software Optimization Guide M55, ABI Arm, DWARF, RM0440): poprawione czasy przerwań i kilku instrukcji, semantyka
+wyjątków i FPU, dekoder, Helium, analiza ELF-a, sugestie i treści. Nowy program testowy na NUCLEO-G474RE porównuje
+z emulatorem czasy instrukcji, pamięci flash, przerwań i prawdziwych funkcji; model Cortex-M4 jest z nim zgodny
+w 91 z 91 przypadków kalibracji przy 0 WS, a sumy kontrolne wszystkich funkcji testowych i wyniki 2622 testów instrukcji
+zgadzają się z płytką (poza tym, czego emulator z założenia nie liczy: flagi wyjątków FPSCR, tryby zaokrąglania,
+FZ i DN).
+
+### Dodane
+
+- Kalibracja na NUCLEO-G474RE jednym programem (`python3 tests/calib/board/build.py --board nucleo-g474re`;
+  `board.py` wybiera go sam po DEV_ID 0x469). Fazy:
+  - przypadki kalibracji przy 16 MHz (0 WS, z ART i bez) oraz przy 170 MHz (4 WS z ART i bez, kod z CCM i SRAM1);
+  - czasy przerwań (wejście, wyjście, tail-chaining, wywłaszczanie, leniwe odkładanie FPU, ASPEN, SysTick);
+  - 14 wywołań kerneli w C i CMSIS-DSP z sumami kontrolnymi (`arm_fir_f32` także z 8 i 24 współczynnikami);
+  - 307 przypadków dodatkowych (`tests/calib/board/g474_cases.h`) przy 16 MHz i 170 MHz z ART i bez: LDRD/STRD,
+    LDM/STM, TBB/TBH, niewyrównane zapisy, stałe we flashu, dane w CCM SRAM, SRAM2 i PPB, bariery, VMRS, odmiany
+    VFMA i dane szczególne FPU (subnormalne, NaN, nieskończoności), fragmenty pętli kerneli i ciągi 32-bitowych
+    instrukcji pod 4n i 4n+2;
+  - wyjątki także przy 170 MHz, z nowymi pozycjami (późne zgłoszenie, zgłoszenie tuż przed powrotem, PendSV przez
+    ICSR, SysTick w trakcie UDIV, LDM i VDIV);
+  - test funkcjonalny: 2622 testy instrukcji (rejestry, APSR, FPSCR) z `g474_func.S` porównane słowo po słowie
+    z emulatorem (`gen_func.py`, `func_compare.py`): 2252 zgodne w całości, 370 różni się tylko polami, których
+    emulator z założenia nie liczy, nieoczekiwanych różnic 0.
+
+  Każda faza jest porównana z emulatorem uruchomionym na tym samym pliku ELF.
+- Wyniki programu płytki także na wirtualnym porcie COM ST-LINK: czytelne podsumowanie i zrzut z CRC32. Opcje
+  `board.py`: `--uart-log PLIK` (zapisany log terminala, np. po wgraniu przez STM32CubeProgrammer albo przeciągnięciu
+  `.bin`) i `--uart PORT`. Dioda LD2 pokazuje postęp, koniec i błąd; przycisk B1 wypisuje wyniki ponownie.
+- `board.py --simulate --board nucleo-g474re`: cały program płytki w emulatorze z modelem używanych peryferiów
+  STM32G4 i parametrami modelu dla każdej fazy. Blok wyników w wersji 2 (opisy faz, zegar, skrót programu);
+  bloki wersji 1 są dalej czytane.
+- `tests/firmware/disasm_diff.js`: porównanie deasemblacji emulatora z GNU objdump albo llvm-objdump na ELF-ach.
+
+### Poprawione
+
+**Model czasowy i przerwania**
+
+- Powrót z przerwania na Cortex-M4 trwa 10 cykli (było 12), z ramką FPU 27 (TRM M4 3.9.2); wejście bez leniwego
+  odkładania z kontekstem FPU 29. Koszt zapisu rejestrów FPU w statystykach narzutu liczony raz (był doliczany
+  podwójnie przy FPCCR.LSPEN = 0). Zakładka Przerwania podaje źródło kosztu powrotu i ramki FPU dla M3/M4.
+- Późne zgłoszenie o wyższym priorytecie przejmuje rozpoczęte wejście bez drugiej ramki, a zgłoszenie w czasie
+  powrotu przechodzi przez tail-chaining (było: pełne zagnieżdżone wejście albo wyjście + wejście); zapis leniwy FPU
+  wyzwala także procedura wywłaszczająca; tail-chaining zeruje CONTROL.FPCA.
+- M3: SMLAL o cykl dłuższe od UMLAL (UMLAL 4/6, SMLAL 5/7), próg wcześniejszego zakończenia długich mnożeń
+  |x| < 2¹⁶ według TRM; dzielenie przez 0 na M3/M4/M33 trwa minimum (2 cykle); czas SDIV/UDIV liczony z dzielnej
+  także dla `sdiv r0, r0, r1` (wcześniej z ilorazu).
+- Cortex-M7: poprawnie przewidziany niewykonany skok warunkowy (`B<war>`, CBZ/CBNZ) idzie w parze z następną
+  instrukcją (TRM M7, tabela 3-3, ACTLR.DISDI).
+- Cache M7 i M55: instrukcji dwudrożny, danych czterodrożny, linia 32 B (TRM M7 5.9, TRM M55 10.9) zamiast
+  w pełni asocjacyjnego; model „cache” pokazuje chybienia z konfliktu zbiorów.
+- Cortex-M55: tryb „bez potoku” liczy 5 etapów dla instrukcji FPU i Helium (SOG 2.2); startup włącza bufor pętli
+  i skoków (CCR.LOB, po resecie wyłączony; TRM M55 5.6, jak `SystemInit` w CMSIS), więc kod uruchomiony na płytce
+  działa tak, jak liczy model.
+- Źródła parametrów w Ustawieniach: wyjście z przerwania M3/M4, ramka FPU M4, skoki M3 i czasy FPU M4 oznaczone
+  „TRM”; wartości M7 zmierzone i z GCC oznaczone zgodnie z pochodzeniem; założenia M55 (m.in. wejście w przerwanie)
+  nie są już oznaczone jako dane Arm.
+- Modele rdzeni zapamiętane w przeglądarce i w projektach z wcześniejszych wersji są zastępowane poprawionymi
+  wartościami (wersja modelu 4); własne zmiany parametrów w Ustawieniach trzeba wprowadzić ponownie.
+
+**Kalibracja na płytce** (pomiar NUCLEO-G474RE, Cortex-M4F r0p1:
+`tests/calib/measurements/nucleo_g474re_2026-12-10.md`, opis przebiegu testów w
+`nucleo_g474re_2026-12-10_sprawozdanie.md`; M33 dostaje te wartości jako założenie, jak resztę czasów M4)
+
+- STR z przesunięciem stałym i VSTR zaraz po odczycie trwają 0 cykli (TRM M3 3.3.2, M4 3.3.3; LDR + STR 2 cykle,
+  było 3), także na M3. Na M4 odczyty z zapisem bazy (`ldrh r0, [r3, #2]!`) nakładają się jak inne: pętla
+  `dot_q15_c` wychodziła o 255 cykli za wolno, teraz różnica to 1 cykl.
+- VMOV między rejestrem rdzenia a rejestrem S trwa 1 cykl (tabela TRM M4 7-1 podaje 2). UDIV/SDIV na M4 trwa
+  4 + ⌈q/4⌉ cykli, gdzie q to długość ilorazu w bitach (1000/7: 6, było 4; 0xFFFFFFFF/3: 12, było 10), przy ilorazie 0
+  3 cykle.
+- Przerwania na M3/M4/M33: wejście liczone od początku CPSIE i albo MSR, a 4 bajty instrukcji po nich wykonują się
+  jeszcze przed procedurą (AN321 4.7; CPSID już nie). Powrót i tail-chaining liczone od początku BX LR: sama
+  instrukcja i napełnienie potoku mieszczą się w 10 i 6 cyklach z TRM (na M4 od startu BX LR do wątku 10 cykli,
+  było 12).
+  Leniwy zapis FPU trwa 19 cykli (było 17). POP {pc} do 32-bitowej instrukcji pod 4n+2 jest o cykl dłuższy niż do 4n;
+  po ISB 32-bitowa instrukcja pod 4n+2 też płaci tę karę.
+- Odczyt z obszaru PPB (DWT_CYCCNT, SysTick) czeka na poprzedni zapis i trwa cykl dłużej; emulowany CYCCNT podaje
+  czas, w którym odczyt naprawdę startuje.
+- Zestaw kalibracyjny: 10 nowych przypadków (STR po LDR, dzielenie, dwa odczyty z zapisem bazy, VMOV par rejestrów
+  i połówek D, VSTR + VLDR). Faza G mierzy okno po CPSIE/MSR, powrót przez POP {r4, pc} i wyrównanie adresu powrotu,
+  a kod jej sekwencji jest przypięty do adresów. Na płytce zgadza się 91 z 91 przypadków przy 0 WS, przy 170 MHz z ART
+  i z kodem w CCM.
+- Druga seria pomiarów (przypadki dodatkowe i rozszerzona faza G) dała reguły, które model M4 liczy teraz
+  (parametry w `timing.js`, źródło „pomiary”):
+  - baza zapisana przez `LDR r0, [r3], #4` od razu jest adresem następnego odczytu (`wbAgu`); niewyrównany zapis
+    kosztuje jak odczyt (`stUnalLd`);
+  - wykonany CBZ/CBNZ 3 cykle (`cbP`), STR + DSB 3 (`dsbSt`), WFI/WFE bez uśpienia 2 (`wfiCycles`), VMRS czeka
+    na wynik arytmetyki FPU (`vmrsWait`);
+  - po zapisie do PPB instrukcja zapisująca rejestr czeka cykl (`ppbSt`); skok, który czekał za VSTMIA/VLDMIA, nie
+    płaci kary za cel pod 4n+2 (`brSpec`): pętla `matmul_f32_c` była w modelu o 131 cykli za wolna, teraz +1;
+  - przerwania: przyjęcie w środku instrukcji (UDIV/SDIV przerwane, LDM/STM wykonane ponownie; `irqAtPend`), PendSV
+    ustawiony przez ICSR po następnej instrukcji (`ppbPend`), start SysTick (`stStart`), późne zgłoszenie 8 cykli po
+    przyjściu (`irqLate`, `lateCut`, `firstCut`), zgłoszenie tuż przed BX LR obsługiwane przez tail-chaining
+    (`retLook`).
+
+  Faza G: 158 ze 162 pozycji zgodnych, przypadki dodatkowe przy 16 MHz: 261 z 307. Kernele w C przy 16 MHz różnią
+  się od emulatora o 1–2 cykle (`biquad_f32_c` o 13). Czego model nie liczy (32-bitowe odczyty i zapisy pod 4n+2, które
+  dają +57 do +248 cykli w funkcjach CMSIS-DSP, przejścia między pamięciami STM32G4, przepustowość flasha przy
+  170 MHz), opisuje `docs/timing-model.md`, „Niepewności”.
+- Ustawienia: nowy parametr „leniwe odłożenie FPU w ISR” (`irqLazySave`), wartości z płytki mają źródło „pomiary”.
+  Opisy LDR, STR, SDIV, VMOV i VLDR oraz lekcja o przerwaniach podają zmierzone czasy. Dokumentacja: nowe reguły,
+  zachowanie flasha bez ART i kodu w SRAM przy 170 MHz, otwarte pytania (`docs/timing-model.md`), pomiar, AN321
+  i sprzeczności z TRM (`docs/SOURCES.md`), tabele i faza G (`docs/calibration.md`).
+
+**Emulator i dekoder**
+
+- Skok do adresu z bitem 0 = 0 (BX, BLX, POP/LDM/LDR do PC, wektor przerwania) kończy się jak na sprzęcie błędem
+  INVSTATE (UsageFault, na M0 HardFault); powrót z wyjątku rozpoznaje tylko BX i ładowanie PC, a EXC_RETURN z bitem
+  0 = 0 to INVPC.
+- M33 i M55: LR w procedurze obsługi ma wartości Armv8-M bez TrustZone (0xFFFFFFB8, 0xFFFFFFBC, 0xFFFFFFA8…);
+  powrót z wyjątku kasuje FAULTMASK; SVC przy PRIMASK = 1 to HardFault.
+- Pierwsza instrukcja FPU lub Helium w przerwaniu tworzy nowy kontekst FP (FPSCR z FPDSCR, VPR = 0, LTPSIZE = 4)
+  zgodnie z FPCCR.ASPEN: instrukcje wektorowe w przerwaniu nie dziedziczą predykacji przerwanego kodu, a pętla `le`
+  w przerwaniu wewnątrz pętli z predykcją ogona nie kończy się fałszywym INVSTATE.
+- Rejestr CCR (DIV_0_TRP, UNALIGN_TRP, wartości resetu rdzeni) i FPDSCR; tryb nieuprzywilejowany: MSR i CPS nie
+  zmieniają masek, stosów ani CONTROL; Cortex-M0 nie ma nPRIV. VRINTR i VRINTX zaokrąglają według FPSCR.RMode.
+- Dekoder: CLREX na M0/M0+, LDR/STR z P = 0 i W = 0, VSEL i VRINTA/N/P/M z niedozwolonymi bitami oraz LDM/STM.W
+  z pustą listą są niezdefiniowane; Helium zmiennoprzecinkowe wymaga FPU; komunikat podaje wyjątek, który wziąłby
+  rdzeń (UsageFault UNDEFINSTR/NOCP, HardFault na M0). Deasemblacja: `#-0` w przesunięciach, na M55
+  `vmov.32 q1[3], r2` jak w llvm-objdump.
+- Helium: VLD2/VLD4/VST2/VST4 wymagają tylko wyrównania elementu (DDI0553B.z B7.6) — `vld2q_s8`/`vst2q_s8`
+  z adresu nieparzystego i `vld4q_s16` z adresu podzielnego tylko przez 2 nie kończą się już fałszywym UsageFault;
+  VCTP z bitem 0 = 0 jest niezdefiniowane.
+
+**Analiza ELF-a, sugestie, budowanie**
+
+- Analiza ELF-a z clangiem: wiersze programu linii DWARF 5 przed pierwszą zmianą pliku trafiały do pliku 0 zamiast 1
+  (DWARF 5, 6.2.2), więc kod bywał przypisany do złego pliku; kod wstawiony przez LTO jest klasyfikowany według
+  pliku jednostki.
+- Atrybuty budowania: znaczniki nieużywane przez CortexLab (dostawcy, Tag_compatibility) są pomijane według typów
+  z Addenda do ABI Arm i nie psują odczytu rdzenia, FPU i DSP; build GCC dla Cortex-M7 (Armv7E-M z FPv5) nie jest
+  już brany za M4.
+- Wskazówki o FPU i DSP biorą się z atrybutów buildu: M7 z `-mfloat-abi=soft`, double na FPU tylko float i M33 bez
+  DSP dostają właściwy opis; konwersje long long ↔ float/double (`__aeabi_l2f`, `__aeabi_d2lz`…) nie są już
+  „programowym float” (VCVT zamienia tylko liczby 32-bitowe); rozpoznawane są porównania `__aeabi_cdcmp*`/`cfcmp*`.
+- Klasyfikacja kodu: newlib ze ścieżek `newlib-cygwin` i `newlib_lock_glue.c` oraz runtime CortexLab dla clanga to
+  biblioteka.
+- Sugestie przepisania pętli nie zmieniają już wyniku: zachowują typ akumulatora i deklarację zmiennej pętli, SMLAD
+  tylko dla danych ze znakiem, rozwinięcie tylko przy stałej granicy pętli; zamiana na CMSIS-DSP tylko dla funkcji,
+  która jest samą pętlą.
+- `printf` z `%f` przez `vsnprintf`/`vfprintf` (np. własna funkcja log w innym pliku) działa w buildach GCC, a znak
+  procentu w komentarzu nie powiększa już kodu. Zastępcze `__SMUAD` na rdzeniach bez DSP nie ma niezdefiniowanego
+  przepełnienia dla 0x8000·0x8000.
+
+**Treści**
+
+- Katalog CMSIS-DSP pokazuje API dla Cortex-M: generator pomijał gałęzie `ARM_MATH_NEON` nagłówków, więc 31 funkcji
+  (m.in. `arm_cfft_f32`, `arm_rfft_fast_f32`, `arm_rfft_q15/q31`, `arm_mfcc_*`) miało sygnatury z Cortex-A, a katalog
+  zawierał funkcję tylko dla Neon. Funkcje dostępne tylko w wersji Helium są oznaczone, opisy i parametry FFT
+  uzupełnione.
+- Opis instrukcji: formy Thumb-2 przy instrukcjach ARMv6-M oznaczone „M3+” (`LDR [Rn, Rm, LSL #n]`, `CPSID f`,
+  `LDMDB/STMDB`), przykład `VCMP` z `BMI` zamiast `BLT` (BLT skacze też dla NaN), uwaga o bicie `CCR.LOB` przy `LE`,
+  F64 także na M55, poprawione flagi SADD16/SHADD16 i SMUAD, UDF, NOP, CSEL (clang vs GCC 14).
+- Lekcje: przerwania z osobnymi wierszami M3 i M4 według TRM (M55 oznaczony jako szacunek); M55: takt Helium
+  (64 bity) a beat (32 bity), potok 4 etapy (FPU i Helium: 5), autowektoryzacja Helium w GCC 14 dopiero przy `-O3`
+  (clang przy `-O2`); M33: TrustZone, DSP i FPU są opcjonalne, model nie liczy ograniczonego dual issue.
+- CMSIS-DSP: `arm_dot_prod_f32` na M55 z Helium sumuje w czterech torach wektora (wynik może się różnić w ostatnich
+  bitach); wymagania wersji Helium `arm_fir_f32` (stan numTaps + 2·blockSize − 1, współczynniki do wielokrotności 4).
+- Opis modelu (`docs/timing-model.md`): wartości EXC_RETURN Armv6-M/v7-M/v8-M, potok M33 (etapy według karty
+  katalogowej Arm), czas LDM na M55, ograniczenia FPU (flagi wyjątków nie są ustawiane, także przez Helium).
+
 ## [2.4.0] - 2026-12-10
 
 Pomiar liczy tylko mierzoną funkcję, model cykli i dekoder są sprawdzone z dokumentacją Arm, pomiarami i QEMU,

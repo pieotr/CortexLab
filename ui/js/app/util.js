@@ -132,7 +132,8 @@
     window.addEventListener('scroll', toastPosSoon, { passive: true });
     window.addEventListener('resize', toastPosSoon);
   }
-  U.toast = (msg, kind) => {
+  /** Powiadomienie; act: {label, run} dodaje przycisk akcji (np. przejście do zakładki), który też je zamyka. */
+  U.toast = (msg, kind, act) => {
     const box = U.$('#toasts');
     if (!box) return;
     let t = [...box.children].find((x) => x._msg === msg && !x._closing);
@@ -148,7 +149,19 @@
       x.setAttribute('aria-label', 'Zamknij powiadomienie');
       x.textContent = '×';
       x.onclick = () => toastClose(t);
-      t.append(txt, x);
+      t.append(txt);
+      if (act) {
+        const a = document.createElement('button');
+        a.type = 'button';
+        a.className = 'lnk tact';
+        a.textContent = act.label;
+        a.onclick = () => {
+          toastClose(t);
+          act.run();
+        };
+        t.append(a);
+      }
+      t.append(x);
       t.onmouseenter = () => clearTimeout(t._tm);
       t.onmouseleave = () => toastArm(t);
       box.append(t);

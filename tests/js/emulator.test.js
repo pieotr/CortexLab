@@ -367,7 +367,7 @@ test(
   { skip: skipAsm },
   () => {
     const m = irqMachine(
-      `movs r0, #10\nmovs r1, #11\nmovs r2, #12\nmovs r3, #13\nmov r12, r3\nmovs r4, #0\nsubs r4, #1\n${PEND(0)}\nnop\nbkpt #1\n.ltorg\n` +
+      `movs r0, #10\nmovs r1, #11\nmovs r2, #12\nmovs r3, #13\nmov r12, r3\nmovs r4, #0\nsubs r4, #1\n${PEND(0)}\ndsb\nisb\nnop\nbkpt #1\n.ltorg\n` +
         '.org 0x100\nmovs r0, #0\nmovs r1, #0\nmovs r2, #0\nmovs r3, #0\nadds r0, #0\nbkpt #2\nbx lr',
       { 16: 0x100 },
       { sp: 0x20007ffc },
@@ -378,7 +378,9 @@ test(
     // PushStack: SP<2> = 1 -> frame 0x20 + 4 bytes of padding, xPSR<9> records it
     assert.equal(c.r[13], 0x20007ffc - 0x24);
     const f = Array.from({ length: 8 }, (_, i) => mem.r32(c.r[13] + 4 * i));
-    const ret = m.list.find((i) => i.mn === 'nop').addr;
+    // M4: the write to ISPR takes effect 2 cycles after the STR (ppbPend, measured on the G474), during the DSB that
+    // waits for it; the entry follows the DSB (the architecture allows it before the ISB or the instruction after it)
+    const ret = m.list.find((i) => i.mn === 'isb').addr;
     assert.deepEqual(f.slice(0, 7), [10, 11, 12, 13, 13, 0x08000abc, ret]);
     assert.equal(f[7] >>> 24, 0x81, 'N flag (from subs) and EPSR.T');
     assert.equal((f[7] >>> 9) & 1, 1, 'stack realignment bit');
@@ -478,11 +480,12 @@ test('invalid EXC_RETURN is a UsageFault (INVPC)', { skip: skipAsm }, () => {
 });
 
 test('priorities: preemption by group priority (AIRCR.PRIGROUP), BASEPRI, tail-chaining', { skip: skipAsm }, () => {
-  // IRQ0 (priority 0x40) pends IRQ1 (0x20) and records whether IRQ1 ran before it continued
+  // IRQ0 (priority 0x40) pends IRQ1 (0x20) and records whether IRQ1 ran before it continued; the pend takes effect by
+  // the end of the DSB, and the handler does not end within the next two instructions (retLook would tail-chain it)
   const src = (aircr, basepri) =>
     `ldr r0, =0xe000ed0c\nldr r1, =${aircr}\nstr r1, [r0]\nldr r0, =0xe000e400\nldr r1, =0x2040\nstr r1, [r0]\n` +
     `movs r5, #0\nmovs r1, #${basepri}\nmsr basepri, r1\n${PEND(0)}\nnop\nldr r0, =0xe000ed0c\nldr r1, [r0]\nbkpt #1\n.ltorg\n` +
-    `.org 0x100\n${PEND(1)}\nnop\nmov r4, r5\nbx lr\n.ltorg\n` +
+    `.org 0x100\n${PEND(1)}\ndsb\nisb\nmov r4, r5\nnop\nnop\nbx lr\n.ltorg\n` +
     '.org 0x180\nadds r5, #1\nmov r9, lr\nmov r10, sp\nbx lr';
   const run = (aircr, basepri = 0) => {
     const m = irqMachine(src(aircr, basepri), { 16: 0x100, 17: 0x180 });
@@ -555,7 +558,7 @@ test('Armv8-M EXC_RETURN without the Security Extension: S = 0, DCRS = 1, ES = 0
   // nested: Handler mode
   const m = irqMachine(
     `ldr r0, =0xe000e400\nldr r1, =0x2040\nstr r1, [r0]\n${PEND(0)}\nnop\nbkpt #1\n.ltorg\n` +
-      `.org 0x100\n${PEND(1)}\nnop\nbx lr\n.ltorg\n.org 0x180\nmov r9, lr\nbx lr`,
+      `.org 0x100\n${PEND(1)}\ndsb\nisb\nnop\nnop\nbx lr\n.ltorg\n.org 0x180\nmov r9, lr\nbx lr`,
     { 16: 0x100, 17: 0x180 },
     { core: 'm33' },
   );
@@ -748,8 +751,59 @@ test('SVC that cannot preempt escalates to HardFault; an even vector is INVSTATE
   assert.equal(svc('').imm, 1);
   assert.match(svc('cpsid i').msg, /^HardFault: SVC #3 nie może wywłaszczyć/);
   // a handler address without the Thumb bit
-  const m = irqMachine(`${PEND(0)}\nnop\nbkpt #1\n.ltorg\n.org 0x100\nbx lr`, {});
+  const m = irqMachine(`${PEND(0)}\ndsb\nisb\nnop\nbkpt #1\n.ltorg\n.org 0x100\nbx lr`, {});
   m.mem.w32(VT + 4 * 16, 0x08000100);
   m.c.run(200);
   assert.match(m.c.halted.msg, /^UsageFault \(INVSTATE\): wektor IRQ0 = 0x8000100 ma bit 0 = 0/);
 });
+
+test(
+  'M4 sleep: WFI and WFE woken by SysTick enter the handler as soon as a busy thread does (G474: LOAD - SYST_CVR = 12)',
+  { skip: skipAsm },
+  () => {
+    // tests/calib/board/g474.c g4_sleep_seq, phase G items wfi_sl_val, wfe_sl_val, busy_val (night 10/11.12): the
+    // handler reads SYST_CVR in its first instruction 12 cycles after the reload, with and without sleep, DBG_SLEEP 0/1
+    for (const wait of ['wfi', 'sev\nwfe\nwfe', 'nop']) {
+      const m = irqMachine(
+        `ldr r2, =0xe000e010\nmovs r3, #0\nstr r3, [r2]\nmovs r0, #199\nstr r0, [r2, #4]\nstr r3, [r2, #8]\n` +
+          `ldr r1, =0xe000e018\nmovs r0, #7\nmovs r5, #0\ndsb\nisb\nstr r0, [r2]\n${wait}\n1:\nldr r3, [r6]\n` +
+          'cmp r5, #0\nbeq 1b\nbkpt #1\n.ltorg\n.org 0x100\nldr.w r4, [r1]\nmovs r5, #1\nmovs r0, #0\nstr r0, [r2]\nbx lr',
+        { 15: 0x100 },
+      );
+      m.c.r[6] = 0x20000000;
+      assert.equal(m.go(), 1, wait);
+      assert.equal(199 - m.c.r[4], 12, wait);
+    }
+  },
+);
+
+test(
+  'M4: an LDM interrupted by SysTick continues after the return, its cycles before the entry are not repeated (G474)',
+  { skip: skipAsm },
+  () => {
+    // tests/calib/board/g474.c g4_st_stream, phase G items st_ldm_N.end (2026-12-11): SysTick arrives in successive
+    // cycles of 40 x LDM with 8 registers; on the board the whole stream takes the same time for every arrival cycle
+    // (401 cycles at 16 MHz; 2-3 less at two of the nine), so the interrupted LDM is continued, not restarted
+    const ldm = Array(40).fill('ldmia.w r6, {r3, r4, r5, r7, r8, r9, r10, r11}').join('\n');
+    const totals = new Set();
+    let cut = 0;
+    for (let s = 0; s < 9; s++) {
+      const m = irqMachine(
+        `ldr r2, =0xe000e010\nmovs r3, #0\nstr r3, [r2]\nldr r0, =${199 + s}\nstr r0, [r2, #4]\nstr r3, [r2, #8]\n` +
+          `movs r0, #7\ndsb\nisb\nstr r0, [r2]\n${ldm}\nbkpt #1\n.ltorg\n.org 0x200\nmovs r0, #0\nstr r0, [r2]\nbx lr`,
+        { 15: 0x200 },
+      );
+      for (let k = 0; k < 8; k++) m.mem.w32(0x20000000 + 4 * k, 0x1000 + k);
+      m.c.r[6] = 0x20000000;
+      assert.equal(m.go(), 1);
+      assert.deepEqual(
+        [3, 4, 5, 7, 8, 9, 10, 11].map((r) => m.c.r[r]),
+        [0, 1, 2, 3, 4, 5, 6, 7].map((k) => 0x1000 + k),
+      );
+      if (m.exc.over.abandoned > 0) cut++;
+      totals.add(m.c.timer.now());
+    }
+    assert.equal(cut, 8, 'entries in the middle of an LDM (one of nine arrives between two)');
+    assert.equal(totals.size, 1, [...totals].join(', '));
+  },
+);

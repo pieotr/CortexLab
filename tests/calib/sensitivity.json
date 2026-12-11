@@ -148,7 +148,7 @@
    "fpMulLat": 2,
    "fpCmpLat": 1,
    "fpMovLat": 1,
-   "fpXferCycles": 2,
+   "fpXferCycles": 1,
    "fpCvtLat": 2,
    "fpDivOcc": 14,
    "fpDivLat": 15
@@ -186,7 +186,7 @@
    "fpMulLat": 2,
    "fpCmpLat": 1,
    "fpMovLat": 1,
-   "fpXferCycles": 2,
+   "fpXferCycles": 1,
    "fpCvtLat": 2,
    "fpDivOcc": 14,
    "fpDivLat": 15
@@ -282,7 +282,9 @@
    "ldr_alu_ldr": 3,
    "dual_add_ldr": 2,
    "dual_ldr_add": 2,
-   "dual_ldr_ldr": 2
+   "dual_ldr_ldr": 2,
+   "str_ldr": 3,
+   "ldr_str_alu": 4
   },
   "ldCycles=3": {
    "ldr_use": 4,
@@ -290,7 +292,9 @@
    "ldr_ldr_dep": 5,
    "ldr_alu_ldr": 6,
    "dual_add_ldr": 4,
-   "dual_ldr_add": 4
+   "dual_ldr_add": 4,
+   "str_ldr": 5,
+   "ldr_str_alu": 6
   },
   "ldPipelined=1": {
    "ldr_x4": 4,
@@ -300,11 +304,15 @@
   },
   "stImmCycles=1": {
    "str_x2": 2,
-   "dual_add_str": 2
+   "dual_add_str": 2,
+   "str_ldr": 3,
+   "ldr_str_alu": 4
   },
   "stImmCycles=3": {
    "str_x2": 6,
-   "dual_add_str": 4
+   "dual_add_str": 4,
+   "str_ldr": 5,
+   "ldr_str_alu": 6
   },
   "mulCycles=2": {
    "muls": 2
@@ -364,7 +372,9 @@
    "ldr_alu_ldr": 3,
    "dual_add_ldr": 2,
    "dual_ldr_add": 2,
-   "dual_ldr_ldr": 2
+   "dual_ldr_ldr": 2,
+   "str_ldr": 3,
+   "ldr_str_alu": 4
   },
   "ldCycles=3": {
    "ldr_use": 4,
@@ -372,7 +382,9 @@
    "ldr_ldr_dep": 5,
    "ldr_alu_ldr": 6,
    "dual_add_ldr": 4,
-   "dual_ldr_add": 4
+   "dual_ldr_add": 4,
+   "str_ldr": 5,
+   "ldr_str_alu": 6
   },
   "ldPipelined=1": {
    "ldr_x4": 4,
@@ -382,11 +394,15 @@
   },
   "stImmCycles=1": {
    "str_x2": 2,
-   "dual_add_str": 2
+   "dual_add_str": 2,
+   "str_ldr": 3,
+   "ldr_str_alu": 4
   },
   "stImmCycles=3": {
    "str_x2": 6,
-   "dual_add_str": 4
+   "dual_add_str": 4,
+   "str_ldr": 5,
+   "ldr_str_alu": 6
   },
   "mulCycles=2": {
    "muls": 2
@@ -467,7 +483,7 @@
    "dual_add_ldr": 2,
    "dual_ldr_add": 2,
    "ldr_unal": 4,
-   "ldr_str": 2
+   "ldrh_wb2": 2
   },
   "ldCycles=3": {
    "ldr_use": 4,
@@ -476,8 +492,11 @@
    "ldr_alu_ldr": 5,
    "dual_add_ldr": 4,
    "dual_ldr_add": 4,
+   "str_ldr": 3,
+   "ldr_str_alu": 4,
    "ldr_unal": 6,
-   "ldr_str": 4
+   "ldr_str": 3,
+   "ldrh_wb2": 6
   },
   "ldPipelined=0": {
    "ldr_x4": 0,
@@ -489,17 +508,18 @@
    "ldr_x4": 8,
    "ldr_ldr_dep": 4,
    "ldr_alu_ldr": 5,
-   "dual_ldr_ldr": 4
+   "dual_ldr_ldr": 4,
+   "str_ldr": 3,
+   "ldr_str_alu": 4,
+   "ldr_str": 3
   },
   "stImmCycles=0": {
    "str_x2": 0,
-   "dual_add_str": 1,
-   "ldr_str": 2
+   "dual_add_str": 1
   },
   "stImmCycles=2": {
    "str_x2": 4,
-   "dual_add_str": 3,
-   "ldr_str": 4
+   "dual_add_str": 3
   },
   "mulCycles=2": {
    "muls": 2
@@ -518,6 +538,10 @@
   },
   "longMulFast=4": {
    "umull": 4
+  },
+  "divMin=3": {
+   "udiv_lt": 3,
+   "udiv_zero": 3
   }
  },
  "m4": {
@@ -579,7 +603,8 @@
    "agu": 3
   },
   "aguPenalty=2": {
-   "agu": 5
+   "agu": 5,
+   "ldrh_wb2": 3
   },
   "ldAguPenalty=1": {
    "ldr_ldr_dep": 4
@@ -592,10 +617,10 @@
    "dual_add_ldr": 2,
    "dual_ldr_add": 2,
    "ldr_unal": 4,
-   "ldr_str": 2,
    "vfma_ldr_alu": 3,
    "vldr_x4": 8,
-   "ldr_vldr": 3
+   "ldr_vldr": 3,
+   "vstr_vldr": 3
   },
   "ldCycles=3": {
    "ldr_use": 4,
@@ -604,8 +629,10 @@
    "ldr_alu_ldr": 5,
    "dual_add_ldr": 4,
    "dual_ldr_add": 4,
+   "str_ldr": 3,
+   "ldr_str_alu": 4,
    "ldr_unal": 6,
-   "ldr_str": 4,
+   "ldr_str": 3,
    "vfma_ldr_alu": 5
   },
   "ldPipelined=0": {
@@ -621,18 +648,21 @@
    "ldr_ldr_dep": 4,
    "ldr_alu_ldr": 5,
    "dual_ldr_ldr": 4,
+   "str_ldr": 3,
+   "ldr_str_alu": 4,
+   "ldr_str": 3,
+   "ldrh_wb2": 4,
    "vldr_x4": 8,
-   "ldr_vldr": 4
+   "ldr_vldr": 4,
+   "vstr_vldr": 3
   },
   "stImmCycles=0": {
    "str_x2": 0,
-   "dual_add_str": 1,
-   "ldr_str": 2
+   "dual_add_str": 1
   },
   "stImmCycles=2": {
    "str_x2": 4,
-   "dual_add_str": 3,
-   "ldr_str": 4
+   "dual_add_str": 3
   },
   "mulCycles=2": {
    "muls": 2,
@@ -656,6 +686,14 @@
   },
   "longMacFast=2": {
    "smlal": 2
+  },
+  "divMin=1": {
+   "udiv_lt": 2,
+   "udiv_zero": 1
+  },
+  "divMin=3": {
+   "udiv_lt": 4,
+   "udiv_zero": 3
   },
   "fpOoo=0": {
    "vfma_2alu": 5,
@@ -689,11 +727,13 @@
   },
   "fpLdCycles=1": {
    "vfma_vldr": 4,
-   "vldr_vadd": 2
+   "vldr_vadd": 2,
+   "vstr_vldr": 1
   },
   "fpLdCycles=3": {
    "vfma_vldr": 6,
-   "vldr_vadd": 4
+   "vldr_vadd": 4,
+   "vstr_vldr": 3
   },
   "fpLdDCycles=2": {
    "vldr64": 2
@@ -763,23 +803,23 @@
    "vcmp_vmrs": 3,
    "vcmp_vmrs_use": 4
   },
-  "fpXferCycles=1": {
-   "vmov_rs_use": 2,
-   "vmov_sr_use": 2,
-   "vmov_rs_x2": 2,
-   "vcvt_use": 3
+  "fpXferCycles=0": {
+   "vmov_rs_use": 1,
+   "vmov_sr_use": 1,
+   "vmov_rs_x2": 0,
+   "vcvt_use": 2
   },
-  "fpXferCycles=3": {
-   "vmov_rs_use": 4,
-   "vmov_sr_use": 4,
-   "vmov_rs_x2": 6,
-   "vcvt_use": 5
+  "fpXferCycles=2": {
+   "vmov_rs_use": 3,
+   "vmov_sr_use": 3,
+   "vmov_rs_x2": 4,
+   "vcvt_use": 4
   },
   "fpCvtLat=1": {
-   "vcvt_use": 3
+   "vcvt_use": 2
   },
   "fpCvtLat=3": {
-   "vcvt_use": 5
+   "vcvt_use": 4
   },
   "fpDivOcc=13": {
    "vdiv_8alu": 13,
@@ -851,7 +891,8 @@
    "agu": 3
   },
   "aguPenalty=2": {
-   "agu": 5
+   "agu": 5,
+   "ldrh_wb2": 3
   },
   "ldAguPenalty=1": {
    "ldr_ldr_dep": 4
@@ -864,10 +905,10 @@
    "dual_add_ldr": 2,
    "dual_ldr_add": 2,
    "ldr_unal": 4,
-   "ldr_str": 2,
    "vfma_ldr_alu": 3,
    "vldr_x4": 8,
-   "ldr_vldr": 3
+   "ldr_vldr": 3,
+   "vstr_vldr": 3
   },
   "ldCycles=3": {
    "ldr_use": 4,
@@ -876,8 +917,10 @@
    "ldr_alu_ldr": 5,
    "dual_add_ldr": 4,
    "dual_ldr_add": 4,
+   "str_ldr": 3,
+   "ldr_str_alu": 4,
    "ldr_unal": 6,
-   "ldr_str": 4,
+   "ldr_str": 3,
    "vfma_ldr_alu": 5
   },
   "ldPipelined=0": {
@@ -893,18 +936,21 @@
    "ldr_ldr_dep": 4,
    "ldr_alu_ldr": 5,
    "dual_ldr_ldr": 4,
+   "str_ldr": 3,
+   "ldr_str_alu": 4,
+   "ldr_str": 3,
+   "ldrh_wb2": 4,
    "vldr_x4": 8,
-   "ldr_vldr": 4
+   "ldr_vldr": 4,
+   "vstr_vldr": 3
   },
   "stImmCycles=0": {
    "str_x2": 0,
-   "dual_add_str": 1,
-   "ldr_str": 2
+   "dual_add_str": 1
   },
   "stImmCycles=2": {
    "str_x2": 4,
-   "dual_add_str": 3,
-   "ldr_str": 4
+   "dual_add_str": 3
   },
   "mulCycles=2": {
    "muls": 2,
@@ -928,6 +974,14 @@
   },
   "longMacFast=2": {
    "smlal": 2
+  },
+  "divMin=1": {
+   "udiv_lt": 2,
+   "udiv_zero": 1
+  },
+  "divMin=3": {
+   "udiv_lt": 4,
+   "udiv_zero": 3
   },
   "fpOoo=0": {
    "vfma_2alu": 5,
@@ -961,11 +1015,13 @@
   },
   "fpLdCycles=1": {
    "vfma_vldr": 4,
-   "vldr_vadd": 2
+   "vldr_vadd": 2,
+   "vstr_vldr": 1
   },
   "fpLdCycles=3": {
    "vfma_vldr": 6,
-   "vldr_vadd": 4
+   "vldr_vadd": 4,
+   "vstr_vldr": 3
   },
   "fpLdDCycles=2": {
    "vldr64": 2
@@ -1035,23 +1091,23 @@
    "vcmp_vmrs": 3,
    "vcmp_vmrs_use": 4
   },
-  "fpXferCycles=1": {
-   "vmov_rs_use": 2,
-   "vmov_sr_use": 2,
-   "vmov_rs_x2": 2,
-   "vcvt_use": 3
+  "fpXferCycles=0": {
+   "vmov_rs_use": 1,
+   "vmov_sr_use": 1,
+   "vmov_rs_x2": 0,
+   "vcvt_use": 2
   },
-  "fpXferCycles=3": {
-   "vmov_rs_use": 4,
-   "vmov_sr_use": 4,
-   "vmov_rs_x2": 6,
-   "vcvt_use": 5
+  "fpXferCycles=2": {
+   "vmov_rs_use": 3,
+   "vmov_sr_use": 3,
+   "vmov_rs_x2": 4,
+   "vcvt_use": 4
   },
   "fpCvtLat=1": {
-   "vcvt_use": 3
+   "vcvt_use": 2
   },
   "fpCvtLat=3": {
-   "vcvt_use": 5
+   "vcvt_use": 4
   },
   "fpDivOcc=13": {
    "vdiv_8alu": 13,
@@ -1079,12 +1135,14 @@
   "ldLat=1": {
    "ldr_use": 1,
    "ldr_ldr_dep": 3,
+   "ldr_str_alu": 2,
    "ldr_str": 2,
    "vldr_vadd": 1
   },
   "ldLat=3": {
    "ldr_use": 3,
    "ldr_ldr_dep": 5,
+   "ldr_str_alu": 4,
    "ldr_str": 4,
    "loop_unal32": 1.9375,
    "vldr_vadd": 3

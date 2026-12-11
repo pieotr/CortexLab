@@ -65,7 +65,8 @@ uint32_t calib_buf[64] __attribute__((aligned(8)));
 /* Jeden pomiar: PRE, odczyt licznika, BODY powtórzone N razy, odczyt licznika. Przygotowanie rejestrów FPU jest
  * w każdym przypadku (także całkowitym): kilkanaście instrukcji przed pierwszym odczytem licznika wygasza skutki
  * kodu sprzed bloku (na M7 bez tego wynik przypadku całkowitego zależał od kompilatora o 1 cykl na 16 kopii). */
-#define CAL_BLOCK(N, PRE, BODY, el)                                                                \
+#define CAL_BLOCK(N, PRE, BODY, el) CAL_BLOCKC(N, PRE, BODY, el, CAL_CLOB)
+#define CAL_BLOCKC(N, PRE, BODY, el, CLOB)                                                         \
   do {                                                                                             \
     uint32_t t0_, t1_;                                                                             \
     register uint32_t *b_ __asm("r2") = calib_buf;                                                 \
@@ -73,7 +74,7 @@ uint32_t calib_buf[64] __attribute__((aligned(8)));
                    ".endr\n\t" CAL_T1                                                              \
                    : [t0] "=&l"(t0_), [t1] "=&l"(t1_)                                              \
                    : [tm] "l"(CAL_TIMER), "r"(b_)                                                  \
-                   : CAL_CLOB);                                                                    \
+                   : CLOB);                                                                        \
     (el) = CAL_ELAPSED(t0_, t1_);                                                                  \
   } while (0)
 
@@ -106,6 +107,35 @@ uint32_t calib_buf[64] __attribute__((aligned(8)));
     CAL_LOOPBLOCK(CALIB_N2, LOOP, b);                                                              \
     return b - a;                                                                                  \
   }
+#ifdef CAL_FP
+/* BLKF: jak BLK, ale BODY może używać też s16 (pętla arm_fir_f32 z CMSIS-DSP ma 17 rejestrów S); kompilator zachowuje
+ * s16 w prologu funkcji przypadku, poza pomiarem */
+#  define CAL_CLOB_F CAL_CLOB, "s16"
+/* adres bufora i licznika przez MOVW/MOVT: przy tak długim BODY pula literałów za funkcją jest dalej niż 4 KB */
+#  define CAL_BLOCKF(N, PRE, BODY, el)                                                             \
+  do {                                                                                             \
+    uint32_t t0_, t1_, tm_;                                                                        \
+    register uint32_t *b_ __asm("r2");                                                             \
+    __asm volatile("movw %0, #:lower16:%c2\n\tmovt %0, #:upper16:%c2\n\tmovw %1, #:lower16:%c3\n\t"  \
+                   "movt %1, #:upper16:%c3"                                                        \
+                   : "=r"(b_), "=l"(tm_)                                                           \
+                   : "i"(calib_buf), "i"(CAL_TIMER));                                              \
+    __asm volatile(CAL_SYNTAX CAL_INT_PRE CAL_FP_PRE PRE "\n\t" CAL_T0 ".rept " CAL_STR(N) "\n\t" BODY "\n\t" \
+                   ".endr\n\t" CAL_T1                                                              \
+                   : [t0] "=&l"(t0_), [t1] "=&l"(t1_)                                              \
+                   : [tm] "l"(tm_), "r"(b_)                                                        \
+                   : CAL_CLOB_F);                                                                  \
+    (el) = CAL_ELAPSED(t0_, t1_);                                                                  \
+  } while (0)
+#  define CAL_DEF_BLKF(name, PRE, BODY)                                                            \
+  static CAL_NOINLINE uint32_t cal_##name(void)                                                    \
+  {                                                                                                \
+    uint32_t a, b;                                                                                 \
+    CAL_BLOCKF(CALIB_N1, PRE, BODY, a);                                                            \
+    CAL_BLOCKF(CALIB_N2, PRE, BODY, b);                                                            \
+    return b - a;                                                                                  \
+  }
+#endif
 
 /* funkcje wywoływane w przypadkach bl_* (adres calib_leaf trafia też do calib_buf[63] dla BLX Rm). Nazwy przez
  * CAL_STR: program na NUCLEO-G474RE (board/g474.c) kompiluje calib.c jeszcze dwa razy z -Dcalib_leaf=… (kopie kodu
@@ -148,7 +178,10 @@ void calib_leaf_pp(void);
   X(dual_ldr_add, BLK, "", "ldr r1, [r2]\n\tadds r0, #1")                                              \
   X(dual_ldr_ldr, BLK, "", "ldr r0, [r2]\n\tldr r1, [r2, #4]")                                         \
   X(dual_add_str, BLK, "", "adds r0, #1\n\tstr r1, [r2, #16]")                                         \
-  X(dual_mov_b, BLK, "", "movs r0, #1\n\tb 1f\n1:")
+  X(dual_mov_b, BLK, "", "movs r0, #1\n\tb 1f\n1:")                                                     \
+  /* (f) STR po LDR i LDR po STR (TRM M3 3.3.2, M4 3.3.3: „one cycle is removed from the cost of the next instruction”) */ \
+  X(str_ldr, BLK, "", "str r1, [r2, #24]\n\tldr r0, [r2]")                                            \
+  X(ldr_str_alu, BLK, "", "ldr r0, [r2]\n\tstr r0, [r2, #24]\n\tadds r1, #1")
 
 #ifndef CAL_V6M
 /* ------------------------------------------------------------------ ARMv7-M i nowsze */
@@ -166,7 +199,14 @@ void calib_leaf_pp(void);
   X(it_fold, BLK, "", "cmp r0, #0\n\tit eq\n\taddeq r1, #1")            /* IT po 16-bit: 0 cykli */ \
   X(loop_al32, LOOP, "", ".p2align 2\n1:\n\tsubs.w r0, r0, #1\n\tbne 1b")        /* cel 32-bit pod 4n */ \
   X(loop_unal32, LOOP, "", ".p2align 2\n\tnop\n1:\n\tsubs.w r0, r0, #1\n\tbne 1b") /* cel 32-bit pod 4n+2 */ \
-  X(dual_add_w, BLK, "", "adds r0, #1\n\tadd.w r1, r1, #1")              /* para 16 + 32 bit */
+  X(dual_add_w, BLK, "", "adds r0, #1\n\tadd.w r1, r1, #1")              /* para 16 + 32 bit */ \
+  /* (f) dzielenie: iloraz 16 (5 bitów; różnica długości argumentów 4), dzielnik większy, dzielnik 0, SDIV z ujemną dzielną */ \
+  X(udiv_b4, BLK, "movw r1, #0x100\n\tmovs r3, #0x10", "udiv r0, r1, r3")                              \
+  X(udiv_lt, BLK, "movs r1, #7\n\tmovw r3, #1000", "udiv r0, r1, r3")                                  \
+  X(udiv_zero, BLK, "movw r1, #1000\n\tmovs r3, #0", "udiv r0, r1, r3")                                \
+  X(sdiv_neg, BLK, "movw r1, #1000\n\tnegs r1, r1\n\tmovs r3, #7", "sdiv r0, r1, r3")                  \
+  /* (f) dwa odczyty z zapisem bazy po sobie: pętla iloczynu skalarnego Q15 (dot_q15_c, faza H płytki NUCLEO-G474RE) */  \
+  X(ldrh_wb2, BLK, "mov r3, r2\n\tmov r12, r2", "ldrh r0, [r3, #2]!\n\tldrh r1, [r12, #2]!")
 #else
 #  define CAL_LIST_V7(X)
 #endif
@@ -241,12 +281,25 @@ void calib_leaf_pp(void);
   X(vadd_2alu_vstr, BLK, "", "vadd.f32 s0, s8, s9\n\tadds r0, #1\n\tadds r1, #1\n\tvstr s0, [r2, #32]") \
   /* (c) flagi z VCMP: VMRS i instrukcja, która ich używa; VMRS jedną instrukcję dalej */              \
   X(vcmp_vmrs_use, BLK, "", "vcmp.f32 s8, s9\n\tvmrs APSR_nzcv, fpscr\n\tadcs r0, r1")                 \
-  X(vcmp_alu_vmrs, BLK, "", "vcmp.f32 s8, s9\n\tadds r0, #1\n\tvmrs APSR_nzcv, fpscr")
+  X(vcmp_alu_vmrs, BLK, "", "vcmp.f32 s8, s9\n\tadds r0, #1\n\tvmrs APSR_nzcv, fpscr")                  \
+  /* (c) VMOV: dwa rejestry rdzenia <- D, rejestr rdzenia <- połówka D */                                            \
+  X(vmov_rrd, BLK, "", "vmov r0, r1, d4\n\tadds r3, r1, #1")                                            \
+  /* VMOV.32 r0, d4[1] jako .inst.w: GNU as dla fpv4-sp-d16 go nie przyjmuje, choć TRM M4 (tab. 7-1, „top/bottom      \
+   * half of double to/from core register”) podaje dla tej instrukcji 1 cykl */                                       \
+  X(vmov32_rd, BLK, "", ".inst.w 0xee340b10\n\tadds r1, r0, #1")                                        \
+  /* (d) zapis FPU i odczyt po sobie */                                                                \
+  X(vstr_vldr, BLK, "", "vstr s0, [r2, #32]\n\tvldr s1, [r2]")
 #else
 #  define CAL_LIST_FP(X)
 #endif
 
-#define CAL_LIST(X) CAL_LIST_INT(X) CAL_LIST_V7(X) CAL_LIST_DSP(X) CAL_LIST_FP(X)
+/* Program NUCLEO-G474RE kompiluje ten plik jeszcze raz z -DCAL_LIST_FILE="g474_cases.h": wtedy CAL_LIST definiuje
+ * ten nagłówek (dodatkowe przypadki faz X16, XC i XD, tylko na tej płytce). */
+#ifdef CAL_LIST_FILE
+#  include CAL_LIST_FILE
+#else
+#  define CAL_LIST(X) CAL_LIST_INT(X) CAL_LIST_V7(X) CAL_LIST_DSP(X) CAL_LIST_FP(X)
+#endif
 
 /* funkcje pomiaru */
 #define CAL_X_DEF(n, kind, pre, body) CAL_DEF_##kind(n, pre, body)

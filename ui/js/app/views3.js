@@ -165,9 +165,10 @@
       <div class="panel"><h2>Koszty stałe rdzenia ${esc(core.short)}</h2>
         <table class="tbl"><tbody>
           <tr><td>Wejście do przerwania (odłożenie R0–R3, R12, LR, PC, xPSR, pobranie wektora). Źródło: ARM${core.id === 'm7' ? ', typowo 12, najgorzej 14' : ''}</td><td class="n">${core.irqEntry} cykli</td></tr>
-          <tr><td>Powrót z przerwania (zdjęcie ramki). Szacunek: ARM nie podaje jednej liczby</td><td class="n">${core.irqExit} cykli</td></tr>
+          <tr><td>Powrót z przerwania (zdjęcie ramki). ${['m3', 'm4'].includes(core.id) ? 'Źródło: TRM ' + esc(core.short) + ', rozdz. 3.9.2' : 'Szacunek: ARM nie podaje tej liczby dla tego rdzenia'}</td><td class="n">${core.irqExit} cykli</td></tr>
           <tr><td>Tail-chaining (kolejne przerwanie bez zdejmowania i odkładania ramki). Źródło: TRM M3/M4${['m3', 'm4'].includes(core.id) ? '' : ', dla tego rdzenia przyjęte tak samo'}</td><td class="n">${core.irqTail} cykli</td></tr>
-          ${core.hasFPU ? `<tr><td>Odłożenie / odtworzenie kontekstu FPU (S0–S15, FPSCR). Szacunek: ok. 1 cykl na słowo</td><td class="n">${core.irqLazyFp} cykli</td></tr>` : ''}
+          ${core.hasFPU ? `<tr><td>Odłożenie / odtworzenie kontekstu FPU (S0–S15, FPSCR). ${core.id === 'm4' ? 'Źródło: TRM M4, rozdz. 3.9.2 (wejście 29 zamiast 12, powrót 27 zamiast 10)' : 'Szacunek: jak w TRM M4 (17 cykli)'}</td><td class="n">${core.irqLazyFp} cykli</td></tr>` : ''}
+          ${core.hasFPU && core.irqLazySave !== undefined ? `<tr><td>Leniwe odłożenie kontekstu FPU przy pierwszej instrukcji FPU w procedurze. ${core.id === 'm4' ? 'Źródło: pomiar na NUCLEO-G474RE (TRM podaje tylko koszt przy wejściu)' : 'Szacunek: jak w pomiarze M4'}</td><td class="n">${core.irqLazySave} cykli</td></tr>` : ''}
           <tr><td>Poziomy priorytetu</td><td class="n">${1 << core.prioBits}</td></tr></tbody></table>
         <p class="note">Opóźnienie wejścia według ARM dla pamięci bez wait-state'ów: M0 16, M0+ 15, M3, M4 i M33 12 cykli, M7 typowo 12 (najgorzej 14). Wait-state'y flash i zajęta magistrala wydłużają wejście. Wartości opisane jako szacunek możesz zmienić w Ustawieniach.</p>
         <h3 class="mt">Kalkulator obciążenia</h3>
@@ -349,12 +350,12 @@
     {
       ex: 'cm_dot',
       t: 'Matematyka wektorowa',
-      d: 'Funkcje <code>arm_add/sub/mult/scale/dot_prod/abs_*</code> dla f32, q31, q15, q7. W f32 rozwijają pętlę ×4 (przy <code>ARM_MATH_LOOPUNROLL</code>, jak w domyślnej kompilacji biblioteki); iloczyn skalarny ma przy tym jeden akumulator, więc wynik jest taki jak w zwykłej pętli. W q15/q7 na rdzeniach z DSP używają SIMD (dwie albo cztery próbki w rejestrze).',
+      d: 'Funkcje <code>arm_add/sub/mult/scale/dot_prod/abs_*</code> dla f32, q31, q15, q7. W f32 rozwijają pętlę ×4 (przy <code>ARM_MATH_LOOPUNROLL</code>, jak w domyślnej kompilacji biblioteki); iloczyn skalarny ma przy tym jeden akumulator, więc wynik jest taki jak w zwykłej pętli (poza wersją Helium na M55, która sumuje w czterech torach wektora). W q15/q7 na rdzeniach z DSP używają SIMD (dwie albo cztery próbki w rejestrze).',
     },
     {
       ex: 'cm_fir',
       t: 'Filtry FIR, decymacja, interpolacja',
-      d: '<code>arm_fir_f32</code> trzyma stan w buforze (blockSize + numTaps − 1 próbek), współczynniki w odwrotnej kolejności. <code>arm_fir_decimate_*</code> liczy tylko co M-te wyjście, <code>arm_fir_interpolate_*</code> rozbija filtr na fazy. Wersje <code>_fast_q15/q31</code> są szybsze kosztem mniejszej precyzji akumulatora.',
+      d: '<code>arm_fir_f32</code> trzyma stan w buforze (blockSize + numTaps − 1 próbek; wersja Helium na M55: numTaps + 2·blockSize − 1, a tablica współczynników dopełniona zerami do wielokrotności 4), współczynniki w odwrotnej kolejności. <code>arm_fir_decimate_*</code> liczy tylko co M-te wyjście, <code>arm_fir_interpolate_*</code> rozbija filtr na fazy. Wersje <code>_fast_q15/q31</code> są szybsze kosztem mniejszej precyzji akumulatora.',
     },
     {
       ex: 'cm_biquad',

@@ -230,15 +230,15 @@ test('return from an interrupt: M3 12, M4 10 cycles; tail-chaining 6 (TRM 3.9.2)
 });
 
 test(
-  'FP context: entry 29 without lazy stacking, return 27, lazy save 17 (TRM M4 3.9.2, AN298)',
+  'FP context: entry 29 without lazy stacking, return 27, lazy save 19 (TRM M4 3.9.2, AN298; G474)',
   { skip: skipMc },
   () => {
     const asm = `${THREAD('vmov s0, r0')}.org 0x400\nvadd.f32 s1, s1, s1\nbx lr\n`;
     const lazy = irqRig(asm, { 16: 0x400 }, 'm4', [{ num: 16, first: 100, prio: 1 }]);
     assert.deepEqual(
       ['entry', 'lazy', 'exit'].map((k) => lazy.ev(k).map(cost).join()),
-      ['12', '17', '27'],
-      'LSPEN = 1 (default): stacking of S0-S15, FPSCR at the first FP instruction of the handler',
+      ['12', '19', '27'],
+      'LSPEN = 1 (default): stacking of S0-S15, FPSCR at the first FP instruction of the handler (G474: 19, not 17)',
     );
     // LSPEN = 0, ASPEN = 1: the FP context is stacked at entry
     const eager = irqRig(asm, { 16: 0x400 }, 'm4', [{ num: 16, first: 100, prio: 1 }], (exc) =>
@@ -256,12 +256,65 @@ test(
 );
 
 test(
+  'CPSIE/MSR PRIMASK: the pending interrupt is taken after up to 4 bytes of instructions, CPSIE start + 12 (AN321 §4.7, G474)',
+  { skip: skipMc },
+  () => {
+    // the handler saves r1 (one ADDS = 1) and the stacked return address; CPSIE starts at 202 (CPSID, 200 NOPs, MOVS)
+    const H = '.org 0x400\nmov r8, r1\nldr r0, [sp, #24]\nbkpt #2\n';
+    const pre = 'cpsid i\n.rept 200\nnop\n.endr\nmovs r1, #0\n';
+    for (const core of ['m4', 'm3']) {
+      for (const [name, seq, adds, ret, start] of [
+        ['two 16-bit', 'cpsie i\nadds r1, #1\nadds r1, #1\nadds r1, #1\nadds r1, #1', 2, 0x19a, 214],
+        ['one 32-bit', 'cpsie i\nldr.w r2, [sp]\nadds r1, #1\nadds r1, #1', 0, 0x19a, 214],
+        ['CPSID is not executed', 'cpsie i\ncpsid i\nadds r1, #1\nadds r1, #1', 0, 0x196, 214],
+        ['MSR PRIMASK', 'movs r3, #0\nmsr primask, r3\nadds r1, #1\nadds r1, #1\nadds r1, #1', 2, 0x19e, 215],
+      ]) {
+        const r = irqRig(`${pre}${seq}\n.rept 50\nnop\n.endr\nbkpt #1\n${H}`, { 16: 0x400 }, core, [
+          { num: 16, first: 50, prio: 1 },
+        ]);
+        assert.equal(r.c.halted.imm, 2, `${core} ${name}`);
+        assert.equal(r.c.r[8], adds, `${core} ${name}: instructions after CPSIE`);
+        assert.equal(r.c.r[0] - 0x08000000, ret, `${core} ${name}: stacked return address`);
+        assert.equal(r.ev('entry')[0][1], start, `${core} ${name}: handler start`);
+      }
+    }
+    assert.equal(CL.Timing.provenance('m4', 'excRetFold').key, 'meas');
+    assert.equal(CL.Timing.provenance('m3', 'excRetFold').key, 'model');
+  },
+);
+
+test(
+  'return: counted from the start of BX LR or POP {pc}, POP 1 + N then 10 (G474: exit, exit_pop)',
+  { skip: skipMc },
+  () => {
+    const r = irqRig(
+      `${THREAD()}.org 0x400\nbx lr\n.org 0x420\npush {r4, lr}\npop {r4, pc}\n`,
+      { 16: 0x400, 17: 0x420 },
+      'm4',
+      [
+        { num: 16, first: 100, prio: 1 },
+        { num: 17, first: 200, prio: 1 },
+      ],
+    );
+    // IRQ0: handler 112, BX LR 112, return 112-122; IRQ1: handler 212, PUSH 212-215, POP 215-218, return 218-228
+    assert.deepEqual(
+      r.ev('exit').map((e) => [e[0], e[1]]),
+      [
+        [112, 122],
+        [218, 228],
+      ],
+    );
+  },
+);
+
+test(
   'late arrival: a higher priority interrupt during the stacking uses the same entry (Armv7-M ARM B1.5.11)',
   { skip: skipMc },
   () => {
     for (const [at, start] of [
-      [105, 112], // stacking ends at 112
-      [110, 116], // vector fetch and refill irqTail = 6 cycles after it arrived (model)
+      [102, 112], // stacking ends at 112
+      [107, 115], // handler irqLate = 8 cycles after it arrived (G474, phase G: la_NN)
+      [109, 117], // the last cycle before the lateCut = 2 cycles at the end of the entry
     ]) {
       const r = irqRig(`${THREAD()}.org 0x400\nbx lr\n.org 0x420\nbx lr\n`, { 16: 0x400, 17: 0x420 }, 'm4', [
         { num: 16, first: 100, prio: 2 },
@@ -278,6 +331,21 @@ test(
       assert.equal(r.ev('tail', 16).length, 1, 'the original interrupt is tail-chained after it');
       assert.equal(r.ev('exit').length, 1);
     }
+    // in the last lateCut cycles of the entry it is no longer a late arrival: it preempts the first instruction of
+    // the IRQ0 handler with a second stacking, its handler 12 cycles after it arrived (irqAtPend, G474)
+    const r = irqRig(`${THREAD()}.org 0x400\nbx lr\n.org 0x420\nbx lr\n`, { 16: 0x400, 17: 0x420 }, 'm4', [
+      { num: 16, first: 100, prio: 2 },
+      { num: 17, first: 110, prio: 1 },
+    ]);
+    assert.equal(r.exc.over.late, 0, 'IRQ1 at 110: not a late arrival');
+    assert.deepEqual(
+      r.ev('entry').map((e) => [e[0], e[1], e[2]]),
+      [
+        [100, 112, 16],
+        [112, 122, 17],
+      ],
+    );
+    assert.equal(r.stat(17).lat[2], 12);
   },
 );
 
@@ -290,22 +358,58 @@ test(
         { num: 16, first: 100, prio: 1 },
         { num: 17, first: at, prio: 1 },
       ]);
-    // IRQ0: entry 100-112, BX LR 112-114, return 114-124 (M4: 10)
+    // IRQ0: entry 100-112, return 112-122 counted from the start of BX LR (M4: 10; G474 exit, AN321 §4.7)
     const p = run(118);
     assert.deepEqual(
       p.ev('tail').map((e) => [e[0], e[1], e[2]]),
-      [[114, 124, 17]],
-      '4 cycles of unstacking + 6',
+      [[112, 126, 17]],
+      '6 cycles of unstacking, handler irqLate = 8 cycles after it arrived (G474, phase G: la_NN)',
     );
     assert.equal(p.exc.over.popPre, 1);
-    assert.equal(p.stat(17).lat[2], 6);
+    assert.equal(p.stat(17).lat[2], 8);
     assert.equal(p.ev('exit').length, 1, 'one return (from IRQ1)');
-    const q = run(124);
+    const q = run(122);
     assert.equal(q.exc.over.popPre, 0, 'arrives when the return has ended: a new entry');
     assert.deepEqual(
       q.ev('entry').map((e) => e[0]),
-      [100, 124],
+      [100, 122],
     );
+  },
+);
+
+test(
+  'M4: an interrupt arriving just before the exception return of a handler is tail-chained (G474, phase G: la_31..33)',
+  { skip: skipMc },
+  () => {
+    // IRQ0 handler: entry 100-112, 10 NOPs 112-122, ADDS at 122, NOP at 123, BX LR at 124
+    const H = `${THREAD()}.org 0x400\n.rept 10\nnop\n.endr\nadds r0, #1\nnop\nbx lr\n.org 0x480\nbx lr\n`;
+    const run = (at, core = 'm4') =>
+      irqRig(H, { 16: 0x400, 17: 0x480 }, core, [
+        { num: 16, first: 100, prio: 2 },
+        { num: 17, first: at, prio: 1 },
+      ]);
+    const a = run(122);
+    assert.deepEqual(
+      a.ev('entry').map((e) => [e[0], e[1], e[2]]),
+      [
+        [100, 112, 16],
+        [122, 134, 17],
+      ],
+      'at the ADDS: a nested preemption, 12 cycles',
+    );
+    assert.equal(a.stat(17).nested, 1);
+    for (const at of [123, 124]) {
+      const b = run(at);
+      assert.deepEqual(
+        b.ev('tail').map((e) => [e[0], e[1], e[2]]),
+        [[124, at + 8, 17]],
+        `at ${at}: the handler ends, IRQ1 tail-chained irqLate = 8 cycles after it arrived`,
+      );
+      assert.equal(b.stat(17).nested, 0);
+      assert.equal(b.ev('entry').length, 1, 'one stacking');
+    }
+    assert.equal(run(123, 'm3').stat(17).nested, 1, 'M3: not measured, preempts');
+    assert.equal(CL.Timing.provenance('m4', 'retLook').key, 'meas');
   },
 );
 
@@ -324,7 +428,7 @@ test(
         { num: 17, first: 130, prio: 1 },
       ],
     );
-    assert.deepEqual(r.ev('lazy').map(cost), [17]);
+    assert.deepEqual(r.ev('lazy').map(cost), [19], 'G474: 19 (TRM M4 3.9.2: 17)');
     assert.deepEqual(r.ev('exit', 17).map(cost), [10], 'IRQ1: basic frame');
     assert.deepEqual(r.ev('exit', 16).map(cost), [27], 'IRQ0: FP context restored');
     // a handler that used the FPU tail-chains into one that reads CONTROL: FPCA = 0 there

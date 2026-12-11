@@ -104,8 +104,9 @@ ACTLR_PASSES = {
 }
 
 # ---- NUCLEO-G474RE program (tests/calib/board/g474.c): block version 2 ---------------------------------------------
-# Version 2 = header of version 1 + extension g4_ext_t (32 words) + 9 phase descriptors g4_phase_t (16 words each)
-# + data of the phases (offset/words in the descriptor). Field order must match the structs in g474.c (tested).
+# Version 2 = header of version 1 + extension g4_ext_t (32 words) + 14 phase descriptors g4_phase_t (16 words each)
+# + data of the phases (offset/words in the descriptor; phase I: its words at the address in "code", outside the
+# block). Field order must match the structs in g474.c (tested).
 G4_VERSION = 2
 G4_BOARD = 0x34373447  # "G474"
 G4_DEV_ID = 0x469  # DBGMCU_IDCODE.DEV_ID of category 3 (STM32G471/473/474/483/484), RM0440 47.6.1
@@ -116,14 +117,16 @@ G4_EXT_FIELDS = (  # noqa: SIM905
     "board ext_size nphases phase_size block_words idcode flash_optr flash_hash hash_addr hash_size mb_flags "
     "phase_mask clk_status rcc_cr rcc_cfgr rcc_pllcfgr pwr_cr5 uart_brr uart_kclk fpccr_reset kern_names_addr "
     "kern_names_size irq_names_addr irq_names_size nkern nirq ccm_code sram_code systick_load uart_status "
-    "reserved0 reserved1"
+    "xnames_addr xnames_size"
 ).split()
 G4_PHASE_FIELDS = (  # noqa: SIM905
     "id kind status hclk acr code npasses nreps nitems offset words cycles actlr0 actlr1 actlr2 aux"
 ).split()
 assert len(G4_EXT_FIELDS) == G4_EXT_WORDS and len(G4_PHASE_FIELDS) == G4_PH_WORDS
-G4_PHASES = ("A", "B", "G", "H16", "C", "D", "E", "F", "H170")  # g474.c: enum PH_A … PH_H170 (run order)
-G4_KINDS = {1: "calib", 2: "irq", 3: "kern"}
+# g474.c: enum PH_A … PH_I (run order)
+G4_PHASES = ("A", "B", "G", "H16", "X16", "C", "D", "E", "F", "H170", "XC", "XD", "G170", "I")
+G4_KINDS = {1: "calib", 2: "irq", 3: "kern", 4: "calibx", 5: "func"}
+G4_FUNC_OUT, G4_FUNC_MAX = 0x2000C000, 8192  # g474.c: phase I writes up to G4_FUNC_MAX words at G4_FUNC_OUT
 G4_STATUS = {
     0: "nie wykonana",
     1: "OK",
@@ -163,7 +166,47 @@ G4_IRQ_ITEMS = (
     ("fp_exit_full", "ret_base"),
     ("fp_entry_aspen0", "cpsie_base"),
     ("systick", "LOAD"),
+    ("cpsie_ret_noisb", None),
+    ("cpsie_ret_isb", None),
+    ("cpsie_noisb_base", None),
+    ("entry_noisb", None),
+    ("cpsie_ret_16", None),
+    ("entry_16", None),
+    ("cpsie_ret_cpsid", None),
+    ("msr_ret", None),
+    ("entry_msr", None),
+    ("pop_base", None),
+    ("exit_pop", "pop_base"),
+    ("exit_al", "ret_base"),
+    ("exit_pop_al", "pop_base_al"),
+    ("pop_base_al", None),
+    ("win_udiv_ret", None),
+    ("win_udiv_entry", None),
+    ("win_ldm_ret", None),
+    ("win_ldm_entry", None),
+    ("win_vdiv_ret", None),
+    ("win_vdiv_entry", None),
+    ("svc_entry", None),
+    ("svc_exit", None),
+    ("pendsv_entry", None),
+    ("pendsv_ret", None),
+    ("entry_sp4", "cpsie_base"),
+    ("exit_sp4", "ret_base"),
+    ("wfi_pend", None),
+    ("wfi_systick", "LOAD"),
+    *((f"st_udiv_{i}", None) for i in range(12)),
+    *((f"st_ldm_{i}", None) for i in range(9)),
+    *((f"st_vdiv_{i}", None) for i in range(14)),
+    *((f"la_{i:02d}", None) for i in range(1, 41)),
+    ("a_body", None),
+    ("systick_body", None),
+    *((n, None) for n in ("wfi_sl_cyc", "wfi_sl_val", "wfi_dbg_val", "busy_val", "wfe_sl_val", "busy_cyc")),
+    ("wfi_dbg_cyc", None),
 )
+# two 16-bit values in one word: la_NN (g474.c g4_la_seq) shown as la_NN.st and la_NN.a; st_ldm_N (g4_st_stream)
+# as st_ldm_N.st (entry delay) and st_ldm_N.end (whole LDM stream: restart or continuation of the interrupted LDM)
+G4_IRQ_PACKED = {"la_": ("st", "a"), "st_ldm_": ("st", "end")}
+G4_ST_LOAD = 199
 G4_IRQ_INFO = {
     "cpsie_base": "narzut: CPSIE i odczyt CYCCNT bez przerwania",
     "ret_base": "narzut: wywołanie procedury z odczytem CYCCNT i powrót (BX LR)",
@@ -182,10 +225,78 @@ G4_IRQ_INFO = {
     "fp_exit_full": "wyjście z pełnej ramki FPU",
     "fp_entry_aspen0": "ASPEN = 0: instrukcja FPU nie ustawia FPCA, ramka podstawowa",
     "systick": "SysTick: od włączenia licznika do procedury (minus LOAD + 1)",
+    "cpsie_ret_noisb": "bajty kodu od CPSIE i do adresu powrotu "
+    "(2: przerwanie zaraz po CPSIE; AN321 4.7: M3/M4 do 2 instrukcji więcej)",
+    "cpsie_ret_isb": "to samo z ISB po CPSIE i (2: przed ISB, 6: po ISB)",
+    "cpsie_noisb_base": "narzut: CPSIE i bez ISB i odczyt CYCCNT bez przerwania",
+    "entry_noisb": "od odczytu przed CPSIE i do procedury, bez ISB (po CPSIE 32-bitowy LDR)",
+    "cpsie_ret_16": "bajty kodu od CPSIE i do adresu powrotu, po CPSIE 16-bitowe ADDS (2: żadna, 4: jedna, 6: dwie)",
+    "entry_16": "od odczytu przed CPSIE i do procedury, po CPSIE 16-bitowe ADDS",
+    "cpsie_ret_cpsid": "CPSIE i, CPSID i: bajty do adresu powrotu "
+    "(2: przed CPSID, 4: po CPSID; brak: przerwanie nie weszło)",
+    "msr_ret": "MSR PRIMASK zamiast CPSIE i: bajty do adresu powrotu (4: zaraz po MSR, 8: po następnym LDR)",
+    "entry_msr": "od odczytu przed MSR PRIMASK do procedury",
+    "pop_base": "narzut: wywołanie funkcji z odczytem CYCCNT i powrót przez POP {r4, pc}",
+    "exit_pop": "wyjście z przerwania przez POP {r4, pc} (EXC_RETURN)",
+    "exit_al": "wyjście z przerwania (BX LR) do 32-bitowej instrukcji pod adresem 4n (exit: 4n+2)",
+    "exit_pop_al": "wyjście przez POP {r4, pc} do instrukcji pod adresem 4n",
+    "pop_base_al": "narzut exit_pop_al: zwykły powrót przez POP {r4, pc} do instrukcji pod adresem 4n",
+    "win_udiv_ret": "UDIV 0xFFFFFFFF / 3 tuż po CPSIE i, A oczekuje: bajty od CPSIE i do adresu powrotu "
+    "(2: UDIV porzucona albo niezaczęta, 6: wykonana przed wejściem)",
+    "win_udiv_entry": "to samo: od odczytu przed CPSIE i do procedury A",
+    "win_ldm_ret": "LDM 7 rejestrów tuż po CPSIE i: bajty do adresu powrotu (2: LDM przerwana albo niezaczęta, "
+    "6: wykonana)",
+    "win_ldm_entry": "to samo: od odczytu przed CPSIE i do procedury A",
+    "win_vdiv_ret": "VDIV.F32 tuż po CPSIE i (FPCA = 1, leniwy zapis): bajty do adresu powrotu (2 / 6)",
+    "win_vdiv_entry": "to samo: od odczytu przed CPSIE i do procedury A",
+    "svc_entry": "SVC: od odczytu przed SVC do procedury SVCall",
+    "svc_exit": "SVCall: od odczytu przed BX LR do instrukcji po SVC",
+    "pendsv_entry": "PendSV przez zapis ICSR.PENDSVSET (bez ISB): od odczytu przed zapisem do procedury",
+    "pendsv_ret": "to samo: bajty od zapisu ICSR do adresu powrotu (2: zaraz po zapisie, 6: po następnym LDR)",
+    "entry_sp4": "wejście przy SP mod 8 = 4 (ramka z wyrównaniem, CCR.STKALIGN = 1)",
+    "exit_sp4": "wyjście z ramki z wyrównaniem do 8 bajtów",
+    "wfi_pend": "WFI przy PRIMASK = 1 i oczekującym przerwaniu: od odczytu przed WFI do odczytu po WFI",
+    "wfi_systick": "SysTick budzi z WFI: od startu licznika do procedury (minus LOAD + 1)",
+    **{
+        f"st_{k}_{i}": f"SysTick w ciągu {what}, LOAD = {G4_ST_LOAD + i}: opóźnienie wejścia ponad LOAD + 1"
+        for k, n, what in (
+            ("udiv", 12, "32 × UDIV 0xFFFFFFFF / 3"),
+            ("ldm", 9, "40 × LDM 8 rejestrów"),
+            ("vdiv", 14, "32 × VDIV.F32"),
+        )
+        for i in range(n)
+    },
+    **{
+        f"la_{i:02d}.{x}": f"A oczekuje, SysTick (wyższy priorytet) zgłoszony {i + 1} taktów po starcie: "
+        + ("od startu do procedury SysTick" if x == "st" else "od startu do procedury A")
+        for i in range(1, 41)
+        for x in ("st", "a")
+    },
+    **{
+        f"st_ldm_{i}.{x}": f"SysTick w ciągu 40 × LDM 8 rejestrów, LOAD = {G4_ST_LOAD + i}: "
+        + (
+            "opóźnienie wejścia ponad LOAD + 1"
+            if x == "st"
+            else "cały ciąg od startu licznika (przerwany LDM od nowa albo dokończony)"
+        )
+        for i in range(9)
+        for x in ("st", "end")
+    },
+    "a_body": "procedura A od pierwszej instrukcji do odczytu przed BX LR (ścieżka z la_NN)",
+    "systick_body": "procedura SysTick od pierwszej instrukcji do odczytu przed BX LR "
+    "(LDR → CBNZ, zapis SYST_CSR, zapis flagi)",
+    "wfi_sl_cyc": "WFI przy DBG_SLEEP = 0, budzi SysTick: CYCCNT od startu licznika do procedury (z LOAD + 1; "
+    "mniej niż LOAD + 1, jeśli CYCCNT stoi we śnie)",
+    "wfi_sl_val": "WFI przy DBG_SLEEP = 0, budzi SysTick: LOAD − SYST_CVR w procedurze (takty od przeładowania)",
+    "wfi_dbg_val": "WFI przy DBG_SLEEP = 1 (zegar rdzenia biegnie we śnie): LOAD − SYST_CVR w procedurze",
+    "busy_val": "bez snu (pętla na fladze): LOAD − SYST_CVR w procedurze SysTick",
+    "wfe_sl_val": "WFE przy DBG_SLEEP = 0 (SEV i WFE kasują zdarzenie, drugi WFE usypia): LOAD − SYST_CVR w procedurze",
+    "busy_cyc": "bez snu (ten sam kod co wfi_sl_cyc): CYCCNT od startu SysTick do procedury (z LOAD + 1)",
+    "wfi_dbg_cyc": "WFI przy DBG_SLEEP = 1: CYCCNT od startu SysTick do procedury (z LOAD + 1)",
 }
 G4_KERNELS = (  # noqa: SIM905 — g4_kern_names in g474_kernels.c
     "dot_q15_c fir_f32_c biquad_f32_c matmul_f32_c crc32_bitwise fib_rec copy_xor insertion_sort "
-    "cmsis_dot_prod_q15 cmsis_fir_f32 cmsis_cfft_f32_64 cmsis_biquad_df1_f32"
+    "cmsis_dot_prod_q15 cmsis_fir_f32 cmsis_cfft_f32_64 cmsis_biquad_df1_f32 cmsis_fir_f32_t8 cmsis_fir_f32_t24"
 ).split()
 G4_NONE = 0xFFFFFFFF  # phase G: the event did not happen
 # what each phase measures and what it is compared with (docs/calibration.md, "NUCLEO-G474RE")
@@ -203,8 +314,16 @@ G4_PHASE_INFO = {
     "C": ("170 MHz (PLL, boost), 4 WS, ART: prefetch, I-cache, D-cache", "emulator: flash ws=4 z ART"),
     "D": ("170 MHz, 4 WS, ART wyłączony", "emulator: flash ws=4 bez ART"),
     "E": ("170 MHz, kod przypadków w CCM SRAM (0x1000_0000), dane w SRAM1", "model idealny (= faza A)"),
-    "F": ("170 MHz, kod przypadków w SRAM1 (0x2000_C000, magistrala S)", "tylko raport: różnica względem fazy A"),
+    "F": ("170 MHz, kod przypadków w SRAM1 (0x2000_C000, magistrala S)", "emulator: pobieranie kodu magistralą S"),
     "H170": ("kernele przy 170 MHz, 4 WS, ART", "emulator: flash ws=4 z ART"),
+    "X16": (
+        "dodatkowe przypadki (pamięć, stałe we flashu i CCM, bariery, FPU, dane szczególne FPU) przy 16 MHz, 0 WS",
+        "emulator: flash ws=0",
+    ),
+    "XC": ("dodatkowe przypadki przy 170 MHz, 4 WS, ART", "emulator: flash ws=4 z ART"),
+    "XD": ("dodatkowe przypadki przy 170 MHz, 4 WS, ART wyłączony", "emulator: flash ws=4 bez ART"),
+    "G170": ("wyjątki jak w fazie G, przy 170 MHz, 4 WS, ART", "emulator: flash ws=4 z ART"),
+    "I": ("test funkcjonalny: wyniki instrukcji (rejestry, flagi, FPSCR) bit po bicie", "emulator (ten sam ELF)"),
 }
 
 # ---- cores -------------------------------------------------------------------------------------------------------
@@ -444,12 +563,18 @@ def symbol_at(symbols: dict, addr: int) -> str | None:
 
 # ================================================================================================ result block
 def decode_block(
-    data: bytes, names_blob: bytes | None, kern_names: bytes | None = None, irq_names: bytes | None = None
+    data: bytes,
+    names_blob: bytes | None,
+    kern_names: bytes | None = None,
+    irq_names: bytes | None = None,
+    xnames: bytes | None = None,
+    func: bytes | None = None,
 ) -> dict:
     """Decode the result block (bytes read from BLOCK_ADDR) and the name blob (bytes from names_addr).
 
-    Version 1: generic program (board.c). Version 2: NUCLEO-G474RE program (g474.c), with the names of the kernels
-    and of the items of phase G (kern_names, irq_names; G4_KERNELS / G4_IRQ_ITEMS when missing)."""
+    Version 1: generic program (board.c). Version 2: NUCLEO-G474RE program (g474.c), with the names of the kernels,
+    of the items of phase G (kern_names, irq_names; G4_KERNELS / G4_IRQ_ITEMS when missing), of the cases of phases
+    X16, XC, XD (xnames) and the words of phase I (func: bytes from the address in its descriptor)."""
     if len(data) < HEADER_SIZE:
         raise CalibError(f"Za mało danych bloku wyników ({len(data)} B, potrzeba {HEADER_SIZE}).")
     h = dict(zip(BLOCK_FIELDS, struct.unpack_from(f"<{len(BLOCK_FIELDS)}I", data, 0), strict=True))
@@ -459,7 +584,7 @@ def decode_block(
             "nie wystartował albo na płytce jest inny program."
         )
     if h["version"] == G4_VERSION and h["header_size"] == HEADER_SIZE:
-        return decode_block_v2(data, h, names_blob, kern_names, irq_names)
+        return decode_block_v2(data, h, names_blob, kern_names, irq_names, xnames, func)
     if h["version"] != CB_VERSION or h["header_size"] != HEADER_SIZE:
         raise CalibError(
             f"Nieznana wersja bloku wyników ({h['version']}, nagłówek {h['header_size']} B): zaktualizuj board.py."
@@ -497,8 +622,21 @@ def phase_id(word: int) -> str:
     return struct.pack("<I", word).split(b"\0")[0].decode("ascii", "replace")
 
 
+def decode_raw(raw: dict) -> dict:
+    """decode_block of a raw input (block and blobs: run, UART dump, saved report)."""
+    return decode_block(
+        raw["block"], raw.get("names"), raw.get("kern_names"), raw.get("irq_names"), raw.get("xnames"), raw.get("func")
+    )
+
+
 def decode_block_v2(
-    data: bytes, h: dict, names_blob: bytes | None, kern_names: bytes | None, irq_names: bytes | None
+    data: bytes,
+    h: dict,
+    names_blob: bytes | None,
+    kern_names: bytes | None,
+    irq_names: bytes | None,
+    xnames: bytes | None = None,
+    func: bytes | None = None,
 ) -> dict:
     """Block version 2 (g474.c): header, extension, phase descriptors, data of the phases."""
     ext_off = HEADER_SIZE
@@ -532,14 +670,21 @@ def decode_block_v2(
             "complete": False,
         }
         off, nreps, nitems = d["offset"], d["nreps"], d["nitems"]
-        if d["status"] == 1 and off + d["words"] <= nwords and nreps:
+        if ph["kind"] == "func":  # words outside the block, at d["code"]
+            n = min(d["words"], G4_FUNC_MAX)
+            ph["addr"] = d["code"]
+            if d["status"] == 1:
+                ph["complete"] = func is not None and len(func) >= 4 * n
+                ph["words"] = list(struct.unpack_from(f"<{n}I", func, 0)) if ph["complete"] else None
+        elif d["status"] == 1 and off + d["words"] <= nwords and nreps:
             ph["complete"] = True
-            if ph["kind"] == "calib":
+            if ph["kind"] in ("calib", "calibx"):
+                cnames = names if ph["kind"] == "calib" else blob_names(xnames, nitems)
                 ph["passes"] = []
                 for ps in range(min(d["npasses"], 3)):
                     cases = {
                         n: [words[off + (ps * nreps + r) * nitems + i] for r in range(nreps)]
-                        for i, n in enumerate(names[:nitems])
+                        for i, n in enumerate(cnames[:nitems])
                     }
                     ph["passes"].append({"index": ps, "actlr": d[f"actlr{ps}"], "cases": cases})
             elif ph["kind"] == "irq":
@@ -684,7 +829,29 @@ def raw_from_regions(regions: dict[int, bytes]) -> dict:
         ext = dict(zip(G4_EXT_FIELDS, struct.unpack_from(f"<{G4_EXT_WORDS}I", block, HEADER_SIZE), strict=True))
         raw["kern_names"] = get(ext["kern_names_addr"], ext["kern_names_size"])
         raw["irq_names"] = get(ext["irq_names_addr"], ext["irq_names_size"])
+        raw["xnames"] = get(ext["xnames_addr"], ext["xnames_size"])
+        fd = g4_func_desc(block)
+        func = get(fd[0], 4 * fd[1]) if fd else b""
+        if func:
+            raw["func"] = func
     return raw
+
+
+def g4_func_desc(block: bytes) -> tuple[int, int] | None:
+    """(address, words) of the result of phase I (test funkcjonalny) from its descriptor; None: not run."""
+    off = HEADER_SIZE + 4 * G4_EXT_WORDS
+    if len(block) < off:
+        return None
+    ext = dict(zip(G4_EXT_FIELDS, struct.unpack_from(f"<{G4_EXT_WORDS}I", block, HEADER_SIZE), strict=True))
+    for p in range(min(ext["nphases"], 32)):
+        if len(block) < off + 4 * G4_PH_WORDS * (p + 1):
+            return None
+        d = dict(
+            zip(G4_PHASE_FIELDS, struct.unpack_from(f"<{G4_PH_WORDS}I", block, off + 4 * G4_PH_WORDS * p), strict=True)
+        )
+        if d["kind"] == 5 and d["status"] == 1 and d["code"] and 0 < d["words"] <= G4_FUNC_MAX:
+            return d["code"], d["words"]
+    return None
 
 
 def g4_mailbox_words(mask: int | None = None, flags: int = 0) -> list[int]:
@@ -1043,6 +1210,10 @@ class CliBackend:
         return m.group(1) if m else "?"
 
     def read(self, addr: int, nwords: int, mode: str = "HOTPLUG") -> tuple[list[int], str]:
+        # -r32 reads at most 32 KB at a time ("Read 32-bit max size allowed is 32Kbytes"): larger blocks in parts
+        if nwords > 8192:
+            parts = [self.read(addr + 4 * k, min(8192, nwords - k), mode) for k in range(0, nwords, 8192)]
+            return [w for p in parts for w in p[0]], "\n".join(p[1] for p in parts)
         out = self.run(self.conn(mode) + ["-r32", f"0x{addr:08X}", str(nwords * 4)])
         if self.dry:
             return [0] * nwords, out
@@ -1168,9 +1339,12 @@ def poll_until_done(
     names = read_bytes(h["names_addr"], h["names_size"]) if h["names_addr"] and h["names_size"] else b""
     raw = {"block": block, "names": names, "seconds": round(time.monotonic() - t0, 1)}
     if ext and ext["board"] == G4_BOARD:
-        for key in ("kern_names", "irq_names"):
+        for key in ("kern_names", "irq_names", "xnames"):
             addr, n = ext[key + "_addr"], ext[key + "_size"]
             raw[key] = read_bytes(addr, n) if addr and 0 < n <= 4096 else b""
+        fd = g4_func_desc(block) if h["state"] == 3 else None
+        if fd:
+            raw["func"] = read_bytes(fd[0], 4 * fd[1])
     return raw
 
 
@@ -1308,9 +1482,16 @@ class GdbBackend:
         ]
         extra = {}
         if is_g474_elf(elf_info(elf)):  # names of the kernels and of the items of phase G
-            for key, sym in (("kern_names", "g4_kern_names"), ("irq_names", "g4_irq_names")):
+            for key, sym in (
+                ("kern_names", "g4_kern_names"),
+                ("irq_names", "g4_irq_names"),
+                ("xnames", "calib_name_blob_x"),
+            ):
                 extra[key] = self.work / f"{key}.bin"
                 cmds.append(f"dump binary memory {extra[key]} &{sym}[0] &{sym}[0] + sizeof({sym})")
+            extra["func"] = self.work / "func.bin"  # phase I: the whole output area, cut to its length in decode
+            end = G4_FUNC_OUT + 4 * G4_FUNC_MAX
+            cmds.append(f"dump binary memory {extra['func']} 0x{G4_FUNC_OUT:08X} 0x{end:08X}")
         cmds += ["delete", "detach"]
         out = self.gdb_run(elf, cmds, timeout=timeout + 120)
         if self.dry:
@@ -1372,6 +1553,8 @@ class SimBackend:
             regions = {int(k): words_to_bytes(v) for k, v in d["regions"].items()}
             regions[BLOCK_ADDR] = words_to_bytes(d["block"])
             raw = raw_from_regions(regions)
+            if d.get("func"):
+                raw["func"] = words_to_bytes(d["func"]["words"])
             raw["emulator"] = d["runs"]
             raw["uart_text"] = d.get("uart", "")
             raw["predictions"] = emu_predictions(d, "ten sam przebieg emulatora (--simulate)")
@@ -1406,9 +1589,17 @@ def emu_predictions(d: dict, source: str) -> dict:
     regions = {int(k): words_to_bytes(v) for k, v in d["regions"].items()}
     regions[BLOCK_ADDR] = words_to_bytes(d["block"])
     raw = raw_from_regions(regions)
-    result = decode_block(raw["block"], raw["names"], raw.get("kern_names"), raw.get("irq_names"))
+    if d.get("func"):
+        raw["func"] = words_to_bytes(d["func"]["words"])
+    result = decode_raw(raw)
     runs = [{k: r.get(k) for k in ("label", "params", "phases", "state", "stop", "cycles", "ins")} for r in d["runs"]]
-    return {"source": source, "runs": runs, "result": result, "block_hex": raw["block"].hex()}
+    return {
+        "source": source,
+        "runs": runs,
+        "result": result,
+        "block_hex": raw["block"].hex(),
+        "func_hex": (raw.get("func") or b"").hex(),
+    }
 
 
 EMU_CACHE_FORMAT = "cortexlab-g474-emu/1"
@@ -1587,7 +1778,7 @@ def analyze(
     notes: list[str],
     model_source: str,
 ) -> dict:
-    result = decode_block(raw["block"], raw.get("names"), raw.get("kern_names"), raw.get("irq_names"))
+    result = decode_raw(raw)
     h = result["header"]
     warnings = list(notes)
     elfd = None
@@ -1743,9 +1934,7 @@ def analyze(
     }
     if g4:
         report["g474"] = g4
-        report["raw"].update(
-            kern_names=(raw.get("kern_names") or b"").hex(), irq_names=(raw.get("irq_names") or b"").hex()
-        )
+        report["raw"].update({k: (raw.get(k) or b"").hex() for k in ("kern_names", "irq_names", "xnames", "func")})
         if raw.get("uart_log"):
             report["raw"]["uart_log"] = raw["uart_log"]
     return report
@@ -1807,11 +1996,18 @@ def g4_calib_rows(ph: dict, model: dict | None, board_a: dict | None, copies: in
 
 
 def g4_irq_values(ph: dict, load: int) -> dict:
-    """{item: (min raw, max raw, net)} of phase G; net = min raw - min raw of the base item (G4_IRQ_ITEMS)."""
+    """{item: (min raw, max raw, net)} of phase G; net = min raw - min raw of the base item (G4_IRQ_ITEMS). A packed
+    item (G4_IRQ_PACKED) gives two: e.g. la_NN.st (low half) and la_NN.a (high half); st_ldm_N only when the
+    program packs it (reports before 2026-12-11 have the entry delay alone)."""
     base_of = dict(G4_IRQ_ITEMS)
     mins = {}
     for n, reps in ph["items"].items():
         ok = [x for x in reps if x != G4_NONE]
+        sfx = next((v for k, v in G4_IRQ_PACKED.items() if n.startswith(k)), None)
+        if sfx and (sfx[1] == "a" or any(x >> 16 for x in ok)):
+            for key, part in ((f"{n}.{sfx[0]}", [x & 0xFFFF for x in ok]), (f"{n}.{sfx[1]}", [x >> 16 for x in ok])):
+                mins[key] = (min(part), max(part)) if part else None
+            continue
         mins[n] = (min(ok), max(ok)) if ok else None
     out = {}
     for n, mm in mins.items():
@@ -1822,6 +2018,57 @@ def g4_irq_values(ph: dict, load: int) -> dict:
         elif mm and b and mins.get(b):
             net = mm[0] - mins[b][0]
         out[n] = (mm[0] if mm else None, mm[1] if mm else None, net)
+    return out
+
+
+FUNC_META = HERE / "board" / "g474_func.json"  # tests of phase I (gen_func.py)
+
+
+def load_func_compare():
+    spec = importlib.util.spec_from_file_location("calib_func_compare", HERE / "func_compare.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def g4_func_entry(ph: dict, emu_ph: dict | None) -> dict:
+    """Phase I: results of the instruction tests on the board against the emulator (func_compare.py), per test."""
+    words = ph.get("words") or []
+    out: dict = {"func_words": len(words), "rows": []}
+    none = {"compared": 0, "match": 0, "differ": 0, "unstable": 0}
+    if not emu_ph or emu_ph.get("words") is None:
+        return out | {
+            "note": "brak przewidywań emulatora (node/deno albo zapisany przebieg board_emu.js)",
+            "summary": none,
+        }
+    emu = emu_ph["words"]
+    try:
+        meta = load_json(FUNC_META)
+    except (OSError, ValueError):
+        meta = None
+    if not meta or meta.get("words") != len(words):
+        diff = sum(1 for a, b in zip(words, emu, strict=False) if a != b) + abs(len(words) - len(emu))
+        out["note"] = f"{FUNC_META.name} nie pasuje do programu na płytce: porównanie tylko słowo po słowie"
+        n = max(len(words), len(emu))
+        out["summary"] = {"compared": n, "match": n - diff, "differ": diff}
+        out["summary"]["unstable"] = 0
+        if diff:
+            out["func_warning"] = f"{diff} słów wyniku testu funkcjonalnego innych niż w emulatorze."
+        return out
+    res = load_func_compare().compare(meta, words, emu)
+    keys = ("tests", "words", "counts", "tests_failed", "failed_forms", "ok")
+    out["func"] = {k: res[k] for k in keys} | {"missing_words": res["missing_words"]}
+    out["rows"] = res["mismatches"][:300]
+    # every word counts (no "known" exclusions since metadata version 2)
+    n = res["tests"]
+    out["summary"] = {"compared": n, "match": n - res["tests_failed"], "differ": res["tests_failed"]}
+    out["summary"]["unstable"] = 0
+    if res["tests_failed"] or res["missing_words"]:
+        forms = ", ".join(f"{f} ({n})" for f, n in list(res["failed_forms"].items())[:12])
+        out["func_warning"] = (
+            f"test funkcjonalny: {res['tests_failed']} z {res['tests']} testów daje na płytce inny wynik niż w "
+            f"emulatorze ({forms or 'brak słów wyniku'}) — błąd funkcjonalny emulatora (szczegóły w raporcie)."
+        )
     return out
 
 
@@ -1863,6 +2110,8 @@ def analyze_g474(result: dict, emu: dict | None, expected: dict, core: str, elfd
     model_m4 = expected.get(MODEL_CORE.get(core, core), {})
     pa = g4_phase(result, "A")
     board_a = {c: per_copy(r, copies)[0] for c, r in pa["passes"][0]["cases"].items() if r} if pa else None
+    px = g4_phase(result, "X16")
+    board_x = {c: per_copy(r, copies)[0] for c, r in px["passes"][0]["cases"].items() if r} if px else None
     phases = []
     for ph in result["phases"]:
         pid, d = ph["id"], ph["desc"]
@@ -1897,16 +2146,28 @@ def analyze_g474(result: dict, emu: dict | None, expected: dict, core: str, elfd
                         entry["rows"] = rows
             elif pid in ("B", "E"):
                 entry["rows"] = g4_calib_rows(ph, model_m4, board_a, copies)
-            elif pid in ("C", "D"):
+            else:  # C, D, F: the emulator with the memory of the phase; F also against phase A
                 model = None
                 if emu_ph:
                     model = {c: per_copy(r, copies)[0] for c, r in emu_ph["passes"][0]["cases"].items() if r}
                 else:
                     entry["note"] = "brak przewidywań emulatora (node/deno albo zapisany przebieg board_emu.js)"
                 entry["rows"] = g4_calib_rows(ph, model, board_a, copies)
-            else:  # F: reported against phase A
-                entry["rows"] = g4_calib_rows(ph, None, board_a, copies)
-                entry["vs_a"] = summarize(entry["rows"], "vs_a")
+                if pid == "F":
+                    entry["vs_a"] = summarize(entry["rows"], "vs_a")
+        elif ph["kind"] == "calibx":  # X16, XC, XD: emulator of the same phase; XC, XD also against X16
+            model = None
+            if emu_ph:
+                model = {c: per_copy(r, copies)[0] for c, r in emu_ph["passes"][0]["cases"].items() if r}
+            else:
+                entry["note"] = "brak przewidywań emulatora (node/deno albo zapisany przebieg board_emu.js)"
+            entry["rows"] = g4_calib_rows(ph, model, None if pid == "X16" else board_x, copies)
+        elif ph["kind"] == "func":
+            entry.update(g4_func_entry(ph, emu_ph))
+            if entry.get("func_warning"):
+                warnings.append(f"Faza {pid}: {entry['func_warning']}")
+            phases.append(entry)
+            continue
         elif ph["kind"] == "irq":
             load = d["aux"] or ext["systick_load"]
             b = g4_irq_values(ph, load)
@@ -1959,7 +2220,11 @@ def analyze_g474(result: dict, emu: dict | None, expected: dict, core: str, elfd
                 )
             if not emu_ph:
                 entry["note"] = "brak przewidywań emulatora (node/deno albo zapisany przebieg board_emu.js)"
-        entry["summary"] = entry.get("vs_a") or summarize(entry["rows"])
+        entry["summary"] = (
+            summarize(entry["rows"])
+            if any(r.get("model") is not None for r in entry["rows"])
+            else (entry.get("vs_a") or summarize(entry["rows"]))
+        )
         phases.append(entry)
     rev = idcode >> 16
     optr = ext["flash_optr"]
@@ -1990,12 +2255,17 @@ def analyze_g474(result: dict, emu: dict | None, expected: dict, core: str, elfd
         "phase_mask": [G4_PHASES[i] for i in range(len(G4_PHASES)) if ext["phase_mask"] >> i & 1],
         "predictions": None
         if not emu
-        else {"source": emu.get("source"), "runs": emu.get("runs"), "block": emu.get("block_hex")},
+        else {
+            "source": emu.get("source"),
+            "runs": emu.get("runs"),
+            "block": emu.get("block_hex"),
+            "func": emu.get("func_hex") or None,
+        },
         "phases": phases,
     }
     if not emu:
         warnings.append(
-            "Brak przewidywań emulatora dla faz C, D, G, H (potrzebny node albo deno, albo zapisany plik "
+            "Brak przewidywań emulatora dla faz C, D, G, H, X, G170, I (potrzebny node albo deno, albo zapisany plik "
             "<ELF>.emu.json): fazy A, B, E porównane z expected.json, reszta tylko zapisana."
         )
     return g4, warnings
@@ -2057,7 +2327,9 @@ def g4_markdown(g4: dict) -> list[str]:
         head = f"### Faza {ph['id']} — {ph['title']}"
         if ph.get("note"):
             head += f" ({ph['note']})"
-        if ph["id"] == "A":
+        if ph.get("func") is not None or ph["id"] == "I":
+            lines += [head, ""] + g4_func_markdown(ph)
+        elif ph["id"] == "A":
             lines += [head, ""]
             lines += [
                 f"- przebieg {x['name']} (model {x['model_key']}): zgodne {x['match']} / {x['compared']}, "
@@ -2112,6 +2384,34 @@ def g4_markdown(g4: dict) -> list[str]:
                     f"| {r['model_checksum'] or '–'} | {ok} |"
                 )
             lines.append("")
+    return lines
+
+
+def g4_func_markdown(ph: dict) -> list[str]:
+    """Phase I in the Markdown report: counts per group and the differing tests."""
+    f = ph.get("func")
+    if not f:
+        return [f"Słów wyniku: {ph.get('func_words', 0)}. {ph.get('note') or ''}".strip(), ""]
+    sm = ph["summary"]
+    lines = [
+        f"{f['tests']} testów ({f['words']} słów): zgodne {sm['match']}, różne {sm['differ']}"
+        + (f"; brak {f['missing_words']} słów" if f["missing_words"] else "")
+        + ".",
+        "",
+    ]
+
+    def table(rows: list[dict]) -> list[str]:
+        t = ["| test | instrukcja | wejście | pole | płytka | emulator | bity |", "|---|---|---|---|---|---|---|"]
+        for m in rows:
+            ins = ", ".join(f"{k}={v}" for k, v in m["in"].items())
+            t.append(
+                f"| {m['test']} | `{m['asm']}` | {ins} | {m['field']} | {m['board']} | {m['emu']} "
+                f"| {' '.join(m['bits']) or '–'} |"
+            )
+        return t + [""]
+
+    if ph["rows"]:
+        lines += ["Różne wyniki (płytka ≠ emulator):", ""] + table(ph["rows"][:120])
     return lines
 
 
@@ -2234,8 +2534,11 @@ def print_summary(report: dict, ui: Console) -> None:
             sm = ph.get("summary") or {}
             res = f"zgodne {sm['match']}/{sm['compared']}" if sm.get("compared") else (ph.get("note") or "")
             if ph["id"] == "F" and ph.get("vs_a"):
-                res = f"równe fazie A {ph['vs_a']['match']}/{ph['vs_a']['compared']}"
+                va = f"równe fazie A {ph['vs_a']['match']}/{ph['vs_a']['compared']}"
+                res = f"{res}, {va}" if sm is not ph["vs_a"] and sm.get("compared") else va
             ui.say(f"  faza {ph['id']:5s} {ph['status']:12s} {res}   ({ph['model']})")
+            for m in [r for r in ph["rows"] if "field" in r][:6]:
+                ui.say(f"      {m['asm']:30s} {m['field']:6s} płytka {m['board']}  emulator {m['emu']}")
             for r in [r for r in ph["rows"] if r.get("diff")][:6]:
                 name = r.get("case") or r.get("item") or r.get("kernel")
                 b = r.get("board_net") if r.get("board_net") is not None else r.get("board", r.get("board_raw"))
@@ -2523,9 +2826,10 @@ def reanalyze(args: argparse.Namespace, ui: Console, expected: dict, sensitivity
     """--reanalyze REPORT.json: decode and compare the raw block of a saved report again."""
     old = load_json(args.reanalyze)
     rawd = old["raw"]
-    raw = {k: bytes.fromhex(rawd[k]) for k in ("block", "names", "kern_names", "irq_names") if k in rawd}
+    keys = ("block", "names", "kern_names", "irq_names", "xnames", "func")
+    raw = {k: bytes.fromhex(rawd[k]) for k in keys if k in rawd}
     raw["emulator"] = old["host"]["backend"].startswith(SimBackend.name)
-    result = decode_block(raw["block"], raw["names"], raw.get("kern_names"), raw.get("irq_names"))
+    result = decode_raw(raw)
     core = result["core"]
     model = fresh_model(core, args.set, ui) if args.emu else expected
     cpuid = int(old["cpuid"]["value"], 16)
@@ -2540,10 +2844,17 @@ def reanalyze(args: argparse.Namespace, ui: Console, expected: dict, sensitivity
     elf = args.elf or (Path(old["firmware"]["elf"]) if old["firmware"].get("elf") else None)
     if result["version"] == G4_VERSION:
         raw["predictions"] = g4_predictions(elf, ui) if elf and Path(elf).exists() else None
-        saved = ((old.get("g474") or {}).get("predictions") or {}).get("block")
+        pred = (old.get("g474") or {}).get("predictions") or {}
+        saved, sfunc = pred.get("block"), pred.get("func")
         if raw["predictions"] is None and saved:
-            res = decode_block(bytes.fromhex(saved), raw["names"], raw.get("kern_names"), raw.get("irq_names"))
-            raw["predictions"] = {"source": "zapisane w raporcie", "runs": None, "result": res, "block_hex": saved}
+            res = decode_raw(dict(raw, block=bytes.fromhex(saved), func=bytes.fromhex(sfunc) if sfunc else None))
+            raw["predictions"] = {
+                "source": "zapisane w raporcie",
+                "runs": None,
+                "result": res,
+                "block_hex": saved,
+                "func_hex": sfunc,
+            }
     report = analyze(
         raw,
         ident,
@@ -2583,7 +2894,7 @@ def from_uart(args: argparse.Namespace, ui: Console, expected: dict, sensitivity
     )
     raw = raw_from_regions(got["regions"])
     raw["uart_log"] = {k: got[k] for k in ("dumps", "used", "repaired")} | {"errors": got["errors"][:20]}
-    result = decode_block(raw["block"], raw["names"], raw.get("kern_names"), raw.get("irq_names"))
+    result = decode_raw(raw)
     h = result["header"]
     notes = []
     elf = args.elf
@@ -2626,7 +2937,7 @@ def from_files(args: argparse.Namespace, ui: Console, expected: dict, sensitivit
     if h["version"] == G4_VERSION and len(raw["block"]) >= HEADER_SIZE + 4 * G4_EXT_WORDS:
         ext = dict(zip(G4_EXT_FIELDS, struct.unpack_from(f"<{G4_EXT_WORDS}I", raw["block"], HEADER_SIZE), strict=True))
         info = elf_info(args.elf) if args.elf else None
-        for key in ("kern_names", "irq_names"):
+        for key in ("kern_names", "irq_names", "xnames"):
             raw[key] = (elf_read(info, ext[key + "_addr"], ext[key + "_size"]) if info else None) or b""
         raw["predictions"] = g4_predictions(args.elf, ui) if args.elf else None
     if not raw["names"]:

@@ -29,6 +29,9 @@ Zwykły JavaScript bez bundlera. Każdy plik to funkcja natychmiastowa, która d
 | | `nvic.js` | wyjątki, NVIC, SysTick, symulowane źródła przerwań, raport |
 | | `machine.js` | mapa pamięci, rejestry systemowe, uruchomienie programu, protokół harnessu, profil |
 | `app/` | `main.js` | stan aplikacji, nawigacja, uruchamianie porównań |
+| | `shell.js` | powłoka interfejsu: panel zakładek w grupach z ikonami, paleta poleceń (Ctrl+K, `CL.Shell.search`), motyw jasny i ciemny, skróty klawiszowe, numer wersji (`CL.VERSION`) |
+| | `insights.js` | silnik wniosków bez interfejsu (`CL.Insights`): ranking i front Pareto, pary buildów, przestoje, rodzaje instrukcji, funkcje i pętle, cele skoków pod 4n+2, instrukcje pamięci i FPU pod 4n+2 (górna granica kary, pętle do przesunięcia), eksperymenty „co jeśli” (ten sam ELF z kopią modelu rdzenia), pewność modelu, lista wniosków |
+| | `views4.js` | zakładki Przegląd i Analiza |
 | | `projects.js` | projekty w `localStorage`, projekt otwarty w karcie w `sessionStorage`, ostrzeżenia o innej karcie (`storage`, `BroadcastChannel`), eksport i import `.json`, import plików `.c`/`.h` |
 | | `outputs.js` | zakładka Wyjścia: zgodność wyjść wszystkich buildów (klasy z `runner.js`), podgląd wartości, tekstu i plików |
 | | `runner.js` | komunikacja z helperem, dane demo, metryki, porównanie wyjść (dopasowanie, klasy różnic, tekst) |

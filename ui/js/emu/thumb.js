@@ -12,6 +12,8 @@
   const SHN = ['lsl', 'lsr', 'asr', 'ror', 'rrx'];
   const E = Object.freeze([]);
   const MAGIC_RET = 0xfffffffe;
+  // instructions an exception abandons (UDIV/SDIV) or interrupts (LDM/STM, PUSH/POP) when it arrives during them
+  const ABANDON = { div: 1, loadm: 1, storem: 1 };
 
   function hx(v) {
     return '0x' + (v >>> 0).toString(16);
@@ -262,47 +264,11 @@
       ((s << 31) | ((b6 ? 0 : 1) << 30) | ((b6 ? 0xff : 0) << 22) | (((i8 >>> 4) & 3) << 20) | ((i8 & 15) << 16)) >>> 0;
     return [0, hi];
   }
-  function rne(v) {
-    const r = Math.round(v);
-    return Math.abs(v % 1) === 0.5 ? 2 * Math.round(v / 2) : r;
-  }
-  function f2int(v, uns, rz, mode) {
-    if (Number.isNaN(v)) return 0;
-    let t;
-    if (rz) t = Math.trunc(v);
-    else
-      switch (mode) {
-        case 1:
-          t = Math.ceil(v);
-          break;
-        case 2:
-          t = Math.floor(v);
-          break;
-        case 3:
-          t = Math.trunc(v);
-          break;
-        default:
-          t = rne(v);
-      }
-    if (uns) {
-      if (t < 0) t = 0;
-      if (t > 4294967295) t = 4294967295;
-      return t >>> 0;
-    }
-    if (t > 2147483647) t = 2147483647;
-    if (t < -2147483648) t = -2147483648;
-    return t >>> 0;
-  }
-  function fcmpFlags(a, b) {
-    if (Number.isNaN(a) || Number.isNaN(b)) return 0x3; // C V
-    if (a === b) return 0x6; // Z C
-    if (a < b) return 0x8; // N
-    return 0x2; // C
-  }
 
-  // ---- NaN results. Scalar FP runs with FPSCR.DN = 0 (the reset value): a NaN operand propagates (signalling
-  // NaNs first, quietened), an invalid operation (inf - inf, 0 * inf, sqrt(-1)) gives the default NaN. JS does
-  // not define NaN bit patterns, so NaN results are rebuilt from the operand encodings (BigInt: rare path only).
+  // ---- NaN results. With FPSCR.DN = 0 (the reset value) a NaN operand propagates (signalling NaNs first,
+  // quietened), an invalid operation (inf - inf, 0 * inf, sqrt(-1)) gives the default NaN; DN = 1 always gives the
+  // default NaN (nanOut). JS does not define NaN bit patterns, so NaN results are rebuilt from the operand
+  // encodings (BigInt: rare path only).
   const NANF = {
     16: { sign: 0x8000n, inf: 0x7c00n, q: 0x200n, fb: 10 },
     32: { sign: 0x80000000n, inf: 0x7f800000n, q: 0x400000n, fb: 23 },
@@ -453,6 +419,702 @@
     const x = Number(m),
       res = e > 1023 ? x * 2 ** (e - 1023) * 2 ** 1023 : x * 2 ** e;
     return neg ? -res : res;
+  }
+
+  // ---- FP exceptions, rounding modes, flush-to-zero and default NaN (scalar FP)
+  // Every operation follows the Arm pseudocode (Armv7-M A2.7, Armv8-M): FPUnpack flushes a subnormal operand to
+  // a signed zero when FPSCR.FZ = 1 (IDC), NaN operands go through FPProcessNaN(s) (IOC for a signalling NaN, the
+  // default NaN when FPSCR.DN = 1), and the exact result is rounded by FPRound with FPSCR.RMode: IXC when
+  // inexact, UFC when tiny before rounding and inexact (or flushed to zero with FZ = 1), OFC on overflow (an
+  // infinity or the largest normal, as the rounding mode says). The exact result is a double plus the sign of
+  // what rounding it to a double lost (TwoSum, Dekker product, division and square root residuals), or a BigInt
+  // when that does not fit; single precision rounds to nearest straight from the double when nothing else applies.
+  const XIOC = 0x01,
+    XDZC = 0x02,
+    XOFC = 0x04,
+    XUFC = 0x08,
+    XIXC = 0x10,
+    XIDC = 0x80;
+  const M_FZ = 0x01000000,
+    M_DN = 0x02000000,
+    M_AHP = 0x04000000,
+    M_FZ16 = 0x00080000;
+  const MAX32 = 3.4028234663852886e38,
+    MIN32 = 1.1754943508222875e-38,
+    MIN64 = 2.2250738585072014e-308,
+    MINV = Number.MIN_VALUE; // residual that carries only a sign (the exact value is not halfway)
+  // formats: N, fraction bits F, minimum normal exponent, all-ones biased exponent, largest normal, smallest
+  // normal, FPSCR bit that flushes subnormals (half precision: FZ16, none for conversions), AHP honoured
+  const FMT16 = { N: 16, F: 10, minE: -14, top: 31, max: 65504, minN: 2 ** -14, fz: M_FZ16, ahp: false },
+    FMT16CV = { N: 16, F: 10, minE: -14, top: 31, max: 65504, minN: 2 ** -14, fz: 0, ahp: true },
+    FMT32 = { N: 32, F: 23, minE: -126, top: 255, max: MAX32, minN: MIN32, fz: M_FZ, ahp: false },
+    FMT64 = { N: 64, F: 52, minE: -1022, top: 2047, max: Number.MAX_VALUE, minN: MIN64, fz: M_FZ, ahp: false };
+  const T960 = 2 ** -960,
+    T969 = 2 ** -969,
+    T995 = 2 ** 995,
+    T1000 = 2 ** 1000,
+    T1020 = 2 ** 1020;
+  function fpx(c, f) {
+    if ((c.fpscr & f) !== f) c.fpscr = (c.fpscr | f) >>> 0;
+  }
+  // 2^k for k = -1074..1023 at P2[k + 1074] (exact: repeated doubling and halving)
+  const P2 = new Float64Array(2098);
+  P2[1074] = 1;
+  for (let k = 1; k <= 1023; k++) P2[1074 + k] = P2[1073 + k] * 2;
+  for (let k = 1; k <= 1074; k++) P2[1074 - k] = P2[1075 - k] / 2;
+  /** m * 2^k (k >= -1074), exact for the scalings used here. */
+  const scale2 = (m, k) => (k > 1023 ? m * P2[2097] * P2[k + 51] : m * P2[k + 1074]);
+  /** floor(log2(m)) of a positive finite double. */
+  function ilog2(m) {
+    FPD[0] = m;
+    const be = FPU32[1] >>> 20;
+    if (be) return be - 1023;
+    FPD[0] = m * 18446744073709551616; // subnormal: scale by 2^64
+    return (FPU32[1] >>> 20) - 1087;
+  }
+  /** Zero result of an exact cancellation: -0 when rounding towards minus infinity, else +0. */
+  const rmZero = (c) => (((c.fpscr >>> 22) & 3) === 2 ? -0 : 0);
+  /** a + b = 0 exactly: a zero of the same sign as two same-signed zero operands, else rmZero. */
+  const zeroSum = (c, a, b) => (a === 0 && b === 0 && Object.is(a, b) ? a : rmZero(c));
+  /** FPUnpack with flush-to-zero on: a subnormal operand becomes a signed zero (IDC; half precision: no flag). */
+  function flushIn(c, x, f) {
+    if (x === 0 || x >= f.minN || x <= -f.minN || Number.isNaN(x)) return x;
+    if (f.N !== 16) fpx(c, XIDC);
+    return x < 0 ? -0 : 0;
+  }
+  /** FPProcessNaNs over operand encodings (BigInt): IOC for a signalling NaN, the default NaN when FPSCR.DN = 1. */
+  function nanOut(c, F, ops) {
+    for (let i = 0; i < ops.length; i++)
+      if (nanIsS(F, ops[i])) {
+        fpx(c, XIOC);
+        break;
+      }
+    return c.fpscr & M_DN ? F.inf | F.q : nanPick(F, ops);
+  }
+  /**
+   * End of FPRound. |x| = (im + err) * 2^(max(ex, minE) - F) with ex = floor(log2 |x|) and err in [0, 1) given by
+   * its class ec: 0 exact, 1 below one half, 2 one half, 3 above. Returns the rounded value (±0, ±inf included).
+   */
+  function fpFinish(c, neg, ex, im, ec, f) {
+    const st = c.fpscr;
+    if (ex < f.minE && st & f.fz) {
+      fpx(c, XUFC); // flush-to-zero: UFC even when exact, no IXC
+      return neg ? -0 : 0;
+    }
+    let be = ex < f.minE ? 0 : ex - f.minE + 1;
+    if (be === 0 && ec) fpx(c, XUFC); // tiny before rounding and inexact
+    const rm = (st >>> 22) & 3;
+    if (ec && (rm === 0 ? ec === 3 || (ec === 2 && im % 2 === 1) : rm === 1 ? !neg : rm === 2 && neg)) {
+      im++;
+      const one = P2[f.F + 1074];
+      if (im === one) be = 1;
+      else if (im === 2 * one) {
+        be++;
+        im = one;
+      }
+    }
+    if (f.ahp && st & M_AHP) {
+      // alternative half precision: exponent 31 is a normal number; overflow saturates (IOC, no IXC)
+      if (be > 31) {
+        fpx(c, XIOC);
+        return neg ? -131008 : 131008;
+      }
+    } else if (be >= f.top) {
+      fpx(c, XOFC | XIXC);
+      const inf = rm === 0 || (rm === 1 && !neg) || (rm === 2 && neg);
+      return neg ? (inf ? -Infinity : -f.max) : inf ? Infinity : f.max;
+    }
+    if (ec) fpx(c, XIXC);
+    const v = im * P2[(be > 1 ? be : 1) + f.minE - 1 - f.F + 1074];
+    return neg ? -v : v;
+  }
+  /** FPRound of x = v + e: v is x rounded to a double (finite, non-zero), e carries the sign of x - v. */
+  function fpRoundD(c, v, e, f) {
+    const neg = v < 0,
+      m = neg ? -v : v,
+      em = neg ? -e : e;
+    let ex = ilog2(m);
+    if (em < 0 && m === P2[ex + 1074]) ex--; // just below a power of two
+    const u = (ex < f.minE ? f.minE : ex) - f.F,
+      q = scale2(m, -u);
+    let im = Math.floor(q),
+      ec;
+    const fr = q - im;
+    if (fr === 0) {
+      if (em === 0) ec = 0;
+      else {
+        const t = scale2(em, -u);
+        if (em > 0) ec = t < 0.5 ? 1 : t === 0.5 ? 2 : 3;
+        else {
+          im--;
+          ec = t > -0.5 ? 3 : t === -0.5 ? 2 : 1;
+        }
+      }
+    } else if (fr === 0.5) ec = em === 0 ? 2 : em > 0 ? 3 : 1;
+    else ec = fr < 0.5 ? 1 : 3;
+    return fpFinish(c, neg, ex, im, ec, f);
+  }
+  /** FPRound of x = (-1)^neg * (M + d) * 2^E: M a positive BigInt, d = 0, or strictly between 0 and 1 (sticky). */
+  function fpRoundBig(c, neg, M, E, sticky, f) {
+    const ex = M.toString(2).length - 1 + E,
+      u = (ex < f.minE ? f.minE : ex) - f.F;
+    let im, ec;
+    if (u <= E) {
+      im = Number(M << BigInt(E - u)); // exact (callers keep enough bits that u > E when sticky)
+      ec = sticky ? 1 : 0;
+    } else {
+      const sh = BigInt(u - E),
+        q = M >> sh,
+        r = M - (q << sh),
+        half = 1n << (sh - 1n);
+      im = Number(q);
+      ec = r === 0n ? (sticky ? 1 : 0) : r < half ? 1 : r === half ? (sticky ? 3 : 2) : 3;
+    }
+    return fpFinish(c, neg, ex, im, ec, f);
+  }
+  /** Single precision FPRound; to nearest without flush-to-zero a normal result comes straight from Math.fround. */
+  function rnd32(c, v, e) {
+    if (!(c.fpscr & 0x01c00000) && e === 0) {
+      const r = Math.fround(v);
+      if (r === v) return r;
+      const a = v < 0 ? -v : v;
+      if (a >= MIN32 && a <= MAX32) {
+        fpx(c, XIXC);
+        return r;
+      }
+    }
+    return fpRoundD(c, v, e, FMT32);
+  }
+  /** Double precision FPRound of v + e (v is already the result to nearest). */
+  function rnd64(c, v, e) {
+    if (!(c.fpscr & 0x01c00000)) {
+      if (e === 0) return v;
+      if (v > MIN64 || v < -MIN64) {
+        fpx(c, XIXC);
+        return v;
+      }
+    }
+    return fpRoundD(c, v, e, FMT64);
+  }
+  const rnd = (c, v, e, f) => (f === FMT32 ? rnd32(c, v, e) : f === FMT64 ? rnd64(c, v, e) : fpRoundD(c, v, e, f));
+  /** Exact a + b of two finite doubles as [BigInt, exponent]. */
+  function bigSum(a, b) {
+    const [ma, ea] = decompose(a),
+      [mb, eb] = decompose(b),
+      e0 = Math.min(ea, eb);
+    return [(ma << BigInt(ea - e0)) + (mb << BigInt(eb - e0)), e0];
+  }
+  const roundBig = (c, M, E, f) => fpRoundBig(c, M < 0n, M < 0n ? -M : M, E, false, f);
+  function isqrt(n) {
+    let x = 1n << BigInt((n.toString(2).length >> 1) + 1);
+    for (;;) {
+      const y = (x + n / x) >> 1n;
+      if (y >= x) return x;
+      x = y;
+    }
+  }
+  // Arithmetic on unpacked operands (flushed, not NaN). A NaN return is an invalid operation (IOC already set):
+  // the caller stores the default NaN.
+  function fadd64(c, a, b) {
+    const s = a + b;
+    if (s - s !== 0) {
+      if (Number.isNaN(s)) fpx(c, XIOC);
+      else if (a - a === 0 && b - b === 0) return roundBig(c, ...bigSum(a, b), FMT64); // overflow
+      return s;
+    }
+    if (s === 0) return zeroSum(c, a, b);
+    const bb = s - a;
+    return rnd64(c, s, a - (s - bb) + (b - bb));
+  }
+  function fAdd(c, a, b, f) {
+    if (f === FMT64) return fadd64(c, a, b);
+    const s = a + b; // operands of at most 24 bits: no overflow, TwoSum exact
+    if (s - s !== 0) {
+      if (Number.isNaN(s)) fpx(c, XIOC);
+      return s;
+    }
+    if (s === 0) return zeroSum(c, a, b);
+    const bb = s - a;
+    return rnd(c, s, a - (s - bb) + (b - bb), f);
+  }
+  const fSub = (c, a, b, f) => fAdd(c, a, -b, f);
+  function fmul64(c, a, b) {
+    const p = a * b;
+    if (Number.isNaN(p)) {
+      fpx(c, XIOC);
+      return p;
+    }
+    if (a === 0 || b === 0 || a - a !== 0 || b - b !== 0) return p;
+    const ap = p < 0 ? -p : p;
+    if (ap >= T969 && ap < T1000 && a < T995 && a > -T995 && b < T995 && b > -T995) {
+      let t = SPLIT * a;
+      const ah = t - (t - a),
+        al = a - ah;
+      t = SPLIT * b;
+      const bh = t - (t - b),
+        bl = b - bh;
+      return rnd64(c, p, ah * bh - p + ah * bl + al * bh + al * bl);
+    }
+    const [ma, ea] = decompose(a),
+      [mb, eb] = decompose(b);
+    return roundBig(c, ma * mb, ea + eb, FMT64);
+  }
+  function fMul(c, a, b, f) {
+    if (f === FMT64) return fmul64(c, a, b);
+    const p = a * b; // exact for single and half precision operands
+    if (Number.isNaN(p)) {
+      fpx(c, XIOC);
+      return p;
+    }
+    if (p === 0 || p - p !== 0) return p;
+    return rnd(c, p, 0, f);
+  }
+  function fdiv64(c, a, b) {
+    const q = a / b;
+    if (Number.isNaN(q)) {
+      fpx(c, XIOC);
+      return q;
+    }
+    if (a - a !== 0 || a === 0 || b - b !== 0) return q;
+    if (b === 0) {
+      fpx(c, XDZC);
+      return q;
+    }
+    const aa = a < 0 ? -a : a,
+      ab = b < 0 ? -b : b,
+      aq = q < 0 ? -q : q;
+    if (aa >= T969 && aa < T1000 && ab < T995 && aq >= T969 && aq < T995) {
+      // residual a - q * b: Dekker product, a - p exact (Sterbenz)
+      let t = SPLIT * q;
+      const qh = t - (t - q),
+        ql = q - qh;
+      t = SPLIT * b;
+      const bh = t - (t - b),
+        bl = b - bh,
+        p = q * b,
+        r = a - p - (qh * bh - p + qh * bl + ql * bh + ql * bl);
+      return rnd64(c, q, r === 0 ? 0 : r > 0 === b > 0 ? MINV : -MINV);
+    }
+    const [ma, ea] = decompose(aa),
+      [mb, eb] = decompose(ab),
+      N = ma << 128n,
+      M = N / mb;
+    return fpRoundBig(c, a < 0 !== b < 0, M, ea - eb - 128, M * mb !== N, FMT64);
+  }
+  function fDiv(c, a, b, f) {
+    if (f === FMT64) return fdiv64(c, a, b);
+    const q = a / b;
+    if (Number.isNaN(q)) {
+      fpx(c, XIOC);
+      return q;
+    }
+    if (q - q !== 0) {
+      if (b === 0 && a - a === 0) fpx(c, XDZC); // finite / 0 (inf / 0 is exact)
+      return q;
+    }
+    if (q === 0) return q;
+    // a quotient of 11- or 24-bit numbers that lands on (or halfway between) target numbers is exact
+    return rnd(c, q, 0, f);
+  }
+  function fSqrt(c, a, f) {
+    if (a === 0 || a === Infinity) return a;
+    if (a < 0) {
+      fpx(c, XIOC);
+      return NaN;
+    }
+    const q = Math.sqrt(a);
+    if (f !== FMT64) return rnd(c, q, 0, f); // as for division: exact whenever it matters
+    if (a >= T960 && a < T1020) {
+      const t = SPLIT * q,
+        qh = t - (t - q),
+        ql = q - qh,
+        p = q * q,
+        r = a - p - (qh * qh - p + 2 * qh * ql + ql * ql);
+      return rnd64(c, q, r === 0 ? 0 : r > 0 ? MINV : -MINV);
+    }
+    let [m, e] = decompose(a);
+    if (e & 1) {
+      m <<= 1n;
+      e--;
+    }
+    const N = m << 128n,
+      s = isqrt(N);
+    return fpRoundBig(c, false, s, (e - 128) / 2, s * s !== N, FMT64);
+  }
+  /** FPMulAdd: A + X * Y with one rounding (operands already negated as the instruction says). */
+  function fmaV(c, A, X, Y, f) {
+    const infX = X - X !== 0,
+      infY = Y - Y !== 0;
+    if ((infX && Y === 0) || (X === 0 && infY)) {
+      fpx(c, XIOC);
+      return NaN;
+    }
+    if (infX || infY || A - A !== 0) {
+      const s = infX || infY ? A + X * Y : A;
+      if (Number.isNaN(s)) fpx(c, XIOC);
+      return s;
+    }
+    if (X === 0 || Y === 0) return A === 0 ? zeroSum(c, A, X * Y) : A;
+    if (f !== FMT64) {
+      const p = X * Y,
+        s = A + p;
+      if (s === 0) return rmZero(c);
+      const bb = s - A;
+      return rnd(c, s, A - (s - bb) + (p - bb), f);
+    }
+    const [mx, ex] = decompose(X),
+      [my, ey] = decompose(Y);
+    let M = mx * my,
+      E = ex + ey;
+    if (A !== 0) {
+      const [ma, ea] = decompose(A),
+        e0 = Math.min(E, ea);
+      M = (M << BigInt(E - e0)) + (ma << BigInt(ea - e0));
+      E = e0;
+    }
+    return M === 0n ? rmZero(c) : roundBig(c, M, E, FMT64);
+  }
+  /** Round-up decision of FPRoundInt / FPToFixed (0 RN, 1 RP, 2 RM, 3 RZ, 4 ties away): i = RoundDown, err > 0. */
+  function roundUp(rm, i, err) {
+    switch (rm) {
+      case 0:
+        return err > 0.5 || (err === 0.5 && i % 2 !== 0);
+      case 1:
+        return true;
+      case 2:
+        return false;
+      case 3:
+        return i < 0;
+      default:
+        return err > 0.5 || (err === 0.5 && i >= 0);
+    }
+  }
+  /** FPRoundInt of an unpacked operand (not NaN); exact = VRINTX (IXC when the value changes). */
+  function roundIntV(c, a, rm, exact) {
+    if (a === 0 || a - a !== 0) return a;
+    const i = Math.floor(a),
+      err = a - i; // exact (0 from 2^52 on)
+    if (err === 0) return a;
+    const r = roundUp(rm, i, err) ? i + 1 : i;
+    if (exact) fpx(c, XIXC);
+    return r === 0 ? (a < 0 ? -0 : 0) : r;
+  }
+  /** FPToFixed: a * 2^fb rounded as rm says and saturated to size bits (IOC for NaN and overflow, else IXC). */
+  function toFixed(c, a, fb, size, uns, rm) {
+    if (Number.isNaN(a)) {
+      fpx(c, XIOC);
+      return 0;
+    }
+    const lo = uns ? 0 : -(2 ** (size - 1)),
+      hi = uns ? 2 ** size - 1 : 2 ** (size - 1) - 1;
+    const x = fb ? scale2(a, fb) : a;
+    let r = x; // an infinity saturates
+    if (x - x === 0) {
+      const i = Math.floor(x),
+        err = x - i;
+      r = err !== 0 && roundUp(rm, i, err) ? i + 1 : i;
+      if (r >= lo && r <= hi) {
+        if (err !== 0) fpx(c, XIXC);
+        return r;
+      }
+    }
+    fpx(c, XIOC);
+    return r < lo ? lo : hi;
+  }
+  /**
+   * FixedToFP: the integer iv divided by 2^fb (+0 for zero), rounded with FPSCR.RMode, or to nearest (rn: the
+   * fixed-point VCVT, "round_to_nearest" in the pseudocode; the integer VCVT uses FPSCR.RMode).
+   */
+  function fromFixed(c, iv, fb, f, rn) {
+    if (iv === 0) return 0;
+    const v = fb ? scale2(iv, -fb) : iv; // exact
+    if (f === FMT64) return v;
+    const st = c.fpscr;
+    if (!rn || !(st & 0x00c00000)) return rnd(c, v, 0, f);
+    c.fpscr = (st & ~0x00c00000) >>> 0;
+    const r = rnd(c, v, 0, f);
+    c.fpscr = (c.fpscr | (st & 0x00c00000)) >>> 0;
+    return r;
+  }
+  /** FPConvert of an unpacked number (not NaN) to format f (exact zeros and infinities, else FPRound). */
+  const cvtV = (c, v, f) => (v === 0 || v - v !== 0 ? v : rnd(c, v, 0, f));
+  /** FPConvert of a NaN operand: IOC for a signalling NaN; the default NaN with DN = 1, else payload kept, quiet. */
+  function cvtNaN(c, from, to, x) {
+    if (nanIsS(NANF[from], x)) fpx(c, XIOC);
+    return c.fpscr & M_DN ? NANF[to].inf | NANF[to].q : nanConvert(from, to, x);
+  }
+
+  // Executors shared by the scalar instructions. A kit gives the register access of one format: f (format),
+  // F (NaN encodings), get/put (values), enc/putE (encodings, BigInt).
+  const K32 = {
+    f: FMT32,
+    F: NANF[32],
+    get: (c, i) => c.f[i],
+    put: (c, i, v) => {
+      c.f[i] = v;
+    },
+    enc: (c, i) => BigInt(c.s[i]),
+    putE: (c, i, x) => {
+      c.s[i] = Number(x);
+    },
+  };
+  const K64 = {
+    f: FMT64,
+    F: NANF[64],
+    get: (c, i) => c.d[i],
+    put: (c, i, v) => {
+      c.d[i] = v;
+    },
+    enc: (c, i) => (BigInt(c.s[2 * i + 1]) << 32n) | BigInt(c.s[2 * i]),
+    putE: (c, i, x) => {
+      c.s[2 * i] = Number(x & 0xffffffffn);
+      c.s[2 * i + 1] = Number(x >> 32n);
+    },
+  };
+  /** d = n op m (VADD, VSUB, VMUL, VDIV; negR: VNMUL, FPNeg of the result, NaN included). */
+  function xBin(K, d, n, m, op, negR) {
+    if (K === K32) return xBin32(d, n, m, op, negR);
+    const f = K.f,
+      F = K.F,
+      get = K.get,
+      dnan = negR ? F.sign | F.inf | F.q : F.inf | F.q;
+    return (c) => {
+      let a = get(c, n),
+        b = get(c, m);
+      if (c.fpscr & f.fz) {
+        a = flushIn(c, a, f);
+        b = flushIn(c, b, f);
+      }
+      if (Number.isNaN(a) || Number.isNaN(b)) {
+        const x = nanOut(c, F, [K.enc(c, n), K.enc(c, m)]);
+        K.putE(c, d, negR ? x ^ F.sign : x);
+        return;
+      }
+      const r = op(c, a, b, f);
+      if (!Number.isNaN(r)) K.put(c, d, negR ? -r : r);
+      else K.putE(c, d, dnan);
+    };
+  }
+  /** xBin for single precision: registers read directly (the common case of every FP program). */
+  function xBin32(d, n, m, op, negR) {
+    const F = NANF[32],
+      dnan = negR ? 0xffc00000 : 0x7fc00000;
+    return (c) => {
+      let a = c.f[n],
+        b = c.f[m];
+      if (c.fpscr & M_FZ) {
+        a = flushIn(c, a, FMT32);
+        b = flushIn(c, b, FMT32);
+      }
+      if (Number.isNaN(a) || Number.isNaN(b)) {
+        const x = nanOut(c, F, [BigInt(c.s[n]), BigInt(c.s[m])]);
+        c.s[d] = Number(negR ? x ^ F.sign : x);
+        return;
+      }
+      const r = op(c, a, b, FMT32);
+      if (!Number.isNaN(r)) c.f[d] = negR ? -r : r;
+      else c.s[d] = dnan;
+    };
+  }
+  /** d = (±d) + (±round(n * m)): VMLA, VMLS, VNMLA, VNMLS (FPMul, then FPAdd: two roundings). */
+  function xChain(K, d, n, m, negP, negD) {
+    const f = K.f,
+      F = K.F,
+      get = K.get;
+    return (c) => {
+      const fz = c.fpscr & f.fz;
+      let a = get(c, n),
+        b = get(c, m),
+        p = 0,
+        pn = null;
+      if (fz) {
+        a = flushIn(c, a, f);
+        b = flushIn(c, b, f);
+      }
+      if (Number.isNaN(a) || Number.isNaN(b)) pn = nanOut(c, F, [K.enc(c, n), K.enc(c, m)]);
+      else {
+        p = fMul(c, a, b, f);
+        if (Number.isNaN(p)) pn = F.inf | F.q;
+      }
+      if (negP) {
+        if (pn !== null) pn ^= F.sign;
+        else p = -p;
+      }
+      let s = get(c, d);
+      if (negD) s = -s;
+      if (fz) s = flushIn(c, s, f);
+      if (Number.isNaN(s) || pn !== null) {
+        const ed = negD ? K.enc(c, d) ^ F.sign : K.enc(c, d);
+        K.putE(c, d, nanOut(c, F, [ed, pn !== null ? pn : 0n]));
+        return;
+      }
+      const r = fAdd(c, s, p, f);
+      if (!Number.isNaN(r)) K.put(c, d, r);
+      else K.putE(c, d, F.inf | F.q);
+    };
+  }
+  /** d = (±d) + (±n) * m with one rounding: VFMA, VFMS, VFNMA, VFNMS (FPMulAdd). */
+  function xFma(K, d, n, m, negN, negD) {
+    const slow = fmaSlow(K, d, n, m, negN, negD);
+    if (K === K32)
+      return (c) => {
+        // single precision, round to nearest, no flush, finite non-zero operands: TwoSum of the exact product
+        const A = negD ? -c.f[d] : c.f[d],
+          X = negN ? -c.f[n] : c.f[n],
+          Y = c.f[m];
+        if (!(c.fpscr & 0x01c00000) && A * X * Y !== 0 && Number.isFinite(A * X * Y)) {
+          const p = X * Y,
+            s = A + p;
+          if (s !== 0) {
+            const bb = s - A;
+            c.f[d] = rnd32(c, s, A - (s - bb) + (p - bb));
+            return;
+          }
+        }
+        slow(c);
+      };
+    return slow;
+  }
+  function fmaSlow(K, d, n, m, negN, negD) {
+    const f = K.f,
+      F = K.F,
+      get = K.get;
+    return (c) => {
+      let A = get(c, d),
+        X = get(c, n),
+        Y = get(c, m);
+      if (negD) A = -A;
+      if (negN) X = -X;
+      if (c.fpscr & f.fz) {
+        A = flushIn(c, A, f);
+        X = flushIn(c, X, f);
+        Y = flushIn(c, Y, f);
+      }
+      if (Number.isNaN(A) || Number.isNaN(X) || Number.isNaN(Y)) {
+        const eA = negD ? K.enc(c, d) ^ F.sign : K.enc(c, d);
+        let r = nanOut(c, F, [eA, negN ? K.enc(c, n) ^ F.sign : K.enc(c, n), K.enc(c, m)]);
+        // a quiet NaN addend with infinity * zero is an invalid operation (default NaN)
+        const infZ = (!Number.isNaN(X) && X - X !== 0 && Y === 0) || (X === 0 && !Number.isNaN(Y) && Y - Y !== 0);
+        if (Number.isNaN(A) && !nanIsS(F, eA) && infZ) {
+          fpx(c, XIOC);
+          r = F.inf | F.q;
+        }
+        K.putE(c, d, r);
+        return;
+      }
+      const r = fmaV(c, A, X, Y, f);
+      if (!Number.isNaN(r)) K.put(c, d, r);
+      else K.putE(c, d, F.inf | F.q);
+    };
+  }
+  /** d = sqrt(m) (VSQRT). */
+  function xSqrt(K, d, m) {
+    const f = K.f,
+      F = K.F;
+    return (c) => {
+      let a = K.get(c, m);
+      if (c.fpscr & f.fz) a = flushIn(c, a, f);
+      if (Number.isNaN(a)) K.putE(c, d, nanOut(c, F, [K.enc(c, m)]));
+      else {
+        const r = fSqrt(c, a, f);
+        if (!Number.isNaN(r)) K.put(c, d, r);
+        else K.putE(c, d, F.inf | F.q);
+      }
+    };
+  }
+  /** d = FPRoundInt(m): rm 0..4 (4 ties away), -1 = FPSCR.RMode; exact: VRINTX. */
+  function xRint(K, d, m, rm, exact) {
+    const f = K.f,
+      F = K.F;
+    return (c) => {
+      let a = K.get(c, m);
+      if (c.fpscr & f.fz) a = flushIn(c, a, f);
+      if (Number.isNaN(a)) K.putE(c, d, nanOut(c, F, [K.enc(c, m)]));
+      else K.put(c, d, roundIntV(c, a, rm < 0 ? (c.fpscr >>> 22) & 3 : rm, exact));
+    };
+  }
+  /** FPCompare of d with m (or +0): NZCV to FPSCR, IOC for a signalling NaN or (VCMPE) any NaN. */
+  function xCmp(K, d, m, zero, quietExc) {
+    const f = K.f,
+      F = K.F;
+    return (c) => {
+      let a = K.get(c, d),
+        b = zero ? 0 : K.get(c, m);
+      if (c.fpscr & f.fz) {
+        a = flushIn(c, a, f);
+        b = flushIn(c, b, f);
+      }
+      let fl;
+      if (Number.isNaN(a) || Number.isNaN(b)) {
+        fl = 3;
+        if (quietExc || nanIsS(F, K.enc(c, d)) || (!zero && nanIsS(F, K.enc(c, m)))) fpx(c, XIOC);
+      } else fl = a === b ? 6 : a < b ? 8 : 2;
+      c.fpscr = ((c.fpscr & 0x0fffffff) | (fl << 28)) >>> 0;
+    };
+  }
+  /** FPMaxNum / FPMinNum: a quiet NaN loses against a number; otherwise FPProcessNaNs. */
+  function xMaxMin(K, d, n, m, min) {
+    const f = K.f,
+      F = K.F,
+      sel = min ? minnm : maxnm;
+    return (c) => {
+      let a = K.get(c, n),
+        b = K.get(c, m);
+      if (c.fpscr & f.fz) {
+        a = flushIn(c, a, f);
+        b = flushIn(c, b, f);
+      }
+      if (!Number.isNaN(a) && !Number.isNaN(b)) {
+        K.put(c, d, sel(a, b));
+        return;
+      }
+      const ea = K.enc(c, n),
+        eb = K.enc(c, m);
+      if (Number.isNaN(a) && !Number.isNaN(b) && !nanIsS(F, ea)) K.put(c, d, b);
+      else if (Number.isNaN(b) && !Number.isNaN(a) && !nanIsS(F, eb)) K.put(c, d, a);
+      else K.putE(c, d, nanOut(c, F, [ea, eb]));
+    };
+  }
+  /** Half-precision value -> bits (the value is exactly representable, or ±inf in the IEEE format). */
+  function halfBits(v) {
+    const s = v < 0 || Object.is(v, -0) ? 0x8000 : 0,
+      a = v < 0 ? -v : v;
+    if (a === Infinity) return s | 0x7c00;
+    if (a === 0) return s;
+    if (a < 2 ** -14) return s | (a * 2 ** 24);
+    const ex = ilog2(a);
+    return s | ((ex + 15) << 10) | (scale2(a, 10 - ex) - 1024);
+  }
+  /** FPConvert to half precision (VCVTB/VCVTT): v from format `from` with encoding x (BigInt); AHP honoured. */
+  function toHalf(c, v, x, from) {
+    const ahp = c.fpscr & M_AHP,
+      ff = from === 64 ? FMT64 : FMT32;
+    if (c.fpscr & M_FZ) v = flushIn(c, v, ff);
+    if (Number.isNaN(v)) {
+      if (ahp) {
+        fpx(c, XIOC);
+        if (nanIsS(NANF[from], x)) fpx(c, XIOC);
+        return x & NANF[from].sign ? 0x8000 : 0;
+      }
+      return Number(cvtNaN(c, from, 16, x));
+    }
+    if (v - v !== 0 && ahp) {
+      fpx(c, XIOC);
+      return v < 0 ? 0xffff : 0x7fff;
+    }
+    return halfBits(cvtV(c, v, FMT16CV)); // with AHP exponent 31 encodes 65536..131008 the same way
+  }
+  /** FPConvert from half precision: a number, or { nan: encoding } for a NaN (format `to`). */
+  function fromHalf(c, h, to) {
+    if ((h & 0x7c00) === 0x7c00) {
+      if (c.fpscr & M_AHP) return (h & 0x8000 ? -1 : 1) * (1 + (h & 0x3ff) / 1024) * 65536;
+      if (h & 0x3ff) return { nan: cvtNaN(c, 16, to, BigInt(h)) };
+      return h & 0x8000 ? -Infinity : Infinity;
+    }
+    const m = h & 0x3ff,
+      e = (h >>> 10) & 31,
+      v = e ? (1024 + m) * 2 ** (e - 25) : m * 2 ** -24;
+    return h & 0x8000 ? -v : v;
   }
 
   // ---- alignment and the exclusive monitor
@@ -1327,7 +1989,10 @@
         if (!c.priv()) return;
         if (I) c.primask = dis;
         if (F && (!dis || c.fmOk())) c.faultmask = dis;
-        if (c.exc) c.exc.dirty = true;
+        if (c.exc) {
+          if (dis) c.exc.dirty = true;
+          else c.exc.unmasked(c.nextPC);
+        }
       };
       return ins;
     }
@@ -3586,75 +4251,48 @@
       ins.ws = sreg(dd);
     };
     if (opc1 !== 7) {
-      let fn = null,
-        nan = null;
-      const F = sz ? NANF[64] : NANF[32],
-        enc = sz ? encD : encS;
-      // FMA: f32 via a double rounded to odd, f64 exactly
-      const fma = sz ? fma64 : fmaOdd;
+      const K = sz ? K64 : K32;
       switch (opc1) {
         case 0:
           set3(op ? 'vmls' : 'vmla', 'fpmac');
           ins.acc = sz ? 2 * dd : dd;
           ins.rs = ins.rs.concat(sreg(dd));
-          fn = op
-            ? (x, y, z) => z - (sz ? x * y : Math.fround(x * y))
-            : (x, y, z) => z + (sz ? x * y : Math.fround(x * y));
-          nan = (c) => nanChained(F, enc(c, dn), enc(c, dm), enc(c, dd), op, 0);
+          ins.x = xChain(K, dd, dn, dm, op, 0);
           break;
         case 1:
           set3(op ? 'vnmla' : 'vnmls', 'fpmac');
           ins.acc = sz ? 2 * dd : dd;
           ins.rs = ins.rs.concat(sreg(dd));
-          fn = op
-            ? (x, y, z) => -z - (sz ? x * y : Math.fround(x * y))
-            : (x, y, z) => -z + (sz ? x * y : Math.fround(x * y));
-          nan = (c) => nanChained(F, enc(c, dn), enc(c, dm), enc(c, dd), op, 1);
+          ins.x = xChain(K, dd, dn, dm, op, 1);
           break;
         case 2:
           set3(op ? 'vnmul' : 'vmul', 'fpmul');
-          fn = op ? (x, y) => -(sz ? x * y : Math.fround(x * y)) : (x, y) => x * y;
-          nan = op ? (c) => nanPick(F, [enc(c, dn), enc(c, dm)]) ^ F.sign : (c) => nanPick(F, [enc(c, dn), enc(c, dm)]);
+          ins.x = xBin(K, dd, dn, dm, fMul, op);
           break;
         case 3:
           set3(op ? 'vsub' : 'vadd', 'fpadd');
-          fn = op ? (x, y) => x - y : (x, y) => x + y;
-          nan = (c) => nanPick(F, [enc(c, dn), enc(c, dm)]);
+          ins.x = xBin(K, dd, dn, dm, op ? fSub : fAdd, 0);
           break;
         case 4:
           if (op) return undef(ins);
           set3('vdiv', 'fpdiv');
-          fn = (x, y) => x / y;
-          nan = (c) => nanPick(F, [enc(c, dn), enc(c, dm)]);
+          ins.x = xBin(K, dd, dn, dm, fDiv, 0);
           break;
         case 5:
+          // VFNMA: -d - n * m, VFNMS: -d + n * m
           set3(op ? 'vfnma' : 'vfnms', 'fpmac');
           ins.acc = sz ? 2 * dd : dd;
           ins.rs = ins.rs.concat(sreg(dd));
-          fn = op ? (x, y, z) => fma(-x, y, -z) : (x, y, z) => fma(x, y, -z);
-          nan = (c) => nanFused(F, enc(c, dd) ^ F.sign, op ? enc(c, dn) ^ F.sign : enc(c, dn), enc(c, dm));
+          ins.x = xFma(K, dd, dn, dm, op, 1);
           break;
         case 6:
           set3(op ? 'vfms' : 'vfma', 'fpmac');
           ins.acc = sz ? 2 * dd : dd;
           ins.rs = ins.rs.concat(sreg(dd));
-          fn = op ? (x, y, z) => fma(-x, y, z) : (x, y, z) => fma(x, y, z);
-          nan = (c) => nanFused(F, enc(c, dd), op ? enc(c, dn) ^ F.sign : enc(c, dn), enc(c, dm));
+          ins.x = xFma(K, dd, dn, dm, op, 0);
           break;
       }
       if (opc1 === 6 || opc1 === 5) ins.fused = true;
-      if (sz)
-        ins.x = (c) => {
-          const r = fn(c.d[dn], c.d[dm], c.d[dd]);
-          if (!Number.isNaN(r)) c.d[dd] = r;
-          else putD(c, dd, nan(c));
-        };
-      else
-        ins.x = (c) => {
-          const r = fn(c.f[dn], c.f[dm], c.f[dd]);
-          if (!Number.isNaN(r)) c.f[dd] = r;
-          else c.s[dd] = Number(nan(c));
-        };
       return ins;
     }
     // opc1 == 7: other
@@ -3684,27 +4322,18 @@
       }
       return ins;
     }
-    // one-operand arithmetic: a NaN operand comes back quietened, an invalid operation gives the default NaN
-    const un = (mn, cls, f) => {
+    const K = sz ? K64 : K32;
+    // one-operand arithmetic (VSQRT, VRINTR/Z/X): FPUnpack, FPProcessNaN, then the operation
+    const un = (mn, cls, x) => {
       ins.mn = mn + ty;
       ins.ops = nmR(dd) + ', ' + nmR(dm);
       ins.cls = cls;
       ins.rs = sreg(dm);
       ins.ws = sreg(dd);
-      ins.x = sz
-        ? (c) => {
-            const r = f(c.d[dm], c);
-            if (!Number.isNaN(r)) c.d[dd] = r;
-            else putD(c, dd, nanPick(NANF[64], [encD(c, dm)]));
-          }
-        : (c) => {
-            const r = f(c.f[dm], c);
-            if (!Number.isNaN(r)) c.f[dd] = r;
-            else c.s[dd] = Number(nanPick(NANF[32], [encS(c, dm)]));
-          };
+      ins.x = x;
       return ins;
     };
-    // VABS/VNEG only change the sign bit (NaN payloads, signalling NaNs included, pass through)
+    // VABS/VNEG only change the sign bit (NaN payloads, signalling NaNs included, pass through; no flags)
     const signOp = (mn, abs) => {
       ins.mn = mn + ty;
       ins.ops = nmR(dd) + ', ' + nmR(dm);
@@ -3742,9 +4371,10 @@
         return signOp('vabs', true);
       case 1:
         if (opc3 === 1) return signOp('vneg', false);
-        return un('vsqrt', 'fpdiv', Math.sqrt);
+        return un('vsqrt', 'fpdiv', xSqrt(K, dd, dm));
       case 4:
       case 5: {
+        // VCMPE also signals IOC for a quiet NaN
         const E2 = (opc3 >>> 1) & 1,
           zero = opc2 === 5;
         ins.mn = (E2 ? 'vcmpe' : 'vcmp') + ty;
@@ -3752,24 +4382,17 @@
         ins.cls = 'fpcmp';
         ins.wfp = true;
         ins.rs = zero ? sreg(dd) : sreg(dd).concat(sreg(dm));
-        ins.x = sz
-          ? (c) => {
-              const f = fcmpFlags(c.d[dd], zero ? 0 : c.d[dm]);
-              c.fpscr = ((c.fpscr & 0x0fffffff) | (f << 28)) >>> 0;
-            }
-          : (c) => {
-              const f = fcmpFlags(c.f[dd], zero ? 0 : c.f[dm]);
-              c.fpscr = ((c.fpscr & 0x0fffffff) | (f << 28)) >>> 0;
-            };
+        ins.x = xCmp(K, dd, dm, zero, E2);
         return ins;
       }
-      // VRINTR and VRINTX round as FPSCR.RMode says (FPRoundInt with FPSCR rounding), VRINTZ toward zero
+      // VRINTR and VRINTX round as FPSCR.RMode says (FPRoundInt with FPSCR rounding), VRINTZ toward zero;
+      // only VRINTX signals IXC
       case 6:
-        return un(opc3 & 2 ? 'vrintz' : 'vrintr', 'fpcvt', opc3 & 2 ? Math.trunc : rintFpscr);
+        return un(opc3 & 2 ? 'vrintz' : 'vrintr', 'fpcvt', xRint(K, dd, dm, opc3 & 2 ? 3 : -1, false));
       case 7:
-        if (opc3 === 1) return un('vrintx', 'fpcvt', rintFpscr);
+        if (opc3 === 1) return un('vrintx', 'fpcvt', xRint(K, dd, dm, -1, true));
         if (opc3 === 3) {
-          // VCVT f64<->f32
+          // VCVT f64<->f32 (FPDoubleToSingle rounds with FPSCR; FPSingleToDouble is exact)
           if (sz) {
             const sd = (vd << 1) | D;
             ins.mn = 'vcvt.f32.f64';
@@ -3778,9 +4401,10 @@
             ins.rs = [2 * dm, 2 * dm + 1];
             ins.ws = [sd];
             ins.x = (c) => {
-              const v = c.d[dm];
-              if (!Number.isNaN(v)) c.f[sd] = v;
-              else c.s[sd] = Number(nanConvert(64, 32, encD(c, dm)));
+              let v = c.d[dm];
+              if (c.fpscr & M_FZ) v = flushIn(c, v, FMT64);
+              if (!Number.isNaN(v)) c.f[sd] = cvtV(c, v, FMT32);
+              else c.s[sd] = Number(cvtNaN(c, 64, 32, encD(c, dm)));
             };
           } else {
             const ddd = (D << 4) | vd;
@@ -3790,9 +4414,10 @@
             ins.rs = [dm];
             ins.ws = [2 * ddd, 2 * ddd + 1];
             ins.x = (c) => {
-              const v = c.f[dm];
+              let v = c.f[dm];
+              if (c.fpscr & M_FZ) v = flushIn(c, v, FMT32);
               if (!Number.isNaN(v)) c.d[ddd] = v;
-              else putD(c, ddd, nanConvert(32, 64, encS(c, dm)));
+              else putD(c, ddd, cvtNaN(c, 32, 64, encS(c, dm)));
             };
           }
           ins.dp = true;
@@ -3800,7 +4425,7 @@
         }
         break;
       case 8: {
-        // int -> float
+        // int -> float (FixedToFP with FPSCR rounding; exact in double precision)
         const sgn = (opc3 >>> 1) & 1,
           sm = (vm << 1) | M;
         ins.mn = 'vcvt' + ty + (sgn ? '.s32' : '.u32');
@@ -3813,68 +4438,65 @@
               c.d[dd] = sgn ? c.s[sm] | 0 : c.s[sm];
             }
           : (c) => {
-              c.f[dd] = sgn ? c.s[sm] | 0 : c.s[sm];
+              c.f[dd] = fromFixed(c, sgn ? c.s[sm] | 0 : c.s[sm], 0, FMT32);
             };
         return ins;
       }
       case 12:
       case 13: {
-        // float -> int
-        const sgn = opc2 & 1,
+        // float -> int (FPToFixed): VCVT rounds towards zero, VCVTR as FPSCR.RMode says
+        const uns = !(opc2 & 1),
           rz = (opc3 >>> 1) & 1,
           sdd = (vd << 1) | D;
-        ins.mn = (rz ? 'vcvt' : 'vcvtr') + (sgn ? '.s32' : '.u32') + ty;
+        ins.mn = (rz ? 'vcvt' : 'vcvtr') + (uns ? '.u32' : '.s32') + ty;
         ins.ops = sname(sdd) + ', ' + nmR(dm);
         ins.cls = 'fpcvt';
         ins.rs = sreg(dm);
         ins.ws = [sdd];
-        ins.x = sz
-          ? (c) => {
-              c.s[sdd] = f2int(c.d[dm], !sgn, rz, (c.fpscr >>> 22) & 3);
-            }
-          : (c) => {
-              c.s[sdd] = f2int(c.f[dm], !sgn, rz, (c.fpscr >>> 22) & 3);
-            };
+        const f = K.f;
+        ins.x = (c) => {
+          let v = K.get(c, dm);
+          if (c.fpscr & M_FZ) v = flushIn(c, v, f);
+          c.s[sdd] = toFixed(c, v, 0, 32, uns, rz ? 3 : (c.fpscr >>> 22) & 3) >>> 0;
+        };
         return ins;
       }
       case 10:
       case 11:
       case 14:
       case 15: {
-        // fixed-point
-        const toFixed = (opc2 >>> 2) & 1,
+        // fixed-point: to fixed rounds towards zero and saturates (the result is sign/zero-extended to the
+        // register), from fixed rounds to nearest whatever FPSCR.RMode says
+        const toFix = (opc2 >>> 2) & 1,
           U = opc2 & 1,
           sx32 = (opc3 >>> 1) & 1,
           imm = (vm << 1) | M,
           size = sx32 ? 32 : 16,
           fb = size - imm;
-        ins.mn = 'vcvt' + (toFixed ? (U ? '.u' : '.s') + size + ty : ty + (U ? '.u' : '.s') + size);
+        ins.mn = 'vcvt' + (toFix ? (U ? '.u' : '.s') + size + ty : ty + (U ? '.u' : '.s') + size);
         ins.ops = nmR(dd) + ', ' + nmR(dd) + ', #' + fb;
         ins.cls = 'fpcvt';
         ins.rs = sreg(dd);
         ins.ws = sreg(dd);
-        const scale = 2 ** fb;
-        // to fixed: rounds towards zero and saturates; the result is sign/zero-extended to the register size
-        const fix = (x) => {
-          let v = Math.trunc(x * scale);
-          const mx = U ? 2 ** size - 1 : 2 ** (size - 1) - 1,
-            mn = U ? 0 : -(2 ** (size - 1));
-          if (Number.isNaN(v)) v = 0;
-          return Math.max(mn, Math.min(mx, v));
-        };
         const raw = (r) => (size === 16 ? (U ? r & 0xffff : S16(r)) : U ? r >>> 0 : r | 0);
+        const f = K.f;
+        const fix = (c) => {
+          let v = K.get(c, dd);
+          if (c.fpscr & M_FZ) v = flushIn(c, v, f);
+          return toFixed(c, v, fb, size, !!U, 3);
+        };
         if (sz)
           ins.x = (c) => {
-            if (toFixed) {
-              const v = fix(c.d[dd]);
+            if (toFix) {
+              const v = fix(c);
               c.s[2 * dd] = v >>> 0;
               c.s[2 * dd + 1] = v < 0 ? 0xffffffff : 0;
-            } else c.d[dd] = raw(c.s[2 * dd]) / scale;
+            } else c.d[dd] = fromFixed(c, raw(c.s[2 * dd]), fb, FMT64, true);
           };
         else
           ins.x = (c) => {
-            if (toFixed) c.s[dd] = fix(c.f[dd]) >>> 0;
-            else c.f[dd] = raw(c.s[dd]) / scale;
+            if (toFix) c.s[dd] = fix(c) >>> 0;
+            else c.f[dd] = fromFixed(c, raw(c.s[dd]), fb, FMT32, true);
           };
         return ins;
       }
@@ -3883,24 +4505,8 @@
   }
 
   // ---- FPv5 (ARMv8-M / Cortex-M7, M33): VSEL, VMAXNM/VMINNM, VRINTA/N/P/M, VCVTA/N/P/M
-  function rintEven(x) {
-    if (!isFinite(x) || Math.abs(x) >= 2 ** 52) return x;
-    const f = Math.floor(x),
-      d = x - f;
-    // -0.5 < x < 0 (or x = -0.5) rounds to -0
-    return keepSign(d > 0.5 ? f + 1 : d < 0.5 ? f : f % 2 === 0 ? f : f + 1, x);
-  }
-  function rintAway(x) {
-    if (!isFinite(x)) return x;
-    const r = Math.sign(x) * Math.round(Math.abs(x));
-    return r === 0 && x < 0 ? -0 : r;
-  }
-  const RINT = [rintAway, rintEven, Math.ceil, Math.floor];
-  // FPSCR.RMode: 0 to nearest (ties to even), 1 toward +inf, 2 toward -inf, 3 toward zero
-  const RMODE = [rintEven, Math.ceil, Math.floor, Math.trunc];
-  function rintFpscr(x, c) {
-    return RMODE[(c.fpscr >>> 22) & 3](x);
-  }
+  // VRINT{A,N,P,M} / VCVT{A,N,P,M} rounding (RM field) as FPRoundInt / FPToFixed modes: ties away, even, +inf, -inf
+  const RM_ANPM = [4, 0, 1, 2];
   function maxnm(a, b) {
     if (Number.isNaN(a)) return b;
     if (Number.isNaN(b)) return a;
@@ -3957,20 +4563,7 @@
       ins.cls = 'fparith';
       ins.rs = sreg(dn).concat(sreg(dm));
       ins.ws = sreg(dd);
-      const f = op ? minnm : maxnm;
-      ins.x = sz
-        ? (c) => {
-            const a = c.d[dn],
-              b = c.d[dm];
-            if (!Number.isNaN(a) && !Number.isNaN(b)) c.d[dd] = f(a, b);
-            else putD(c, dd, nanMinMax(NANF[64], encD(c, dn), encD(c, dm)));
-          }
-        : (c) => {
-            const a = c.f[dn],
-              b = c.f[dm];
-            if (!Number.isNaN(a) && !Number.isNaN(b)) c.f[dd] = f(a, b);
-            else c.s[dd] = Number(nanMinMax(NANF[32], encS(c, dn), encS(c, dm)));
-          };
+      ins.x = xMaxMin(sz ? K64 : K32, dd, dn, dm, op);
       return ins;
     }
     if (o45 === 3 && hw2 & 0x40) {
@@ -3984,43 +4577,27 @@
         ins.cls = 'fpcvt';
         ins.rs = sreg(dm);
         ins.ws = sreg(dd);
-        const f = RINT[rm];
-        ins.x = sz
-          ? (c) => {
-              const r = f(c.d[dm]);
-              if (!Number.isNaN(r)) c.d[dd] = r;
-              else putD(c, dd, nanPick(NANF[64], [encD(c, dm)]));
-            }
-          : (c) => {
-              const r = f(c.f[dm]);
-              if (!Number.isNaN(r)) c.f[dd] = r;
-              else c.s[dd] = Number(nanPick(NANF[32], [encS(c, dm)]));
-            };
+        // rounding: A ties away, N ties to even, P towards +inf, M towards -inf (no IXC)
+        ins.x = xRint(sz ? K64 : K32, dd, dm, RM_ANPM[rm], false);
         return ins;
       }
       if ((vn & 0xc) === 0xc) {
         // VCVT{A,N,P,M} -> int (Sd)
         const sgn = N,
           sdd = (vd << 1) | D,
-          f = RINT[rm];
+          K = sz ? K64 : K32,
+          f = K.f,
+          r = RM_ANPM[rm];
         ins.mn = 'vcvt' + suf + (sgn ? '.s32' : '.u32') + ty;
         ins.ops = sname(sdd) + ', ' + nmR(dm);
         ins.cls = 'fpcvt';
         ins.rs = sreg(dm);
         ins.ws = [sdd];
-        const cv = (v) => {
-          if (Number.isNaN(v)) return 0;
-          v = f(v);
-          if (sgn) return Math.max(-2147483648, Math.min(2147483647, v)) >>> 0;
-          return Math.max(0, Math.min(4294967295, v)) >>> 0;
+        ins.x = (c) => {
+          let v = K.get(c, dm);
+          if (c.fpscr & M_FZ) v = flushIn(c, v, f);
+          c.s[sdd] = toFixed(c, v, 0, 32, !sgn, r) >>> 0;
         };
-        ins.x = sz
-          ? (c) => {
-              c.s[sdd] = cv(c.d[dm]);
-            }
-          : (c) => {
-              c.s[sdd] = cv(c.f[dm]);
-            };
         return ins;
       }
     }
@@ -4418,7 +4995,10 @@
         default:
           this.sys[sysm] = v;
       }
-      if (this.exc) this.exc.dirty = true;
+      if (this.exc) {
+        if (sysm === 16 || sysm === 17 || sysm === 19) this.exc.unmasked(this.nextPC);
+        else this.exc.dirty = true;
+      }
     }
     /** MRS of a special register other than xPSR: stack pointers and masks read as zero when unprivileged. */
     mrs(sysm) {
@@ -4464,8 +5044,17 @@
       pg[k] = ins;
       return ins;
     }
+    /** The instruction being executed (or next to execute), null when PC is not in readable memory. */
+    curIns() {
+      try {
+        return this.decodeAt(this.pc, (this.it & 15) !== 0);
+      } catch (e) {
+        return null;
+      }
+    }
     step() {
       const a = this.pc;
+      if (this.snap) this.snap.on = false;
       const inIT = (this.it & 0xf) !== 0;
       const ins = this.decodeAt(a, inIT);
       this.inIT = inIT;
@@ -4476,11 +5065,23 @@
       if (inIT) pass = condOK(this, this.it >>> 4);
       const fpNew = pass && ins.fp && !this.fpca;
       if (fpNew) this.fpCheck();
+      // an exception that arrives during UDIV/SDIV or LDM/STM may abandon it (nvic.js poll, irqAtPend): its state before
+      const ex = this.exc;
+      if (ex && ex.p.irqAtPend && pass && !ins.br && ABANDON[ins.cls]) {
+        const sn = this.snap || (this.snap = { r: new Uint32Array(16), pc: 0, it: 0, t: 0, on: false, cls: '' });
+        sn.r.set(this.r);
+        sn.pc = a;
+        sn.it = this.it;
+        sn.t = this.timer ? this.timer.now() : 0;
+        sn.cls = ins.cls;
+        sn.on = true;
+      } else if (this.snap) this.snap.on = false;
       if (pass) ins.x(this);
       if (ins.isIT) {
         if (pass) this.it = this.itNew;
       } else if (inIT) this.it = (this.it & 7) === 0 ? 0 : (this.it & 0xe0) | ((this.it << 1) & 0x1f);
       if (this.timer) this.timer.account(ins, pass, this);
+      if (this.contCredit && this.contCredit.pc === a) this.contCredit = null; // LDM/STM continued (nvic.js rollback)
       this.icount++;
       this.pc = this.nextPC;
       if (fpNew && this.exc) this.exc.fpUse(this);
@@ -4591,7 +5192,46 @@
     ISA_FULL,
     annotate,
     // shared with mve.js (FP16 scalar instructions, vector loads)
-    fp: { NANF, nanPick, nanFused, nanChained, nanMinMax, nanConvert, fmaOdd, fma64, keepSign },
+    fp: {
+      NANF,
+      nanPick,
+      nanFused,
+      nanChained,
+      nanMinMax,
+      nanConvert,
+      fmaOdd,
+      fma64,
+      keepSign,
+      // FPSCR exceptions, rounding modes, flush-to-zero and default NaN (scalar half precision in mve.js, tests)
+      FMT16,
+      FMT16CV,
+      FMT32,
+      FMT64,
+      fpx,
+      flushIn,
+      nanOut,
+      xBin,
+      xChain,
+      xFma,
+      xSqrt,
+      xRint,
+      xCmp,
+      xMaxMin,
+      fAdd,
+      fSub,
+      fMul,
+      fDiv,
+      fSqrt,
+      fmaV,
+      toFixed,
+      fromFixed,
+      roundIntV,
+      cvtV,
+      cvtNaN,
+      toHalf,
+      fromHalf,
+      halfBits,
+    },
     needAlign,
   };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

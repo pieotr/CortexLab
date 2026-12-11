@@ -15,6 +15,7 @@
 
 #define KN 128u   /* próbki: FIR, biquad */
 #define KTAPS 16u /* współczynniki FIR */
+#define KTAPS_MAX 24u /* cmsis_fir_f32_t24: arm_fir_f32 z 8 i 24 współczynnikami (obiegi pętli wewnętrznej) */
 #define KDOT 256u /* długość iloczynu skalarnego */
 #define KMAT 12u  /* macierz KMAT × KMAT */
 #define KCRC 256u /* bajty CRC32 */
@@ -40,7 +41,7 @@ static q15_t qrand(void) { return (q15_t)(int16_t)(lcg() >> 16); }
 static q15_t k_qa[KDOT], k_qb[KDOT];
 static int64_t k_dot_c;
 static q63_t k_dot_cmsis;
-static float32_t k_x[KN + KTAPS], k_y[KN], k_h[KTAPS];
+static float32_t k_x[KN + KTAPS_MAX], k_y[KN], k_h[KTAPS_MAX];
 static float32_t k_ma[KMAT * KMAT], k_mb[KMAT * KMAT], k_mc[KMAT * KMAT];
 static uint8_t k_bytes[KCRC];
 static uint32_t k_crc;
@@ -49,7 +50,7 @@ static uint32_t k_fib;
 static uint32_t k_src[KCOPY], k_dst[KCOPY];
 static int32_t k_sort[KSORT];
 static float32_t k_fft[2 * KFFT];
-static float32_t k_fir_state[KTAPS + KN];
+static float32_t k_fir_state[KTAPS_MAX + KN];
 static arm_fir_instance_f32 k_fir;
 /* 2 sekcje biquad: {b0, b1, b2, a1, a2}; CMSIS DF1: y = b0 x + b1 x1 + b2 x2 + a1 y1 + a2 y2 (znak a jak w CMSIS) */
 static const float32_t k_bq_coef[10] = {0.2f, 0.4f, 0.2f, 0.3f, -0.1f, 0.25f, -0.5f, 0.25f, 0.5f, -0.25f};
@@ -153,10 +154,11 @@ static void k_cmsis_biquad_f32(void) { arm_biquad_cascade_df1_f32(&k_bq, k_x, k_
 const g4_kern_fn g4_kern_run[G4_NKERN] = {
     k_dot_q15_c,  k_fir_f32_c,      k_biquad_f32_c,  k_matmul_f32_c,  k_crc32_bitwise,  k_fib_rec,
     k_copy_xor,   k_insertion_sort, k_cmsis_dot_q15, k_cmsis_fir_f32, k_cmsis_cfft_f32, k_cmsis_biquad_f32,
+    k_cmsis_fir_f32, k_cmsis_fir_f32, /* 8 i 24 współczynniki (g4_kern_prepare) */
 };
 const char g4_kern_names[] = "dot_q15_c\0fir_f32_c\0biquad_f32_c\0matmul_f32_c\0crc32_bitwise\0fib_rec\0"
                              "copy_xor\0insertion_sort\0cmsis_dot_prod_q15\0cmsis_fir_f32\0cmsis_cfft_f32_64\0"
-                             "cmsis_biquad_df1_f32\0";
+                             "cmsis_biquad_df1_f32\0cmsis_fir_f32_t8\0cmsis_fir_f32_t24\0";
 const uint32_t g4_kern_names_size = sizeof g4_kern_names;
 
 void g4_kern_prepare(uint32_t k)
@@ -180,6 +182,13 @@ void g4_kern_prepare(uint32_t k)
     for (uint32_t i = 0; i < 4u; i++) k_bq_z[i] = 0.0f;
     if (k == 9) arm_fir_init_f32(&k_fir, KTAPS, k_h, k_fir_state, KN);
     if (k == 11) arm_biquad_cascade_df1_init_f32(&k_bq, 2, k_bq_coef, k_bq_state);
+    break;
+  case 12:
+  case 13:
+    for (uint32_t i = 0; i < KN + KTAPS_MAX; i++) k_x[i] = frand();
+    for (uint32_t i = 0; i < KTAPS_MAX; i++) k_h[i] = frand() * 0.125f;
+    for (uint32_t i = 0; i < KN; i++) k_y[i] = 0.0f;
+    arm_fir_init_f32(&k_fir, k == 12u ? 8u : KTAPS_MAX, k_h, k_fir_state, KN);
     break;
   case 3:
     for (uint32_t i = 0; i < KMAT * KMAT; i++) {
@@ -233,6 +242,8 @@ uint32_t g4_kern_checksum(uint32_t k)
   case 2:
   case 9:
   case 11:
+  case 12:
+  case 13:
     return fnv(h, k_y, KN);
   case 3:
     return fnv(h, k_mc, KMAT * KMAT);

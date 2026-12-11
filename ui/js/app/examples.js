@@ -545,7 +545,7 @@ void przetworz(const float *x, float *y, int n)
   cm(
     'cm_dot',
     'CMSIS: iloczyn skalarny f32 i q15',
-    'arm_dot_prod_f32 rozwija pętlę ×4, ale zostawia jeden akumulator, więc kolejność działań i wynik są takie jak w zwykłej pętli (zysk to mniej skoków i licznika). Wersja q15 używa SMLALD: dwa mnożenia 16×16 w jednej instrukcji. Porównaj na różnych rdzeniach: na M7 dobrze napisana pętla w C bywa równie szybka.',
+    'arm_dot_prod_f32 rozwija pętlę ×4, ale zostawia jeden akumulator, więc kolejność działań i wynik są takie jak w zwykłej pętli (zysk to mniej skoków i licznika). Wyjątek: na M55 z Helium (MVE-F) biblioteka sumuje w czterech torach wektora i dodaje je na końcu, więc wynik może się różnić w ostatnich bitach. Wersja q15 używa SMLALD: dwa mnożenia 16×16 w jednej instrukcji. Porównaj na różnych rdzeniach: na M7 dobrze napisana pętla w C bywa równie szybka.',
     `#include <stdint.h>
 float dot(const float *a, const float *b, int n)
 {
@@ -576,7 +576,7 @@ TEST(znaki) { float a[4] = { 1, -2, 3, -4 }, b[4] = { 1, 1, 1, 1 }; EXPECT_NEAR(
   cm(
     'cm_fir',
     'CMSIS: filtr FIR (arm_fir_f32)',
-    'Filtr FIR 32-tapowy na bloku próbek. CMSIS trzyma stan w buforze (blockSize + numTaps − 1, w wersji Helium dla M55: 2·blockSize + numTaps − 1) i liczy po 8 wyjść naraz, żeby każdy współczynnik wczytać raz na kilka iloczynów.',
+    'Filtr FIR 32-tapowy na bloku próbek. CMSIS trzyma stan w buforze (blockSize + numTaps − 1, w wersji Helium dla M55: 2·blockSize + numTaps − 1) i liczy po 8 wyjść naraz (wersja Helium: wektor 4 wyjść), żeby każdy współczynnik wczytać raz na kilka iloczynów. W wersji Helium liczba współczynników musi być wielokrotnością 4 (dopełnienie zerami); tu jest ich 32.',
     `#include <stdint.h>
 #define TAPS 32
 static const float h[TAPS] = { 0.0011f,0.0019f,0.0034f,0.0057f,0.0089f,0.0130f,0.0179f,0.0234f,0.0291f,0.0347f,0.0398f,0.0441f,0.0472f,0.0490f,0.0494f,0.0484f,

@@ -9,39 +9,67 @@
       href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 22 22%22%3E%3Crect x=%221%22 y=%221%22 width=%2220%22 height=%2220%22 rx=%224%22 fill=%22%2317101c%22 stroke=%22%23ff8fa3%22 stroke-width=%222%22/%3E%3Cpath d=%22M5 15h3v-5h3v5h3V7h3%22 fill=%22none%22 stroke=%22%23ff8fa3%22 stroke-width=%222%22/%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="css/app.css" />
+    <script>
+      // motyw przed pierwszym rysowaniem strony (bez mignięcia ciemnego tła w jasnym motywie)
+      try {
+        if (localStorage.getItem('cortexlab:ui.theme') === '"light"') document.documentElement.dataset.theme = 'light';
+      } catch (e) {
+        /* bez localStorage: motyw ciemny */
+      }
+    </script>
   </head>
   <body>
+    <a class="skip" href="#view">Przejdź do treści</a>
     <header class="top">
+      <button
+        class="iconbtn navtoggle"
+        id="navToggle"
+        aria-controls="sidenav"
+        aria-expanded="true"
+        aria-label="Zwiń panel nawigacji"
+      ></button>
       <div class="brand">
         <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
-          <rect x="1" y="1" width="20" height="20" rx="4" fill="none" stroke="#ff8fa3" stroke-width="2" />
-          <path d="M5 15h3v-5h3v5h3V7h3" fill="none" stroke="#ff8fa3" stroke-width="2" stroke-linejoin="round" /></svg
-        >CortexLab
-        <span
-          class="muted"
-          style="
-            font:
-              500 13px Inter,
-              sans-serif;
-          "
-          >Cortex-M0…M55</span
-        >
+          <rect x="1" y="1" width="20" height="20" rx="4" fill="none" stroke="currentColor" stroke-width="2" />
+          <path
+            d="M5 15h3v-5h3v5h3V7h3"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linejoin="round"
+          /></svg
+        >CortexLab <span class="ver">v<span class="ver-txt">3.0.0</span></span>
       </div>
-      <nav class="tabs" role="tablist" aria-label="Zakładki"></nav>
+      <button class="cmdk-btn" id="cmdkBtn" aria-haspopup="dialog" aria-keyshortcuts="Control+K">
+        Szukaj i polecenia
+      </button>
+      <div class="hdr-run runbar">
+        <div class="prog"></div>
+        <button class="btn pri run" id="hdrRun" aria-keyshortcuts="Control+Enter">Kompiluj i porównaj</button>
+      </div>
+      <button class="iconbtn" id="themeBtn" aria-label="Motyw jasny"></button>
+      <button class="iconbtn" id="helpBtn" aria-label="Skróty klawiszowe" data-tip="Skróty klawiszowe (?)"></button>
       <div class="status" id="status"></div>
     </header>
-    <main id="view">
-      <section class="band">
-        <h1>CortexLab</h1>
-        <p class="lede">Ładowanie emulatora…</p>
-      </section>
-    </main>
-    <footer>
-      CortexLab 2.4 · emulator Cortex-M0…M55: wyniki z wykonania kodu maszynowego, cykle z modelu potoku ·
-      <button class="lnk" data-go="nauka">jak liczone są cykle</button> ·
-      <button class="lnk" data-go="ustawienia">parametry modelu</button>
-    </footer>
+    <div class="shell">
+      <nav class="tabs" id="sidenav" role="tablist" aria-label="Zakładki" aria-orientation="vertical"></nav>
+      <div class="page">
+        <main id="view">
+          <section class="band">
+            <h1>CortexLab</h1>
+            <p class="lede">Ładowanie emulatora…</p>
+          </section>
+        </main>
+        <footer>
+          CortexLab <span class="ver-txt">3.0.0</span> · emulator Cortex-M0…M55: wyniki z wykonania kodu maszynowego,
+          cykle z modelu potoku sprawdzonego na płytce NUCLEO-G474RE (Cortex-M4) ·
+          <button class="lnk" data-go="nauka">jak liczone są cykle</button> ·
+          <button class="lnk" data-go="ustawienia">parametry modelu</button>
+        </footer>
+      </div>
+    </div>
     <div class="modal" id="modal"></div>
+    <div class="cmdk" id="cmdk" role="dialog" aria-modal="true" aria-label="Paleta poleceń" hidden></div>
     <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
     <div class="tip" id="tip"></div>
     <!-- emulator -->
@@ -54,6 +82,7 @@
     <script src="js/emu/machine.js"></script>
     <!-- aplikacja -->
     <script src="js/app/util.js"></script>
+    <script src="js/app/shell.js"></script>
     <script src="js/app/cparse.js"></script>
     <script src="js/app/harness.js"></script>
     <script src="js/app/examples.js"></script>
@@ -72,6 +101,8 @@
     <script src="js/app/elfview.js"></script>
     <script src="js/app/elfdiff.js"></script>
     <script src="js/app/outputs.js"></script>
+    <script src="js/app/insights.js"></script>
+    <script src="js/app/views4.js"></script>
     <script src="js/data/isa.js"></script>
     <script src="js/data/cmsis_catalog.js"></script>
     <script src="js/app/lessons.js"></script>

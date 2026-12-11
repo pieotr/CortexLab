@@ -17,7 +17,9 @@ MEMORY
 }
 
 _estack = ORIGIN(RAM) + LENGTH(RAM);
-__cl_stack_size = 0x1000;
+/* stos: 2 KB (w emulatorze cały program, z fazą G i kernelami, schodzi najgłębiej 792 B poniżej _estack;
+ * 2026-12-10); reszta RAM to blok wyników */
+__cl_stack_size = 0x800;
 
 SECTIONS
 {

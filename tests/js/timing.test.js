@@ -4,6 +4,8 @@
 //   GCC   = gcc/config/arm/cortex-m4.md, cortex-m4-fpu.md, cortex-m7.md
 //   MEAS  = independent Cortex-M7 measurements on STM32H730 (quinapalus.com/cm7cycles.html)
 //   SOG   = Arm Cortex-M55 Software Optimization Guide (instruction latency / issue tables)
+//   G474  = NUCLEO-G474RE (STM32G474RE, Cortex-M4F r0p1), 16 MHz 0 WS, tests/calib/board/g474.c phases A/G,
+//           2026-12-10 (tests/calib/measurements/nucleo_g474re_2026-12-10.md); cycles per copy of the case
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CL, HAVE_LLVM_MC, assemble, straight, steady, loop } = require('./helpers.js');
@@ -24,7 +26,9 @@ test('Cortex-M4 integer pipeline (TRM, GCC)', { skip }, () => {
   assert.equal(straight('adds r0,r0,#1\nadds r0,r0,r0\nadds r0,r0,#3\nadds r0,r0,r0', 'm4'), 4, 'ALU result forwarded');
   assert.equal(straight('ldr r0,[r4]\nldr r1,[r4,#4]\nldr r2,[r4,#8]\nldr r3,[r4,#12]', 'm4'), 5, 'TRM: N loads = N+1');
   assert.equal(straight('ldr r0,[r1,r5]\nldr r1,[r2]\nldr r2,[r3,#4]', 'm4'), 4, 'TRM example: 4 cycles');
-  assert.equal(straight('ldr r0,[r1,r2]\nstr r0,[r3,#20]', 'm4'), 3, 'TRM example: 3 cycles');
+  // TRM 3.3.3 rule "one cycle is removed from the cost of the next instruction" also for STR #imm (1 -> 0); the TRM
+  // example "LDR R0,[R1,R2]; STR R0,[R3,#20] - normally three cycles total" does not follow it, G474: 2
+  assert.equal(straight('ldr r0,[r1,r2]\nstr r0,[r3,#20]', 'm4'), 2, 'STR after LDR: 0 cycles (G474)');
   assert.equal(straight('ldr r0,[r4]\nldr r1,[r0]', 'm4'), 4, 'address from previous load: no pipelining');
   assert.equal(straight('adds r0,r4,#4\nldr r1,[r0]', 'm4'), 4, 'GCC: ALU -> load address +1');
   assert.equal(straight('mla r0,r1,r2,r0\nmla r0,r1,r2,r0', 'm4'), 2, 'TRM errata: MLA 1 cycle');
@@ -57,14 +61,15 @@ test('Cortex-M4 FPU (GCC cortex-m4-fpu.md, TRM)', { skip }, () => {
   assert.equal(straight('vdiv.f32 s0,s1,s2\nvadd.f32 s3,s0,s0', 'm4'), 16, 'VDIV latency 15');
 });
 
-test('Cortex-M4/M33 FPU transfers (TRM M4 tab. 7-1, GCC f_mrc/f_mcr)', { skip }, () => {
+test('Cortex-M4/M33 FPU transfers (TRM M4 tab. 7-1, GCC f_mrc/f_mcr, G474)', { skip }, () => {
   for (const id of ['m4', 'm33']) {
-    // "VMOV one float to/from one core register: 2"; "two floats / one double to/from two core registers: 2"
-    assert.equal(straight('vmov r0,s0', id), 2, `${id}: VMOV Rt,Sn 2`);
-    assert.equal(straight('vmov s0,r0', id), 2, `${id}: VMOV Sn,Rt 2`);
+    // TRM tab. 7-1: "VMOV one float to/from one core register: 2", G474: 1 (vmov_rs_x2 2 for two, vmov_rs_use and
+    // vmov_sr_use 2 with the use); "two floats / one double to/from two core registers: 2" (vmov_rrd 3 with the use)
+    assert.equal(straight('vmov r0,s0', id), 1, `${id}: VMOV Rt,Sn 1`);
+    assert.equal(straight('vmov s0,r0', id), 1, `${id}: VMOV Sn,Rt 1`);
     assert.equal(straight('vmov r0,r1,d0', id), 2, `${id}: VMOV Rt,Rt2,Dm 2`);
-    // FP result used by the next instruction: +1 (TRM M4 7.2.3)
-    assert.equal(straight('vcvt.s32.f32 s0,s0\nvmov r0,s0', id), 4, `${id}: VCVT -> VMOV`);
+    // FP result used by the next instruction: +1 (TRM M4 7.2.3); G474 vcvt_use 3
+    assert.equal(straight('vcvt.s32.f32 s0,s0\nvmov r0,s0', id), 3, `${id}: VCVT -> VMOV`);
     assert.equal(straight('vmrs r0,fpscr', id), 1, `${id}: VMRS 1`);
     assert.equal(straight('vldr s0,[r0]', id), 2, `${id}: VLDR.32 2`);
     assert.equal(straight('vpush {s16-s19}', id), 5, `${id}: VPUSH 1+N`);
@@ -99,14 +104,33 @@ test('Cortex-M3 multiplier (TRM)', { skip }, () => {
 
 test('M3/M4 divide: 2 to 12 cycles, minimum for a divisor of zero or larger than the dividend (TRM)', { skip }, () => {
   // TRM M3 r2p0 (DDI0337G) tab. 18-1 note e: "Minimum time is for cases of divisor larger than dividend and divisor of
-  // zero"; between the extremes the model takes 2 + ceil(b/4), b = difference of the operand lengths in bits
-  for (const id of ['m3', 'm4']) {
-    assert.equal(run('udiv r0,r1,r2', id, { divA: 0xffffffff, divB: 0 }), 2, `${id}: UDIV by zero`);
-    assert.equal(run('sdiv r0,r1,r2', id, { divA: -(2 ** 31), divB: 0 }), 2, `${id}: SDIV by zero`);
-    assert.equal(run('udiv r0,r1,r2', id, { divA: 7, divB: 1000 }), 2, `${id}: divisor larger`);
-    assert.equal(run('udiv r0,r1,r2', id, { divA: 0xffffffff, divB: 1 }), 10, `${id}: 2 + ceil(31/4)`);
-    assert.equal(run('udiv r0,r1,r2', id, { divA: 1000, divB: 7 }), 4, `${id}: calib udiv_small`);
+  // zero"; between the extremes the M3 model takes 2 + ceil(b/4), b = difference of the operand lengths in bits
+  assert.equal(run('udiv r0,r1,r2', 'm3', { divA: 0xffffffff, divB: 0 }), 2, 'm3: UDIV by zero');
+  assert.equal(run('sdiv r0,r1,r2', 'm3', { divA: -(2 ** 31), divB: 0 }), 2, 'm3: SDIV by zero');
+  assert.equal(run('udiv r0,r1,r2', 'm3', { divA: 7, divB: 1000 }), 2, 'm3: divisor larger');
+  assert.equal(run('udiv r0,r1,r2', 'm3', { divA: 0xffffffff, divB: 1 }), 10, 'm3: 2 + ceil(31/4)');
+  assert.equal(run('udiv r0,r1,r2', 'm3', { divA: 1000, divB: 7 }), 4, 'm3: calib udiv_small');
+  // M4 (G474): 4 + ceil(q/4), q = length of the quotient in bits; 3 when the quotient is 0, 2 for a zero divisor.
+  // [dividend, divisor, cycles] of the board cases udiv_eq, udiv_b4, udiv_b8, udiv_b16, udiv_small, udiv_big, udiv_lt,
+  // udiv_zero; SDIV takes the magnitudes (sdiv_pos, sdiv_neg 6)
+  for (const id of ['m4', 'm33']) {
+    for (const [a, b, n] of [
+      [1000, 999, 5],
+      [0x100, 0x10, 6],
+      [0xffff, 0xff, 7],
+      [0xffffff, 0xff, 9],
+      [1000, 7, 6],
+      [0xffffffff, 3, 12],
+      [7, 1000, 3],
+      [1000, 0, 2],
+    ])
+      assert.equal(run('udiv r0,r1,r2', id, { divA: a, divB: b }), n, `${id}: UDIV ${a} / ${b}`);
+    assert.equal(run('sdiv r0,r1,r2', id, { divA: -1000, divB: 7 }), 6, `${id}: SDIV -1000 / 7`);
+    assert.equal(run('sdiv r0,r1,r2', id, { divA: 1000, divB: -7 }), 6, `${id}: SDIV 1000 / -7`);
+    assert.equal(run('udiv r0,r1,r2', id, { divA: 0xffffffff, divB: 1 }), 12, `${id}: at most 12 (TRM: 2 to 12)`);
   }
+  assert.equal(CL.Timing.provenance('m4', 'divQ').key, 'meas');
+  assert.equal(CL.Timing.provenance('m3', 'divQ').key, 'model');
 });
 
 test('Cortex-M3 long multiply ignores the operands of the last division (regression)', { skip }, () => {
@@ -137,10 +161,11 @@ test('Cortex-M3/M4 load/store timings (TRM M3 3.3.2, M4 3.3.3)', { skip }, () =>
     assert.equal(straight('ldrex r0,[r1]\nstrex r2,r3,[r1]', id), 3, `${id}: STREX pipelined after LDREX`);
     assert.equal(straight('ldr r0,[r1]\nstrex r2,r3,[r4]\nldr r5,[r6]', id), 4, `${id}: LDR after STREX pipelined`);
     // "Unaligned word or halfword loads or stores add penalty cycles": +1 (halfword-aligned word,
-    // byte-aligned halfword), +2 (byte-aligned word)
-    assert.equal(run('str r0,[r1]', id, { ea: 0x20000002 }), 2, `${id}: STR halfword-aligned +1`);
-    assert.equal(run('str r0,[r1]', id, { ea: 0x20000001 }), 3, `${id}: STR byte-aligned +2`);
-    assert.equal(run('strh r0,[r1]', id, { ea: 0x20000001 }), 2, `${id}: STRH byte-aligned +1`);
+    // byte-aligned halfword), +2 (byte-aligned word); G474 (phase X16): an unaligned store costs 2 like a load
+    const st = id === 'm4' ? 1 : 0;
+    assert.equal(run('str r0,[r1]', id, { ea: 0x20000002 }), 2 + st, `${id}: STR halfword-aligned +1`);
+    assert.equal(run('str r0,[r1]', id, { ea: 0x20000001 }), 3 + st, `${id}: STR byte-aligned +2`);
+    assert.equal(run('strh r0,[r1]', id, { ea: 0x20000001 }), 2 + st, `${id}: STRH byte-aligned +1`);
     assert.equal(run('ldr r0,[r1]', id, { ea: 0x20000001 }), 4, `${id}: LDR byte-aligned +2`);
     // TRM tab. 3-1: DMB/DSB 1+B, ISB 1+B with B = P (pipeline flush); MRS/MSR 1 or 2 (model: 1)
     assert.equal(straight('isb sy', id), 3, `${id}: ISB 1+P`);
@@ -148,6 +173,101 @@ test('Cortex-M3/M4 load/store timings (TRM M3 3.3.2, M4 3.3.3)', { skip }, () =>
     assert.equal(straight('mrs r0,primask', id), 1, `${id}: MRS 1`);
   }
 });
+
+test(
+  'M3/M4/M33 STR and VSTR after a load, loads with writeback, PPB loads (TRM M3 3.3.2, M4 3.3.3, G474)',
+  { skip },
+  () => {
+    for (const id of ['m3', 'm4', 'm33']) {
+      // "one cycle is removed from the cost of the next instruction" (an LDR or STR): STR #imm 1 -> 0; nothing is
+      // pipelined after a store. G474: ldr_str 2, ldr_str_alu 3, str_ldr 2, 32-bit LDR.W + STR.W at 4n+2 with ADDS 4
+      assert.equal(steady('ldr r0,[r2]\nstr r0,[r2,#24]', id), 2, `${id}: LDR + STR`);
+      assert.equal(steady('ldr r0,[r2]\nstr r0,[r2,#24]\nadds r1,#1', id), 3, `${id}: LDR + STR + ADDS`);
+      assert.equal(steady('str r1,[r2,#24]\nldr r0,[r2]', id), 2, `${id}: STR + LDR`);
+      assert.equal(
+        steady('adds r1,#1\nldr.w r3,[r2,#4]\nstr.w r3,[r2,#24]\nadds r1,#1', id),
+        4,
+        `${id}: LDR.W + STR.W at 4n+2`,
+      );
+      assert.equal(steady('str r1,[r2,#24]\nstr r0,[r2,#28]', id), 2, `${id}: STR after STR stays 1`);
+    }
+    // loads with writeback pipeline like other loads on M4 (TRM M4 100166 3.3.3 has no exception; G474 ldrh_wb2 2,
+    // ldr_wb_ldr 2: the loop of dot_q15_c), not on M3 (TRM M3 DDI0337I 3.3.2: "not normally pipelined")
+    for (const id of ['m4', 'm33']) {
+      assert.equal(steady('ldrh r0,[r3,#2]!\nldrh r1,[r12,#2]!', id), 2, `${id}: two LDRH with writeback`);
+      assert.equal(steady('ldr r0,[r3,#4]!\nldr r1,[r2]', id), 2, `${id}: LDR with writeback + LDR`);
+      // VSTR after VLDR 0 cycles (G474 vstr_vldr 2, vldr_vstr 2); VSTR after VSTR 1 (vstr_x4 4)
+      assert.equal(steady('vstr s0,[r2,#32]\nvldr s1,[r2]', id), 2, `${id}: VSTR + VLDR`);
+      assert.equal(steady('vldr s1,[r2]\nvstr s0,[r2,#32]', id), 2, `${id}: VLDR + VSTR`);
+    }
+    assert.equal(steady('ldrh r0,[r3,#2]!\nldrh r1,[r12,#2]!', 'm3'), 4, 'm3: writeback loads are not pipelined');
+    assert.equal(CL.Timing.provenance('m4', 'stPipe').key, 'meas');
+    assert.equal(CL.Timing.provenance('m3', 'stPipe').key, 'trm');
+    assert.equal(CL.Timing.provenance('m4', 'ldWbPipe').key, 'meas');
+    // PPB (DWT_CYCCNT): the load keeps the load/store unit one cycle longer and waits for the store before it.
+    // G474: LDR + STR 4 per copy (ldr_dwt_str), LDR + VADD 3 (fp_use_nolazy), LDR + STR + BX LR 5 (ret_base)
+    const ppb = (asm, n) => {
+      const t = new CL.Timing.Timer(CL.Timing.CORES.m4);
+      const c = { inIT: false, taken: true, ea: 0, divA: 1, divB: 1 };
+      for (const ins of assemble(Array(n).fill(asm).join('\n'), 'v7em')) {
+        c.ea = / \[r3\]/.test(' ' + ins.ops) ? 0xe0001004 : 0x20000000;
+        t.account(ins, true, c);
+      }
+      return t.now();
+    };
+    assert.equal(ppb('ldr r0,[r3]\nstr r0,[r2,#24]', 8) - ppb('ldr r0,[r3]\nstr r0,[r2,#24]', 7), 4, 'LDR(PPB) + STR');
+    assert.equal(
+      ppb('ldr r0,[r3]\nvadd.f32 s0,s0,s0', 8) - ppb('ldr r0,[r3]\nvadd.f32 s0,s0,s0', 7),
+      3,
+      'LDR(PPB) + VADD',
+    );
+    assert.equal(ppb('ldr r0,[r3]\nstr r0,[r2,#8]\nbx lr', 1), 5, 'LDR(PPB) + STR + BX LR');
+    assert.equal(CL.Timing.provenance('m4', 'ppbLd').key, 'meas');
+    assert.equal(CL.Timing.CORES.m3.ppbLd, 0, 'M3: not measured');
+  },
+);
+
+test('M4 alignment penalty after POP {pc} and ISB, P up to 4 (G474; TRM M3: P = 1 to 3)', { skip }, () => {
+  // G474: g4_pop_base 10 cycles with the return to LDR.W at 4n+2, 9 at 4n (pop_base, pop_base_al)
+  assert.equal(straight('pop {r4,pc}\nldr.w r0,[r1]', 'm4', { taken: true }), 9, 'm4: POP 6 + 1 + LDR 2');
+  assert.equal(straight('pop {r4,pc}\nldr.w r0,[r1]', 'm3', { taken: true }), 8, 'm3: P stays at most 3');
+  assert.equal(straight('nop\nisb sy\nadd.w r0,r0,#1', 'm4'), 6, 'ISB refetch: 32-bit at 4n+2 +1');
+  assert.equal(CL.Timing.provenance('m4', 'brPMax').key, 'meas');
+});
+
+test(
+  'M4 branch to a load at 4n+2; the penalty hidden after VSTMIA (G474 rounds 4-5: b42_*, vstm_b42_*)',
+  { skip },
+  () => {
+    const T = { taken: true };
+    // G474 b42_ldrw_r 1 more than b40_ldrw_r, b42_vldr_r than b40_vldr_r: LDR.W and VLDR targets at 4n+2 pay it too
+    // (one ADDS more before the branch puts the target at 4n+2: +1 ADDS, +1 alignment)
+    for (const ld of ['ldr.w r1,[r2]', 'vldr s0,[r2]']) {
+      const at = (pre) => straight(`${pre}bne 1f\n1: ${ld}`, 'm4', T);
+      assert.equal(at('adds r0,#1\nadds r1,#1\n') - at('adds r0,#1\n'), 2, `${ld}: ADDS + 1 at 4n+2`);
+    }
+    // vstm_b42_ldrw, vstm_b42_vldr_*: no penalty when the branch waited in decode behind VSTMIA (brSpec)
+    const vstm = 'vstmia r3!, {s15}\nbne 1f\n1: ldr.w r1,[r2]';
+    assert.equal(straight(vstm, 'm4', T), 6, 'VSTMIA + BNE + LDR.W at 4n+2');
+    assert.equal(run(vstm, 'm4', T, { brSpec: 0 }), 7, 'the same without brSpec');
+    assert.equal(straight('vstmia r3!, {s15}\nnop\nbne 1f\n1: ldr.w r1,[r2]', 'm4', T), 7, 'a NOP between: paid');
+    assert.equal(CL.Timing.provenance('m4', 'brSpec').key, 'meas');
+  },
+);
+
+test(
+  'M4: an instruction writing a core register right after a store to the PPB waits 1 cycle (G474: pst_*)',
+  { skip },
+  () => {
+    const ppb = { ea: 0xe000e460 }; // NVIC_IPR24, the address the board cases write
+    assert.equal(run('str r0,[r1]\nadds r2,#1', 'm4', ppb), 3, 'pst_alu: STR(PPB) + ADDS');
+    assert.equal(run('str r0,[r1]\nmov r2,r3', 'm4', ppb), 3, 'pst_mov: STR(PPB) + MOV');
+    assert.equal(run('str r0,[r1]\nnop', 'm4', ppb), 2, 'pst_nop: NOP writes no register');
+    assert.equal(run('str r0,[r1]\nadds r2,#1', 'm4'), 2, 'STR to SRAM + ADDS');
+    assert.equal(run('str r0,[r1]\nadds r2,#1', 'm3', ppb), 2, 'M3: not measured');
+    assert.equal(CL.Timing.provenance('m4', 'ppbSt').key, 'meas');
+  },
+);
 
 test('Cortex-M0 and M0+ system instructions (TRM DDI0432C, DDI0484C tab. 3-1)', { skip }, () => {
   for (const ins of ['mrs r0,primask', 'msr primask,r0', 'dmb sy', 'dsb sy', 'isb sy']) {
@@ -413,7 +533,9 @@ test(
       // PC + immediate and BX LR are forwarded from decode (TRM-M3 1.5): 1 + 1
       assert.equal(straight('b 1f\n1:', c, T), 2, `${c} B`);
       assert.equal(straight('bl 1f\n1:', c, T), 2, `${c} BL`);
-      assert.equal(straight('cbz r0, 1f\nnop\n1:', c, T), 3, `${c} CBZ taken 2 + NOP`);
+      // G474 (phase X16): a taken CBZ/CBNZ 1 + 2 on M4 (and M33, which uses the M4 timings)
+      const cb = c === 'm3' ? 1 : 2;
+      assert.equal(straight('cbz r0, 1f\nnop\n1:', c, T), 2 + cb, `${c} CBZ taken 1 + ${cb} + NOP`);
       assert.equal(straight('bx lr', c, T), 2, `${c} BX LR`);
       assert.equal(loop('l: subs r2,r2,#1\nbne l', c), 3, `${c} MEAS-L: SUBS + BNE = 3`);
       // "ALU branch not forwarded" (TRM-M3 fig. 1-2): 1 + 2; LR written just before BX LR is not forwarded either
@@ -487,7 +609,7 @@ test(
     // FP instructions (also loads, stores and transfers) wait for the FPU (GCC: they reserve the FPU pipe)
     assert.equal(steady('vfma.f32 s0,s8,s9\nvldr s10,[r2]', 'm4'), 5, 'VLDR waits, 2 cycles');
     assert.equal(steady('vfma.f32 s0,s8,s9\nvstr s10,[r2]', 'm4'), 4, 'VSTR waits, 1 cycle (GCC; TRM: 2)');
-    assert.equal(steady('vfma.f32 s0,s8,s9\nvmov r0,s10', 'm4'), 5, 'VMOV waits, 2 cycles');
+    assert.equal(steady('vfma.f32 s0,s8,s9\nvmov r0,s10', 'm4'), 4, 'VMOV waits, 1 cycle (G474)');
     assert.equal(steady('vfma.f32 s0,s8,s9\nvadd.f32 s1,s8,s9', 'm4'), 4, 'VADD waits');
     assert.equal(CL.Timing.provenance('m4', 'fpOoo').key, 'trm');
     assert.equal(CL.Timing.provenance('m4', 'aguPenalty').key, 'trm', 'TRM-M4 3.3.3');
@@ -502,10 +624,10 @@ test('Cortex-M4 FPU dependencies and transfers (TRM-M4 tab. 7-1, GCC cortex-m4-f
   assert.equal(steady('vadd.f32 s0,s0,s9', 'm4'), 2, 'note 2: result used at once +1');
   assert.equal(straight('vadd.f32 s0,s8,s9\nvstr s0,[r2]', 'm4'), 3, 'VADD -> VSTR');
   assert.equal(straight('vldr s0,[r2]\nvadd.f32 s1,s0,s0', 'm4'), 3, 'VLDR -> VADD');
-  assert.equal(straight('vmov s0,r1\nvadd.f32 s1,s0,s0', 'm4'), 3, 'VMOV core -> FPU 2');
-  assert.equal(straight('vmov r0,s8\nadds r1,r0,#1', 'm4'), 3, 'VMOV FPU -> core 2');
+  assert.equal(straight('vmov s0,r1\nvadd.f32 s1,s0,s0', 'm4'), 2, 'VMOV core -> FPU 1 (G474 vmov_sr_use 2)');
+  assert.equal(straight('vmov r0,s8\nadds r1,r0,#1', 'm4'), 2, 'VMOV FPU -> core 1 (G474 vmov_rs_use 2)');
   assert.equal(straight('vcmp.f32 s8,s9\nvmrs APSR_nzcv,fpscr', 'm4'), 2, 'VCMP 1, VMRS 1');
-  assert.equal(straight('vcvt.s32.f32 s0,s8\nvmov r0,s0', 'm4'), 4, 'VCVT +1 when used at once');
+  assert.equal(straight('vcvt.s32.f32 s0,s8\nvmov r0,s0', 'm4'), 3, 'VCVT +1 when used at once');
   assert.equal(steady('vldr s0,[r2]\nvldr s1,[r2,#4]\nvldr s2,[r2,#8]\nvldr s3,[r2,#12]', 'm4'), 4, 'VLDR pipelined');
   assert.equal(steady('ldr r0,[r2]\nvldr s1,[r2,#4]', 'm4'), 2, 'LDR + VLDR pipelined');
   assert.equal(steady('vstr s0,[r2]\nvstr s1,[r2,#4]', 'm4'), 2, 'VSTR 1 (GCC; TRM 2)');

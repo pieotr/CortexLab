@@ -1285,74 +1285,75 @@
   }
 
   // ---- FP16 / scalar FP records (VFP namespace)
+  // register access of scalar half precision for the thumb.js FP executors (value in the low half of Sn)
+  let K16 = null;
+  function k16() {
+    const FP = CL.Thumb.fp;
+    if (K16) return K16;
+    return (K16 = {
+      f: FP.FMT16,
+      F: FP.NANF[16],
+      get: (c, i) => h2f(c.s[i] & 0xffff),
+      put: (c, i, v) => {
+        c.s[i] = FP.halfBits(v);
+      },
+      enc: (c, i) => BigInt(c.s[i] & 0xffff),
+      putE: (c, i, x) => {
+        c.s[i] = Number(x);
+      },
+    });
+  }
   function fp16(ins, X) {
     const { f, name } = X;
     const sd = f.Sd !== undefined ? f.Sd : f.dst,
       sn = f.Sn,
       sm = f.Sm !== undefined ? f.Sm : f.a;
-    const H = (c, s) => h2f(c.s[s] & 0xffff);
     const W = (c, s, x) => {
-      c.s[s] = f2h(x);
+      c.s[s] = CL.Thumb.fp.halfBits(x);
     };
-    // scalar half precision follows FPSCR.DN = 0: NaN results are rebuilt from the operands (see thumb.js)
+    // FPUnpack of a half-precision operand: FZ16 flushes a subnormal to a signed zero
+    const HZ = (c, s) => {
+      const x = h2f(c.s[s] & 0xffff);
+      return c.fpscr & 0x00080000 ? CL.Thumb.fp.flushIn(c, x, CL.Thumb.fp.FMT16) : x;
+    };
+    // scalar half precision: FPSCR exceptions, RMode, FZ16 (flush without IDC) and DN as in thumb.js (kit K16)
     const FP = CL.Thumb.fp,
-      F = FP.NANF[16];
-    const e16 = (c, s) => BigInt(c.s[s] & 0xffff);
+      K = k16();
     ins.cls = 'fparith';
-    const bin = (fn, cls, nan) => {
+    const setc = (cls, x) => {
       ins.cls = cls;
-      return (c) => {
-        const r = fn(H(c, sn), H(c, sm), H(c, sd));
-        if (!Number.isNaN(r)) W(c, sd, r);
-        else c.s[sd] = Number(nan(c));
-      };
+      return x;
     };
-    const n2 = (c) => FP.nanPick(F, [e16(c, sn), e16(c, sm)]);
-    const neg = (x) => x ^ F.sign;
-    const chained = (negP, negD) => (c) => FP.nanChained(F, e16(c, sn), e16(c, sm), e16(c, sd), negP, negD);
-    const fused = (negN, negD) => (c) =>
-      FP.nanFused(F, negD ? neg(e16(c, sd)) : e16(c, sd), negN ? neg(e16(c, sn)) : e16(c, sn), e16(c, sm));
-    const fma = FP.fmaOdd;
     switch (name) {
       case 'VADDH':
-        return bin((a, b) => a + b, 'fpadd', n2);
+        return setc('fpadd', FP.xBin(K, sd, sn, sm, FP.fAdd, 0));
       case 'VSUBH':
-        return bin((a, b) => a - b, 'fpadd', n2);
+        return setc('fpadd', FP.xBin(K, sd, sn, sm, FP.fSub, 0));
       case 'VMULH':
-        return bin((a, b) => a * b, 'fpmul', n2);
+        return setc('fpmul', FP.xBin(K, sd, sn, sm, FP.fMul, 0));
       case 'VNMULH':
-        return bin(
-          (a, b) => -rnd(a * b, 16),
-          'fpmul',
-          (c) => neg(n2(c)),
-        );
+        return setc('fpmul', FP.xBin(K, sd, sn, sm, FP.fMul, 1));
       case 'VDIVH':
-        return bin((a, b) => a / b, 'fpdiv', n2);
+        return setc('fpdiv', FP.xBin(K, sd, sn, sm, FP.fDiv, 0));
       case 'VFMAH':
-        return bin((a, b, d) => fma(a, b, d), 'fpmac', fused(0, 0));
+        return setc('fpmac', FP.xFma(K, sd, sn, sm, 0, 0));
       case 'VFMSH':
-        return bin((a, b, d) => fma(-a, b, d), 'fpmac', fused(1, 0));
+        return setc('fpmac', FP.xFma(K, sd, sn, sm, 1, 0));
       case 'VFNMAH':
-        return bin((a, b, d) => fma(-a, b, -d), 'fpmac', fused(1, 1));
+        return setc('fpmac', FP.xFma(K, sd, sn, sm, 1, 1));
       case 'VFNMSH':
-        return bin((a, b, d) => fma(a, b, -d), 'fpmac', fused(0, 1));
+        return setc('fpmac', FP.xFma(K, sd, sn, sm, 0, 1));
       case 'VMLAH':
-        return bin((a, b, d) => d + rnd(a * b, 16), 'fpmac', chained(0, 0));
+        return setc('fpmac', FP.xChain(K, sd, sn, sm, 0, 0));
       case 'VMLSH':
-        return bin((a, b, d) => d - rnd(a * b, 16), 'fpmac', chained(1, 0));
+        return setc('fpmac', FP.xChain(K, sd, sn, sm, 1, 0));
       case 'VNMLAH':
-        return bin((a, b, d) => -d - rnd(a * b, 16), 'fpmac', chained(1, 1));
+        return setc('fpmac', FP.xChain(K, sd, sn, sm, 1, 1));
       case 'VNMLSH':
-        return bin((a, b, d) => -d + rnd(a * b, 16), 'fpmac', chained(0, 1));
+        return setc('fpmac', FP.xChain(K, sd, sn, sm, 0, 1));
       case 'VFP_VMAXNMH':
-      case 'VFP_VMINNMH': {
-        const f = name === 'VFP_VMAXNMH' ? maxnm : minnm;
-        return (c) => {
-          const r = FP.nanMinMax(F, e16(c, sn), e16(c, sm));
-          if (r === null) W(c, sd, f(H(c, sn), H(c, sm)));
-          else c.s[sd] = Number(r);
-        };
-      }
+      case 'VFP_VMINNMH':
+        return FP.xMaxMin(K, sd, sn, sm, name === 'VFP_VMINNMH');
       case 'VABSH':
         return (c) => {
           c.s[sd] = c.s[sm] & 0x7fff;
@@ -1362,26 +1363,14 @@
           c.s[sd] = (c.s[sm] ^ 0x8000) & 0xffff;
         };
       case 'VSQRTH':
-        ins.cls = 'fpdiv';
-        return (c) => {
-          const r = Math.sqrt(H(c, sm));
-          if (!Number.isNaN(r)) W(c, sd, r);
-          else c.s[sd] = Number(FP.nanPick(F, [e16(c, sm)]));
-        };
+        return setc('fpdiv', FP.xSqrt(K, sd, sm));
       case 'VCMPH':
       case 'VCMPEH':
       case 'VCMPZH':
-      case 'VCMPEZH': {
+      case 'VCMPEZH':
         ins.cls = 'fpcmp';
         ins.wfp = true;
-        const zero = /Z/.test(name.slice(4));
-        return (c) => {
-          const a = H(c, sd),
-            b = zero ? 0 : H(c, sm);
-          const fl = Number.isNaN(a) || Number.isNaN(b) ? 3 : a === b ? 6 : a < b ? 8 : 2;
-          c.fpscr = ((c.fpscr & 0x0fffffff) | (fl << 28)) >>> 0;
-        };
-      }
+        return FP.xCmp(K, sd, sm, /Z/.test(name.slice(4)), name.startsWith('VCMPE'));
       case 'VINSH':
         ins.cls = 'fpmov';
         return (c) => {
@@ -1428,22 +1417,21 @@
           else c.mem.w16(a, c.s[sd] & 0xffff);
         };
       }
+      // FPConvert with FPSCR (AHP, DN, RMode; FZ for a single or double operand, never for half precision):
+      // IOC, OFC, UFC, IXC, IDC as in thumb.js (toHalf / fromHalf)
       case 'VCVTBHS':
       case 'VCVTTHS':
         ins.cls = 'fpcvt';
         return (c) => {
-          const h = name === 'VCVTTHS' ? c.s[sm] >>> 16 : c.s[sm] & 0xffff,
-            x = h2fA(h, AHP(c));
-          if (!Number.isNaN(x)) c.f[sd] = x;
-          else c.s[sd] = Number(FP.nanConvert(16, 32, BigInt(h)));
+          const x = FP.fromHalf(c, name === 'VCVTTHS' ? c.s[sm] >>> 16 : c.s[sm] & 0xffff, 32);
+          if (typeof x === 'number') c.f[sd] = x;
+          else c.s[sd] = Number(x.nan);
         };
       case 'VCVTBSH':
       case 'VCVTTSH':
         ins.cls = 'fpcvt';
         return (c) => {
-          const x = c.f[sm],
-            alt = AHP(c),
-            h = !Number.isNaN(x) || alt ? f2hA(x, alt, c.s[sm] >>> 31) : Number(FP.nanConvert(32, 16, BigInt(c.s[sm])));
+          const h = FP.toHalf(c, c.f[sm], BigInt(c.s[sm]), 32);
           c.s[sd] = name === 'VCVTTSH' ? ((c.s[sd] & 0xffff) | (h << 16)) >>> 0 : ((c.s[sd] & 0xffff0000) | h) >>> 0;
         };
       case 'VCVTBHD':
@@ -1451,13 +1439,11 @@
         ins.cls = 'fpcvt';
         ins.dp = true;
         return (c) => {
-          const h = name === 'VCVTTHD' ? c.s[sm] >>> 16 : c.s[sm] & 0xffff,
-            x = h2fA(h, AHP(c));
-          if (!Number.isNaN(x)) c.d[f.Dd] = x;
+          const x = FP.fromHalf(c, name === 'VCVTTHD' ? c.s[sm] >>> 16 : c.s[sm] & 0xffff, 64);
+          if (typeof x === 'number') c.d[f.Dd] = x;
           else {
-            const r = FP.nanConvert(16, 64, BigInt(h));
-            c.s[2 * f.Dd] = Number(r & 0xffffffffn);
-            c.s[2 * f.Dd + 1] = Number(r >> 32n);
+            c.s[2 * f.Dd] = Number(x.nan & 0xffffffffn);
+            c.s[2 * f.Dd + 1] = Number(x.nan >> 32n);
           }
         };
       case 'VCVTBDH':
@@ -1465,29 +1451,24 @@
         ins.cls = 'fpcvt';
         ins.dp = true;
         return (c) => {
-          const x = c.d[f.Dm],
-            alt = AHP(c),
-            h =
-              !Number.isNaN(x) || alt
-                ? f2hA(x, alt, c.s[2 * f.Dm + 1] >>> 31)
-                : Number(FP.nanConvert(64, 16, (BigInt(c.s[2 * f.Dm + 1]) << 32n) | BigInt(c.s[2 * f.Dm])));
+          const e = (BigInt(c.s[2 * f.Dm + 1]) << 32n) | BigInt(c.s[2 * f.Dm]),
+            h = FP.toHalf(c, c.d[f.Dm], e, 64);
           c.s[sd] = name === 'VCVTTDH' ? ((c.s[sd] & 0xffff) | (h << 16)) >>> 0 : ((c.s[sd] & 0xffff0000) | h) >>> 0;
         };
       case 'VSITOH':
       case 'VUITOH':
         ins.cls = 'fpcvt';
-        return (c) => W(c, sd, name === 'VSITOH' ? c.s[sm] | 0 : c.s[sm] >>> 0);
+        return (c) => W(c, sd, FP.fromFixed(c, name === 'VSITOH' ? c.s[sm] | 0 : c.s[sm] >>> 0, 0, FP.FMT16));
       case 'VTOSIZH':
       case 'VTOUIZH':
       case 'VTOSIRH':
       case 'VTOUIRH': {
         ins.cls = 'fpcvt';
-        // VTO{S,U}I{Z,R}H: Z rounds towards zero, R uses FPSCR.RMode
+        // VTO{S,U}I{Z,R}H: Z rounds towards zero, R uses FPSCR.RMode (FPToFixed: IOC, IXC)
         const uns = name[3] === 'U',
           rz = name[5] === 'Z';
         return (c) => {
-          const rm = rz ? 'z' : ['n', 'p', 'm', 'z'][(c.fpscr >>> 22) & 3];
-          c.s[sd] = fp2int(H(c, sm), 32, uns, rm) >>> 0;
+          c.s[sd] = FP.toFixed(c, HZ(c, sm), 0, 32, uns, rz ? 3 : (c.fpscr >>> 22) & 3) >>> 0;
         };
       }
       default:
@@ -1497,21 +1478,17 @@
     let m;
     if ((m = name.match(/^VCVT([ANPM])([SU])H$/))) {
       ins.cls = 'fpcvt';
-      const rm = m[1].toLowerCase(),
+      const rm = 'npma'.indexOf(m[1].toLowerCase()),
         uns = m[2] === 'U';
       return (c) => {
-        c.s[sd] = fp2int(H(c, sm), 32, uns, rm) >>> 0;
+        c.s[sd] = FP.toFixed(c, HZ(c, sm), 0, 32, uns, rm) >>> 0;
       };
     }
     if ((m = name.match(/^VRINT([ANPMRXZ])H$/))) {
+      // FPRoundInt: R and X with FPSCR.RMode (X signals IXC), A ties away, N even, P/M towards +/-inf, Z to zero
       ins.cls = 'fpcvt';
-      const k = m[1].toLowerCase();
-      return (c) => {
-        const fn = k === 'r' || k === 'x' ? RINT[['n', 'p', 'm', 'z'][(c.fpscr >>> 22) & 3]] : RINT[k];
-        const r = fn(H(c, sm));
-        if (!Number.isNaN(r)) W(c, sd, r);
-        else c.s[sd] = Number(CL.Thumb.fp.nanPick(CL.Thumb.fp.NANF[16], [BigInt(c.s[sm] & 0xffff)]));
-      };
+      const k = m[1];
+      return FP.xRint(K, sd, sm, { A: 4, N: 0, P: 1, M: 2, Z: 3, R: -1, X: -1 }[k], k === 'X');
     }
     if ((m = name.match(/^VSEL(EQ|GE|GT|VS)H$/))) {
       ins.cls = 'fpmov';
@@ -1531,12 +1508,13 @@
       const fb = size - f.fbits;
       return (c) => {
         if (toFix) {
-          // the 16-bit result is sign- or zero-extended to 32 bits (pseudocode: SignExtend/ZeroExtend(result, 32))
-          c.s[sd] = fp2int(H(c, sd) * 2 ** fb, size, uns, 'z') >>> 0;
+          // towards zero, saturated; the 16-bit result is sign- or zero-extended to 32 bits
+          c.s[sd] = FP.toFixed(c, HZ(c, sd), fb, size, uns, 3) >>> 0;
         } else {
+          // to nearest, as the fixed-point VCVT of single precision
           let raw = c.s[sd];
           raw = size === 16 ? (uns ? raw & 0xffff : sext(raw, 16)) : uns ? raw >>> 0 : raw | 0;
-          W(c, sd, raw / 2 ** fb);
+          W(c, sd, FP.fromFixed(c, raw, fb, FP.FMT16, true));
         }
       };
     }

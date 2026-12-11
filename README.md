@@ -3,18 +3,24 @@
 **Laboratorium wydajności dla mikrokontrolerów ARM Cortex-M.** CortexLab kompiluje Twój kod prawdziwym
 kompilatorem (`arm-none-eabi-gcc` albo clang) w wielu konfiguracjach i dla wielu rdzeni, wykonuje każdy build
 w emulatorze z modelem potoku i zestawia w jednym miejscu czas wykonania, rozmiar, przestoje potoku, koszt
-przerwań i wyniki testów jednostkowych. Do tego zawiera lekcje, opis instrukcji ARM, integrację z CMSIS-DSP
-i autooptymalizator.
+przerwań i wyniki testów jednostkowych. Zakładki Przegląd i Analiza zamieniają te liczby we wnioski: co jest
+wąskim gardłem, ile kosztuje wyrównanie kodu, jak czas zależy od zegara i flasha. Do tego zawiera lekcje, opis
+instrukcji ARM, integrację z CMSIS-DSP i autooptymalizator.
 
 > *English summary:* CortexLab is a local web app for Cortex-M performance work. It builds C code with
 > arm-none-eabi-gcc or clang for many option sets and cores (M0, M0+, M3, M4F, M33, M7, M55 with Helium), runs every
 > build in a Thumb-2/MVE emulator with per-core timing models, and compares cycles, code size, pipeline stalls, interrupt cost and
 > unit-test results. The user interface and documentation are in Polish.
 
-![Porównanie konfiguracji](docs/img/porownanie.png)
+![Przegląd wyników](docs/img/przeglad.png)
 
 ## Najważniejsze możliwości
 
+- **Przegląd i Analiza** (3.0): lista wniosków ze wszystkich buildów (porównania wariantów i opcji kompilatora,
+  soft-float, przestoje, testy, wyjścia, przerwania) i analiza jednego buildu w głąb: przestoje według przyczyny
+  z poradą, rodzaje instrukcji, najdroższe funkcje i pętle, cele skoków pod adresem 4n+2 z kosztem co do cykla,
+  eksperymenty „co jeśli” (zegar 16…170 MHz z wait-states STM32G4, ART, kod w RAM), zmienność czasu i pewność
+  modelu rdzenia.
 - **Porównanie konfiguracji**: `-O0…-Ofast`, `-flto`, soft-float i hard-float, własne flagi; czas × rozmiar
   z frontem Pareto, ranking, rozmiary sekcji i funkcji, przestoje według przyczyny.
 - **Wiele rdzeni naraz**: Cortex-M0, M0+, M3, M4F, M33, M7 i M55 (Helium/MVE, FP16, pętle LE/LETP, np. STM32N6);
@@ -69,9 +75,16 @@ aplikacji, bo strona w przeglądarce nie może wywołać kompilatora.
   kompiluje na PC. Sam emulator jest sprawdzany w repozytorium bit w bit z tym samym kodem skompilowanym na komputer,
   na wszystkich rdzeniach i poziomach optymalizacji (`tests/firmware`).
 - **Cykle pochodzą z modeli.** Dla M0, M0+, M3 i M4 z tabel w dokumentacji technicznej ARM (TRM) i modeli potoku
-  w GCC. Dla M55 z Software Optimization Guide Arm. ARM nie publikuje czasów instrukcji dla M33 (model używa
-  wartości M4) ani pełnych tabel dla M7 (model oparty na niezależnych pomiarach i modelu GCC). Przy każdym parametrze modelu w Ustawieniach widać źródło
-  jego wartości: TRM, publikacja ARM, model GCC, pomiary albo założenie.
+  w GCC; model M4 jest dodatkowo sprawdzony na płytce NUCLEO-G474RE: 91 z 91 przypadków kalibracji, 294 z 349
+  dłuższych ciągów i 171 ze 178 pomiarów przerwań zgodnych co do cykla, wyniki 2622 testów instrukcji (z flagami FPU)
+  bit w bit, funkcje w C z gcc w granicach 1–11 cykli, funkcje CMSIS-DSP na płytce o 1,3–2,7 % wolniejsze
+  (32-bitowe instrukcje pod adresem 4n+2, których model nie liczy; zakładka Analiza podaje górną granicę), szczegóły
+  w [tests/calib/measurements](tests/calib/measurements). Pamięć flash STM32G4 z ART przy 170 MHz ma własny preset
+  dopasowany do pomiarów (funkcje CMSIS-DSP o 2,5–4,1 % wolniejsze niż model). Tam, gdzie płytka i TRM się różnią
+  (np. VSTR i VMOV między rejestrami: 1 cykl zamiast 2), model idzie za płytką. Dla M55 z Software Optimization Guide Arm. ARM nie
+  publikuje czasów instrukcji dla M33 (model używa wartości M4) ani pełnych tabel dla M7 (model oparty na
+  niezależnych pomiarach i modelu GCC). Przy każdym parametrze modelu w Ustawieniach widać źródło jego wartości: TRM,
+  publikacja ARM, model GCC, pomiary albo założenie.
 - Trend i różnice między wariantami są wiarygodne; bezwzględne liczby cykli sprawdzaj na płytce licznikiem
   `DWT->CYCCNT`. Pełna lista źródeł i ograniczeń: [docs/SOURCES.md](docs/SOURCES.md) i
   [docs/timing-model.md](docs/timing-model.md).

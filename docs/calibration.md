@@ -131,7 +131,7 @@ pomiar da się zrobić także bez STM32_Programmer_CLI.
 
 ```sh
 python3 tests/calib/board/build.py --board nucleo-g474re                    # gcc; --toolchain clang: clang
-# -> tests/calib/board/build/gcc/calib_nucleo_g474re.elf, .bin, .hex, .map (flash ok. 100 KB z 512 KB)
+# -> tests/calib/board/build/gcc/calib_nucleo_g474re.elf, .bin, .hex, .map (flash ok. 420 KB z 512 KB, clang 475 KB)
 ```
 
 ### Fazy
@@ -140,18 +140,24 @@ python3 tests/calib/board/build.py --board nucleo-g474re                    # gc
 |---|---|---|---|
 | A | 16 MHz (HSI16), LATENCY 0, ART jak po resecie (I-cache, D-cache, bez prefetchu), kod we flashu; przebiegi zwykły, ACTLR.DISOOFP, ACTLR.DISFOLD | model idealny (`expected.json`: `m4`, `m4:fpOoo=0`, `m4:itFold=0`) | potok rdzenia bez wpływu pamięci, jak program ogólny |
 | B | 16 MHz, LATENCY 0, prefetch, I-cache i D-cache wyłączone | model idealny (= A) | czy przy 0 WS akcelerator cokolwiek zmienia |
-| G | 16 MHz, LATENCY 0: wejście i wyjście z przerwania, tail-chaining, wywłaszczenie, ramka FPU (LSPEN, ASPEN, leniwe odkładanie), SysTick | emulator (model NVIC) | czasy wyjątków (model: 12 / 12 / 6 cykli, +17 za rejestry FPU) |
-| H16 | 12 kerneli (`g474_kernels.c`, -O2, hard-float), 16 MHz, LATENCY 0 | emulator (model idealny), sumy kontrolne wyników | całe funkcje i poprawność obliczeń emulatora |
-| C | 170 MHz (PLL), LATENCY 4, ART włączony (prefetch, I-cache, D-cache) | emulator: flash ws=4 z ART | model akceleratora flash |
-| D | 170 MHz, LATENCY 4, ART wyłączony | emulator: flash ws=4 bez ART | koszt wait-state'ów bez akceleratora |
+| G | 16 MHz, LATENCY 0: wejście i wyjście z przerwania, tail-chaining, wywłaszczenie, ramka FPU (LSPEN, ASPEN, leniwe odkładanie), SysTick, okno po CPSIE i / MSR, powrót przez POP {r4, pc}, wybudzenie z WFI i WFE przez SysTick | emulator (model NVIC) | czasy wyjątków (model M4: wejście 12 od początku CPSIE i, wyjście 10 i tail-chaining 6 od początku BX LR, +17 za rejestry FPU — TRM M4 3.9.2; okno 4 bajtów po CPSIE — AN321 4.7; leniwy zapis 19 — pomiar) |
+| H16 | 14 wywołań kerneli (`g474_kernels.c`, -O2, hard-float), 16 MHz, LATENCY 0 | emulator (model idealny), sumy kontrolne wyników | całe funkcje i poprawność obliczeń emulatora |
+| C | 170 MHz (PLL), LATENCY 4, ART włączony (prefetch, I-cache, D-cache) | emulator: ustawienie „STM32G4” (flash 64-bitowy ws=4, ART) | model akceleratora flash |
+| D | 170 MHz, LATENCY 4, ART wyłączony | emulator: „STM32G4” bez ART | koszt wait-state'ów bez akceleratora |
 | E | 170 MHz, kod przypadków skopiowany do CCM SRAM (magistrale I-Code/D-Code), dane w SRAM1 | model idealny (= A) | 0 WS przy pełnym zegarze |
-| F | 170 MHz, kod przypadków w SRAM1 pod 0x2000_C000 (magistrala S) | tylko raport: różnica względem A | kara za pobieranie instrukcji przez magistralę S (model jej nie ma) |
-| H170 | kernele przy 170 MHz, LATENCY 4, ART | emulator: flash ws=4 z ART | realny kod z wait-state'ami |
+| F | 170 MHz, kod przypadków w SRAM1 pod 0x2000_C000 (magistrala S) | emulator: pobieranie kodu magistralą S („STM32G4”, `sFetch`, `sOff`); raport podaje też różnicę względem A | kara za pobieranie instrukcji przez magistralę S |
+| H170 | kernele przy 170 MHz, LATENCY 4, ART | emulator: „STM32G4” (ws=4, ART) | realny kod z wait-state'ami |
+| X16 | 349 przypadków dodatkowych (`g474_cases.h`), 16 MHz, LATENCY 0, I/D-cache ART | emulator (model idealny z regułą matrycy magistral `swPen` = 1) | to, czego `calib.c` nie mierzy (lista niżej) |
+| XC | te same przypadki przy 170 MHz, LATENCY 4, ART | emulator: „STM32G4” (ws=4, ART) | przypadki dodatkowe z wait-state'ami |
+| XD | te same przypadki przy 170 MHz, LATENCY 4, ART wyłączony | emulator: „STM32G4” bez ART | j.w. bez akceleratora |
+| G170 | pozycje fazy G przy 170 MHz, LATENCY 4, ART | emulator: „STM32G4” (ws=4, ART) | wyjątki przy pełnym zegarze |
+| I | test funkcjonalny: 2622 testy instrukcji (rejestry, APSR, FPSCR) z `g474_func.S` | emulator (ten sam ELF), słowo po słowie | poprawność obliczeń emulatora |
 
-Kolejność: A, B, G, H16, przełączenie na 170 MHz, C, D, E, F, H170. Pomiar trwa poniżej 1 s, wypisanie wyników na
-UART około 6 s (ok. 60 KB przy 115200 bodach). Przerwania są zablokowane (PRIMASK) poza sekwencjami fazy G, a między
-fazami program czeka na koniec nadawania (LPUART1 TC), więc UART nie nadaje w trakcie pomiaru. Każdy przypadek
-i kernel: rozgrzewka i 5 powtórzeń; raport bierze minimum, UART pokazuje medianę.
+Kolejność: A, B, G, H16, X16, przełączenie na 170 MHz, C, D, E, F, H170, XC, XD, G170, I. Pomiar trwa około 0,2 s,
+wypisanie wyników na UART kilkanaście sekund (115200 bodów). Przerwania są zablokowane (PRIMASK) poza sekwencjami
+faz G i G170, a między fazami program czeka na koniec nadawania (LPUART1 TC), więc UART nie nadaje w trakcie pomiaru.
+Każdy przypadek i kernel: rozgrzewka i 5 powtórzeń, w fazach X16, XC, XD i G170 3 powtórzenia (`G4_XREPS`: miejsce
+w RAM); raport bierze minimum, UART pokazuje medianę.
 
 - **Zegar 170 MHz** (RM0440 Rev 9, 6.1.5 „Range 1 normal mode → Range 1 boost mode”): preskaler AHB /2,
   PWR_CR5.R1MODE = 0 (boost, tabela 38), FLASH_ACR.LATENCY = 4 z odczytem kontrolnym (3.3.3, tabela 9: 4 WS do
@@ -165,40 +171,155 @@ i kernel: rozgrzewka i 5 powtórzeń; raport bierze minimum, UART pokazuje media
   pominięta). Faza A zostawia I-cache i D-cache jak po resecie (FLASH_ACR 0x0004_0601: LATENCY 1, ICEN, DCEN), tylko
   z LATENCY 0 (16 MHz w zakresie 1: 0 WS do 30 MHz, tabela 9).
 - **ART G474** (3.3.4): przy DBANK = 1 (stan fabryczny, FLASH_OPTR 0xFFEF_F8AA, 3.4.1) flash czyta 64 bity naraz,
-  I-cache ma 32 linie po 4 × 64 bity, D-cache 8 linii. Model emulatora ma linie 16-bajtowe (64 dla instrukcji, 8 dla
-  danych) — fazy C, D i H170 pokażą, ile to zmienia.
+  I-cache ma 32 linie po 4 × 64 bity, D-cache 8 linii. Emulator liczy fazy przy 170 MHz ustawieniem „STM32G4”
+  (`CL.Timing.MEM_G4`: odczyty 64-bitowe, I-cache 1 KB, D-cache 8 × 32 B, bufor pobrań rdzenia, magistrala S,
+  matryca magistral; [timing-model.md](timing-model.md), sekcja „Pamięć”). Pomiar 2026-12-10: z ART (faza C)
+  wszystkie 91 przypadków zgadza się z modelem; bez ART (faza D) prostszy model linii 128-bitowych trafiał w 21
+  z 91, model „STM32G4” trafia w 84 (raport z 11.12, gcc), kod w SRAM1 (faza F) w 79.
 - **Faza G — metoda.** Przy PRIMASK = 1 wątek ustawia oczekiwanie przerwań 54 i 55 (TIM6_DACUNDER, TIM7_DACUNDER,
   RM0440 14.3, tabela 100; peryferia wyłączone, przerwania wyzwalane tylko zapisem do NVIC_STIR), DSB + ISB,
-  odczytuje CYCCNT i wykonuje CPSIE i: przerwanie wchodzi przed następną instrukcją. Pierwsza instrukcja procedury
-  czyta CYCCNT — adres licznika i tablicy czasów są w r1 i r12, których wejście w wyjątek nie zmienia (zapisuje je
-  tylko na stos). Narzut samego pomiaru odejmują pozycje bazowe: `cpsie_base` (ten sam kod bez przerwania),
-  `ret_base` (zwykłe wywołanie z takim samym końcem jak procedura), `fp_use_nolazy` (ta sama instrukcja FPU bez
-  zaległego zapisu), a dla SysTick LOAD + 1 = 200 taktów. Wartość netto to czas samego mechanizmu wyjątku.
+  odczytuje CYCCNT i wykonuje CPSIE i, a po nim ISB. Przerwanie nie wchodzi od razu: AN321 4.7 („for Cortex-M3 or
+  Cortex-M4, the processor can execute up to TWO additional instructions before entering the interrupt service
+  routine”) pozwala wykonać jeszcze instrukcje po CPSIE; pozycje `cpsie_ret_*` i `msr_ret` mierzą to wprost przez
+  adres powrotu odłożony na stos (ile bajtów kodu za CPSIE i wykonało się przed wejściem). Pierwsza instrukcja
+  procedury czyta CYCCNT — adres licznika i tablicy czasów są w r1 i r12, których wejście w wyjątek nie zmienia
+  (zapisuje je tylko na stos). Narzut samego pomiaru odejmują pozycje bazowe: `cpsie_base` (ten sam kod bez
+  przerwania), `ret_base` i `pop_base` (zwykłe wywołanie z takim samym końcem jak procedura), `fp_use_nolazy` (ta
+  sama instrukcja FPU bez zaległego zapisu), a dla SysTick LOAD + 1 = 200 taktów. Wartość netto nie jest równa
+  liczbom z TRM: pozycja bazowa zawiera instrukcje (BX LR, ISB, odczyt CYCCNT pod 4n+2), które przy wyjątku są
+  częścią jego czasu albo odpadają. Kod każdej sekwencji jest przypięty do adresów (`.p2align`), bo wynik zależy od
+  wyrównania odczytu CYCCNT i adresu powrotu.
 
-  | Pozycja | Co mierzy | Odejmowane | Emulator: surowo / netto |
-  |---|---|---|---|
-  | `cpsie_base` | CPSIE i + odczyt CYCCNT bez przerwania | — | 4 |
-  | `ret_base` | wywołanie, odczyt CYCCNT, BX LR, odczyt w wątku | — | 5 |
-  | `entry` | od CPSIE do pierwszej instrukcji procedury | `cpsie_base` | 16 / 12 |
-  | `exit` | od BX LR procedury do pierwszej instrukcji wątku | `ret_base` | 17 / 12 |
-  | `tail`, `tail_exit` | tail-chaining A → B (równe priorytety), wyjście po nim | `ret_base` | 11 / 6, 17 / 12 |
-  | `preempt`, `preempt_exit` | B (wyższy priorytet) wywłaszcza A po CPSIE w A; powrót do A | `cpsie_base`, `ret_base` | 16 / 12, 17 / 12 |
-  | `fp_entry_lazy`, `fp_exit_lazy` | FPCA = 1, LSPEN = 1: ramka z miejscem na FPU bez zapisu | j.w. | 16 / 12, 17 / 12 |
-  | `fp_lazy_save` | pierwsza instrukcja FPU w procedurze: leniwy zapis S0–S15, FPSCR | `fp_use_nolazy` (3) | 20 / 17 |
-  | `fp_exit_saved` | wyjście z ramki z zapisanymi rejestrami FPU | `ret_base` | 34 / 29 |
-  | `fp_entry_full`, `fp_exit_full` | FPCA = 1, LSPEN = 0: pełny zapis przy wejściu | `cpsie_base`, `ret_base` | 33 / 29, 34 / 29 |
-  | `fp_entry_aspen0` | ASPEN = 0: instrukcja FPU nie ustawia FPCA, więc ramka podstawowa | `cpsie_base` | 33 / 29 (płytka: oczekiwane 12) |
-  | `systick` | od włączenia SysTick (LOAD = 199, zegar procesora) do procedury | LOAD + 1 | 214 / 14 |
+  | Pozycja | Co mierzy | Odejmowane | Emulator: surowo / netto | G474 (2026-12-10) |
+  |---|---|---|---|---|
+  | `cpsie_base` | CPSIE i + ISB + odczyt CYCCNT bez przerwania | — | 8 | 9 |
+  | `ret_base` | wywołanie, odczyt CYCCNT, BX LR, odczyt w wątku | — | 5 | 5 |
+  | `entry` | od CPSIE do pierwszej instrukcji procedury | `cpsie_base` | 15 / 7 | 15 / 6 |
+  | `exit` | od BX LR procedury do pierwszej instrukcji wątku | `ret_base` | 13 / 8 | 13 / 8 |
+  | `tail`, `tail_exit` | tail-chaining A → B (równe priorytety), wyjście po nim | `ret_base` | 9 / 4, 13 / 8 | 9 / 4, 13 / 8 |
+  | `preempt`, `preempt_exit` | B (wyższy priorytet) wywłaszcza A po CPSIE w A; powrót do A | `cpsie_base`, `ret_base` | 15 / 7, 13 / 8 | 15 / 6, 13 / 8 |
+  | `fp_entry_lazy`, `fp_exit_lazy` | FPCA = 1, LSPEN = 1: ramka z miejscem na FPU bez zapisu | j.w. | 15 / 7, 13 / 8 | 15 / 6, 13 / 8 |
+  | `fp_lazy_save` | pierwsza instrukcja FPU w procedurze: leniwy zapis S0–S15, FPSCR | `fp_use_nolazy` (3) | 22 / 19 | 22 / 19 |
+  | `fp_exit_saved` | wyjście z ramki z zapisanymi rejestrami FPU | `ret_base` | 30 / 25 | 30 / 25 |
+  | `fp_entry_full`, `fp_exit_full` | FPCA = 1, LSPEN = 0: pełny zapis przy wejściu | `cpsie_base`, `ret_base` | 32 / 24, 30 / 25 | 32 / 23, 30 / 25 |
+  | `fp_entry_aspen0` | ASPEN = 0: instrukcja FPU nie ustawia FPCA, więc ramka podstawowa | `cpsie_base` | 15 / 7 | 15 / 6 |
+  | `systick` | od włączenia SysTick (LOAD = 199, zegar procesora) do procedury | LOAD + 1 | 214 / 14 | 215 / 15 |
+  | `cpsie_ret_noisb` | bajty kodu od CPSIE i do adresu powrotu, po CPSIE 32-bitowy LDR (2: przerwanie zaraz po CPSIE) | — | 6 | 6 |
+  | `cpsie_ret_isb` | to samo z ISB po CPSIE i (2: przed ISB, 6: po ISB) | — | 6 | 6 |
+  | `cpsie_noisb_base`, `entry_noisb` | narzut bez ISB; od odczytu przed CPSIE do procedury | — | 4, 15 | 4, 15 |
+  | `cpsie_ret_16`, `entry_16` | po CPSIE 16-bitowe ADDS (2: żadna, 4: jedna, 6: dwie); czas do procedury | — | 6, 15 | 6, 15 |
+  | `cpsie_ret_cpsid` | CPSIE i, CPSID i (2: przerwanie przed CPSID) | — | 2 | 2 |
+  | `msr_ret`, `entry_msr` | MSR PRIMASK zamiast CPSIE i (8: po MSR wykonał się LDR); czas do procedury | — | 8, 15 | 8, 15 |
+  | `pop_base`, `exit_pop` | wyjście przez POP {r4, pc} (EXC_RETURN) do instrukcji pod 4n+2 | `pop_base` | 10, 16 / 6 | 10, 16 / 6 |
+  | `exit_al` | wyjście (BX LR) do 32-bitowej instrukcji pod 4n | `ret_base` | 13 / 8 | 13 / 8 |
+  | `pop_base_al`, `exit_pop_al` | wyjście przez POP {r4, pc} do instrukcji pod 4n | `pop_base_al` | 9, 16 / 7 | 9, 16 / 7 |
 
-  `fp_entry_aspen0` pokazuje znane uproszczenie emulatora: instrukcja FPU zawsze ustawia w nim FPCA (FPCCR.ASPEN nie
-  jest modelowany), więc liczy pełną ramkę FPU tam, gdzie rdzeń odkłada ramkę podstawową (PM0214 Rev 10, 4.6.2:
-  ASPEN = 0 wyłącza ustawianie CONTROL.FPCA przez instrukcję FPU).
+  Z pozycji `cpsie_ret_*`, `msr_ret` i `entry_*`: po CPSIE i albo MSR PRIMASK wykonuje się jeszcze to, co mieści się
+  w 4 bajtach (dwie ADDS, LDR.W albo ISB), CPSID i już nie, a procedura startuje 12 cykli po początku CPSIE/MSR.
+  Z `exit*` i `tail`: wątek wraca 10 cykli po starcie BX LR (po POP {r4, pc}: 10 po jego odczytach), tail-chaining
+  trwa 6 cykli od startu BX LR, a wyrównanie adresu powrotu nic nie zmienia. Model NVIC liczy dokładnie tak
+  (parametr `excRetFold`); zostają różnice `cpsie_base` (9 zamiast 8, przy innym ułożeniu kodu płytka dawała 8)
+  i SysTick (+1).
+
+  Przy ASPEN = 0 instrukcja FPU nie ustawia CONTROL.FPCA (PM0214 Rev 10, 4.6.2; Armv7-M ARM `ExecuteFPCheck`),
+  więc rdzeń odkłada ramkę podstawową — emulator liczy to tak samo.
 - **Kernele (H16, H170)**: `dot_q15_c`, `fir_f32_c` (16 współczynników, 128 próbek), `biquad_f32_c` (DF2T, 2 sekcje),
   `matmul_f32_c` (12 × 12), `crc32_bitwise` (256 B), `fib_rec` (rekurencja, n = 15), `copy_xor` (512 słów),
   `insertion_sort` (64 liczby), z CMSIS-DSP: `arm_dot_prod_q15` (256), `arm_fir_f32`, `arm_cfft_f32` (64 punkty),
-  `arm_biquad_cascade_df1_f32`. Dane wejściowe z generatora LCG o stałym ziarnie, przed każdym powtórzeniem od nowa;
+  `arm_biquad_cascade_df1_f32`, a także `arm_fir_f32` z 8 i 24 współczynnikami (`cmsis_fir_f32_t8`, `_t24`: ta sama
+  funkcja, 1 i 3 obiegi pętli wewnętrznej na 8 próbek zamiast 2, więc różnice między nimi oddzielają koszt pętli
+  wewnętrznej od zewnętrznej). Dane wejściowe z generatora LCG o stałym ziarnie, przed każdym powtórzeniem od nowa;
   wynik to cykle jednego wywołania i suma kontrolna FNV-1a wyjścia. Emulator wykonuje ten sam ELF, więc suma inna
   niż w emulatorze oznacza błąd funkcjonalny emulatora, a nie modelu czasu.
+- **Program zbudowany clangiem** (`--toolchain clang`, pomiar 2026-12-11, starm-clang z CubeCLT 1.21). Fazy z kodem
+  w asemblerze (A, B, C, E, X16, I) dają to samo co z gcc. Sumy kontrolne wszystkich 14 kerneli zgadzają się
+  z emulatorem przy obu kompilatorach (clang liczy FP w innej kolejności, więc sumy są inne niż z gcc). Czasy kerneli
+  przy 16 MHz, płytka − model (ostatnie przebiegi nocy, 00:13 i 00:14, z modelem po zmianach tej nocy):
+
+  | Kernel | gcc | clang |
+  |---|---|---|
+  | `dot_q15_c`, `crc32_bitwise`, `fib_rec`, `copy_xor`, `insertion_sort`, `cmsis_dot_prod_q15` | 0…+2 | 0…+4 |
+  | `fir_f32_c` | +2 | +641 (2,9 %) |
+  | `biquad_f32_c` | +11 | +260 (5,3 %) |
+  | `matmul_f32_c` | +1 | +508 (2,7 %) |
+  | `cmsis_fir_f32` (8, 16, 24 współczynniki) | +213 w każdym | +357, +564, +774 (6,4–7,4 %) |
+  | `cmsis_cfft_f32_64` | +55 | +275 (6,8 %) |
+  | `cmsis_biquad_df1_f32` | +131 | +18 |
+
+  Różnice z clangiem pochodzą z 32-bitowych instrukcji pod 4n+2 (clang na M4 nie łączy VMUL i VADD w VFMA i częściej
+  kładzie instrukcje FPU pod 4n+2): pętle odtworzone jako przypadki `cl_*` i `lp_*` dają na płytce +1 na obieg
+  w matmul (432 obiegi) i +4 w biquad (64 obiegi, czyli 256 z 260), a w fir pętla wewnętrzna (wszystko pod 4n)
+  zgadza się z modelem. W `cmsis_fir_f32` z clangiem nadwyżka rośnie o ok. 13 cykli na obieg pętli wewnętrznej, a w
+  `cmsis_biquad_df1_f32` clang ułożył pętlę pod 4n i nadwyżki prawie nie ma. Szczegóły i dlaczego model tego jeszcze
+  nie liczy: [timing-model.md](timing-model.md), „Niepewności”. Przy 170 MHz w każdym kernelu z clangiem najdłuższe
+  z pięciu powtórzeń trwa o 5–7 cykli dłużej niż najkrótsze (raport: „niestabilne”; liczy się minimum), z gcc tak
+  jest tylko w 2–4 kernelach, zależnie od przebiegu.
+- **Faza G, pozycje dopisane po pierwszym pomiarze** (`G4_IRQ_ITEMS` w `board.py`): `win_udiv_*`, `win_ldm_*`,
+  `win_vdiv_*` (UDIV, LDM z 7 rejestrami albo VDIV tuż po CPSIE i: czy instrukcja wykonała się przed wejściem i czas
+  do procedury), `svc_entry`, `svc_exit`, `pendsv_*` (PendSV przez zapis ICSR bez ISB), `entry_sp4`, `exit_sp4`
+  (ramka z wyrównaniem do 8 bajtów), `wfi_pend`, `wfi_systick`, `st_udiv_N`, `st_ldm_N`, `st_vdiv_N` (SysTick
+  przychodzi w kolejnych cyklach ciągu UDIV, LDM albo VDIV: opóźnienie wejścia; od 2026-12-11 przy LDM w jednym
+  słowie dwie wartości: `st_ldm_N.st` to opóźnienie, `st_ldm_N.end` czas całego ciągu, który pokazuje, czy przerwany
+  LDM wykonuje się od nowa, czy jest dokańczany — jest dokańczany), `la_01`–`la_40` (przerwanie A
+  oczekuje, SysTick o wyższym priorytecie przychodzi 2–41 taktów po starcie: późne zgłoszenie, drugie odłożenie
+  ramki, zgłoszenie w czasie procedury A i tuż przed jej powrotem; w jednym słowie czasy do procedury SysTick i do
+  procedury A), `a_body` i `systick_body` (sam kod procedur A i SysTick, kontrola modelu instrukcji w tych
+  ścieżkach). Pomiar 2026-12-10: 158 ze 162 pozycji zgodnych; różnice ±1 przy `exit`, `win_udiv_entry`, `st_udiv_0`,
+  `st_vdiv_13` zależą od ułożenia kodu. Faza G170 to samo przy 170 MHz z ART: 127 ze 162. Pomiar 2026-12-11
+  (178 pozycji, razem z uśpieniem opisanym niżej i rozbiciem `st_ldm_N` na dwie wartości; gcc, 00:14): G 171 ze 178
+  (różnice ±1 przy `exit`, `win_udiv_entry`, `st_udiv_0`, `st_vdiv_13`, `a_body` zależne od ułożenia kodu oraz
+  `st_ldm_5.end`, `st_ldm_6.end`), G170 133 (z prostszym modelem linii 128-bitowych 139; różnica: pozycje bazowe
+  zależne od I-cache ART, [timing-model.md](timing-model.md), sekcja „Pamięć”).
+- **Faza G, uśpienie** (pozycje `wfi_sl_cyc`, `wfi_sl_val`, `wfi_dbg_val`, `wfi_dbg_cyc`, `wfe_sl_val`, `busy_val`,
+  `busy_cyc`; funkcja `g4_sleep_seq` w `g474.c`). Wątek uruchamia SysTick (LOAD = 199, zegar procesora) i od razu
+  zasypia: WFI albo WFE (przed startem SEV i WFE kasują flagę zdarzenia, więc WFE po starcie naprawdę usypia).
+  Procedura SysTick zapisuje czas i ustawia flagę, wątek po obudzeniu czeka na nią (z limitem). Pozycje `busy_*` to
+  samo bez uśpienia. Są dwie podstawy czasu: CYCCNT (`*_cyc`: od odczytu przed startem SysTick do pierwszej
+  instrukcji procedury) i SYST_CVR (`*_val`: procedura czyta VAL zamiast CYCCNT, wynik to LOAD − VAL, czyli cykle od
+  przeładowania licznika do odczytu w procedurze). VAL jest potrzebny, bo CYCCNT mógłby stać, gdy rdzeń śpi.
+  DBGMCU_CR.DBG_SLEEP (RM0440 47.6.2) program ustawia na czas pomiaru na 0 (`wfi_sl_*`, `wfe_sl_val`: zegar rdzenia
+  we śnie staje) albo 1 (`wfi_dbg_*`: zegar biegnie dla debuggera), a potem przywraca. STM32_Programmer_CLI po
+  połączeniu zostawia DBGMCU_CR = 0x6, czyli DBG_SLEEP = 0. Wynik 2026-12-11 przy 16 i 170 MHz: we wszystkich
+  trybach VAL daje 12, tak samo jak wątek, który nie śpi. CYCCNT liczy też we śnie (215 jak `systick`; przy 170 MHz
+  215–217 zależnie od ułożenia kodu). Wybudzenie nie kosztuje więc żadnego cyklu ponad zwykłe wejście w przerwanie.
+  Emulator liczy tak samo (test w `tests/js/emulator.test.js`).
+- **Przypadki dodatkowe (X16, XC, XD)** są w `tests/calib/board/g474_cases.h` i trafiają tylko do programu
+  NUCLEO-G474RE (`build.py` kompiluje `calib.c` drugi raz z `-DCAL_LIST_FILE="g474_cases.h"`, limit `CALIB_MAX` 384).
+  Mierzą to samo co `calib.c` (16 kopii, cykle na kopię), a model to emulator uruchomiony na tym samym ELF-ie
+  (`board_emu.js`; mapuje też SRAM2 pod 0x2001_4000, której ELF nie zajmuje). Grupy: (a)–(h) instrukcje, których
+  `calib.c` nie ma (LDRD/STRD, LDM/STM, PUSH/POP, TBB/TBH, niewyrównane zapisy, literały i stałe we flashu
+  `calib_xconst`, dane w CCM SRAM pod 0x1000_7F00, LDREX/STREX, bariery, MRS/MSR, VMRS/VMSR, DSP, odmiany VFMA,
+  konwersje, VLDM/VSTM, VDIV/VSQRT/VMUL/VADD/VFMA dla liczb subnormalnych, zera, NaN i nieskończoności),
+  (i) i (m) odczyty i zapisy na przemian w różnych pamięciach (flash, CCM, SRAM1, SRAM2, PPB: NVIC_IPR24, wartość
+  zapisywana z powrotem), (j) LDR → CBZ/CBNZ, (k) zapisy i odczyty PPB, (l), (n), (p) fragmenty pętli
+  `matmul_f32_c`, `crc32_bitwise`, `arm_fir_f32` i `arm_biquad_cascade_df1_f32`, (o) skoki do 32-bitowych odczytów
+  pod 4n+2 i 4n, także za VSTMIA, (q) VSTR tuż przed skokiem i jeden obieg pętli wewnętrznej `arm_fir_f32`,
+  (r) jeden obieg pętli zewnętrznej `arm_fir_f32` (8 współczynników) z wyrównaniami jak w bibliotece i obieg
+  biquada ze skokiem do celu pod 4n, (s) te same krótkie ciągi 32-bitowych instrukcji pod 4n (`a_*`) i 4n+2 (`u_*`).
+  Noc 10/11.12: (t) przykłady z TRM M4 3.3.3 w tej samej postaci, osobno (`*_st`, `*_mov`: na końcu STR albo MOV, po
+  których nic się nie nakłada) i w ciągu kopii, (u) pętle wewnętrzne kerneli C skompilowanych clangiem (`cl_*`: ciąg
+  kopii, `lp_*`: ta sama pętla ze skokiem wstecz), (v) pojedyncze 32-bitowe odczyty i zapisy z NOP-ami (`al_*`),
+  (w) i (x) długość ciągu: 3, 4, 5, 6 i 8 odczytów LDR.W, zapisów STR.W, VMUL i ADD.W pod 4n i 4n+2, odczyty
+  przeplatane z ADD.W. Przypadki, które zgadzały się z modelem i nic już nie rozstrzygają (pary VMUL/VADD `p_*`,
+  10 z 14 `al_*`), po pomiarze usunięto dla miejsca w RAM; ich wyniki są w raportach z tej nocy.
+  Rodzaj `BLKF` (tylko z FPU) to `BLK`, w którym ciało może używać też s16, a adres bufora i licznika wczytuje
+  MOVW/MOVT (przy tak długim ciele pula literałów byłaby za daleko); kod ogólnych ELF-ów się nie zmienia. Program
+  NUCLEO-G474RE zajmuje 48 928 z 49 152 B RAM razem ze stosem 2 KB (w emulatorze cały program schodzi najwyżej
+  792 B w dół), więc zostaje ok. 220 B: każdy przypadek X to 36 B, każda pozycja G 32 B. Następne przypadki wymagają
+  usunięcia starych, mniej powtórzeń albo większego obszaru RAM w `link_g474.ld`. Blok wyników ma ponad 32 KB,
+  a STM32_Programmer_CLI czyta (`-r32`) najwyżej 32 KB naraz, więc `board.py` czyta go w częściach. Wyniki
+  2026-12-10: X16 261 z 307, XC 239, XD 40; 2026-12-11 (gcc, 00:14): X16 294 z 349, XC 293, XD 240 (także po zmianach
+  modelu pamięci i flasha tej nocy; różnice opisuje [timing-model.md](timing-model.md), „Niepewności”).
+- **Test funkcjonalny (faza I)**: `tests/calib/board/gen_func.py` generuje `g474_func.S` i `g474_func.json`:
+  funkcję `g4_func_run`, która dla każdego testu wczytuje wejścia z tablicy we flashu, ustawia APSR albo FPSCR,
+  wykonuje badaną instrukcję i zapisuje wyniki, APSR i FPSCR. Płytka i emulator wykonują ten sam ELF, a
+  `tests/calib/func_compare.py` porównuje oba zrzuty słowo po słowie, z podziałem na wynik, pola APSR i pola FPSCR.
+  Każda różnica jest błędem, wykluczeń nie ma (metadane w wersji 2; wersja 1 miała pola „known” dla trybów
+  zaokrąglania, FZ, DN i flag wyjątków FPSCR, których emulator wtedy nie liczył). Pomiar 2026-12-10 (22:01):
+  emulator 2.4 zgadzał się w 2252 z 2622 testów, 370 różniło się tylko tymi polami (flagi wyjątków 299, zaokrąglanie
+  75, FZ 16, DN 13). Emulator 3.0 zgadza się z tym samym zrzutem płytki we wszystkich 2622 testach. Płytka
+  potwierdziła też, że VCVT ze stałym przecinkiem → float zaokrągla zawsze do najbliższej (FixedToFP z
+  round_to_nearest w pseudokodzie VCVT), a VCVT z liczby całkowitej według FPSCR.RMode.
 - **Na innym układzie** (DEV_ID ≠ 0x469, RM0440 47.6.1) program nie dotyka zegara ani peryferiów i wykonuje zwykły
   pomiar `board.c` (blok wersji 1, jak `calib_m4.elf`), o ile układ ma M4 z FPU i co najmniej 48 KB RAM.
 
@@ -247,7 +368,7 @@ ELF: inny wynik oznacza, że na płytce jest inny build niż ELF, z którego emu
 
 ### Trzy sposoby uruchomienia
 
-Każdy z nich **zastępuje program na płytce** (flash od 0x0800_0000, ok. 100 KB; option bytes bez zmian). Po pomiarze
+Każdy z nich **zastępuje program na płytce** (flash od 0x0800_0000, ok. 420 KB, z clangiem 475 KB; option bytes bez zmian). Po pomiarze
 wgraj swój program z powrotem.
 
 **a) `python3 tests/calib/board.py`** (STM32CubeCLT albo STM32CubeProgrammer, Python 3.10+). Skrypt rozpoznaje
@@ -280,8 +401,8 @@ po zmianie modelu.
 
 **Symulacja bez płytki:** `python3 tests/calib/board.py --simulate --board nucleo-g474re` wykonuje cały program
 w emulatorze (`board_emu.js` z modelem peryferiów, które program używa: DBGMCU_IDCODE, RCC, PWR, FLASH_ACR, GPIO,
-LPUART1) w pięciu przebiegach z parametrami modelu faz (model idealny; `fpOoo = 0`; `itFold = 0`; flash ws=4 z ART;
-ws=4 bez ART), skleja fazy w jeden blok i robi pełny raport; tekst UART tego przebiegu przechodzi przez parser logu.
+LPUART1) w sześciu przebiegach z parametrami modelu faz (model idealny z `swPen = 1`; `fpOoo = 0`; `itFold = 0`;
+„STM32G4” z ART; „STM32G4” bez ART; „STM32G4” z kodem w SRAM1 dla fazy F), skleja fazy w jeden blok i robi pełny raport; tekst UART tego przebiegu przechodzi przez parser logu.
 
 ### Źródła (adresy, bity, sekwencje)
 
@@ -314,6 +435,7 @@ ws=4 bez ART), skleja fazy w jeden blok i robi pełny raport; tekst UART tego pr
 | `tests/calib/board/board.c` | program płytkowy: tablica wektorów, Reset_Handler, skrzynka, przebiegi ACTLR, blok wyników, HardFault |
 | `tests/calib/board/link.ld`, `build.py` | skrypt linkera (flash 0x0800_0000, RAM 0x2000_0000) i build ELF-ów dla każdej klasy rdzenia |
 | `tests/calib/board/g474.c`, `g474_kernels.c`, `g474.h`, `link_g474.ld` | program NUCLEO-G474RE (fazy A–H, UART, blok wersji 2), kernele, skrypt linkera z kopiami kodu w CCM i SRAM (`build.py --board nucleo-g474re`) |
+| `tests/calib/board/g474_cases.h`, `gen_func.py`, `g474_func.S`, `g474_func.json`, `tests/calib/func_compare.py` | przypadki dodatkowe faz X16, XC, XD; generator, kod i metadane testu funkcjonalnego (faza I) i jego porównanie |
 | `tests/calib/board.py` | host: rozpoznanie układu, wgranie, odczyt, porównanie, raport (tylko biblioteka standardowa Pythona) |
 | `tests/calib/board_emu.js` | program płytkowy w emulatorze CortexLab (`board.py --simulate`, testy); dla NUCLEO-G474RE z modelem używanych peryferiów i przebiegami z parametrami faz |
 | `tests/calib/run.py`, `check.js` | build `calib_main.c` dla M0, M0+, M3, M4, M33, M7 (GCC albo clang) i uruchomienie w emulatorze |
@@ -352,15 +474,17 @@ i `calib_run()` pochodzą z tego samego `calib.c` co w emulatorze (`board.c` go 
 
   | Wariant | Rdzeń, FPU | Flash (GCC / clang) | RAM ze stosem | Przykładowe układy |
   |---|---|---|---|---|
-  | `m0` | Cortex-M0 | 4,6 / 5,3 KB z 16 KB | 1,5 KB z 2 KB | STM32F0 |
-  | `m0p` | Cortex-M0+ | 4,6 / 5,3 KB z 16 KB | 1,5 KB z 2 KB | STM32G0, C0, L0, U0 |
-  | `m3` | Cortex-M3 | 7,3 / 8,3 KB z 16 KB | 3 KB z 4 KB | STM32F1, F2, L1 |
-  | `m4` | Cortex-M4, FPv4-SP | 27,9 / 29,0 KB z 32 KB | 6,6 KB z 12 KB | STM32F3, F4, G4, L4, WB |
-  | `m4nofp` | Cortex-M4 bez FPU | 7,6 / 8,9 KB z 32 KB | 3,1 KB z 12 KB | STM32WL |
-  | `m33` | Cortex-M33, FPv5-SP, DSP | 27,9 / 29,0 KB z 64 KB | 6,6 KB z 16 KB | STM32L5, U5, H5, WBA |
-  | `m7` | Cortex-M7, FPv5-SP | 27,8 / 29,4 KB z 64 KB | 3,4 KB z 16 KB | STM32F7, H7 |
+  | `m0` | Cortex-M0 | 4,9 / 5,7 KB z 16 KB | 1,5 KB z 2 KB | STM32F0 |
+  | `m0p` | Cortex-M0+ | 4,9 / 5,7 KB z 16 KB | 1,5 KB z 2 KB | STM32G0, C0, L0, U0 |
+  | `m3` | Cortex-M3 | 8,7 / 9,8 KB z 16 KB | 3,3 KB z 4 KB | STM32F1, F2, L1 |
+  | `m4` | Cortex-M4, FPv4-SP | 30,8 / 31,9 KB z 32 KB | 7,2 KB z 12 KB | STM32F3, F4, G4, L4, WB |
+  | `m4nofp` | Cortex-M4 bez FPU | 9,0 / 10,2 KB z 32 KB | 3,4 KB z 12 KB | STM32WL |
+  | `m33` | Cortex-M33, FPv5-SP, DSP | 30,9 / 32,0 KB z 64 KB | 7,2 KB z 16 KB | STM32L5, U5, H5, WBA |
+  | `m7` | Cortex-M7, FPv5-SP | 30,7 / 32,4 KB z 64 KB | 3,6 KB z 16 KB | STM32F7, H7 |
 
   STM32F334x4 i inne M4 z 16 KB flasha się nie zmieszczą (przypadki FPU zajmują większość programu).
+  Wariant `m4` z clangiem wypełnia 32 KB prawie w całości (zapas ok. 50 B): nowe przypadki FPU zmieszczą się dopiero
+  po zwiększeniu limitu w `build.py` (np. 64 KB, wtedy bez STM32F301K6/G431K6). Linker zgłosi przepełnienie.
 - **Przebiegi:** zwykły, potem z bitami ACTLR: DISOOFP (bit 9, M4 z FPU i M33) wyłącza kończenie instrukcji FPU poza
   kolejnością (w modelu `fpOoo = 0`), DISFOLD (bit 2, M3, M4, M33) wyłącza na M3/M4 składanie IT, a na M33 dual
   issue (TRM M33 r0p4, B2.2); model nie ma dual issue, więc ten przebieg porównuje się z wariantem `itFold = 0`.
@@ -465,7 +589,9 @@ zgodzi, i opisz pomiar (układ, zegar, wait-state'y, kompilator) w [SOURCES.md](
 Grupy: a = VFMA/VMLA, b = instrukcje całkowite i odczyty w czasie VFMA/VDIV, c = zależności i przesłania FPU,
 d = odczyty/zapisy FPU, e = M33 dual issue, f = rdzeń całkowity i skoki. „–” = przypadek nie istnieje na tym rdzeniu.
 Wartości „przed zmianą” to model sprzed przeglądu potoku (P = 2 dla każdego skoku); „DISOOFP” to M4/M33
-z `fpOoo = 0`. Przebieg DISFOLD różni się od zwykłego tylko w `it_fold` (2 → 3).
+z `fpOoo = 0`. Przebieg DISFOLD różni się od zwykłego tylko w `it_fold` (2 → 3). Kolumna M4 zgadza się we wszystkich
+wierszach z pomiarem na NUCLEO-G474RE (faza A, 2026-12-10; „G474: …” podaje wynik płytki tam, gdzie rozstrzygał
+pytanie), także w przebiegach DISOOFP i DISFOLD.
 
 | przypadek | gr. | kod jednej kopii | M0 | M0+ | M3 | M4 | M33 | M7 | źródło / pytanie |
 |---|---|---|---|---|---|---|---|---|---|
@@ -479,7 +605,7 @@ z `fpOoo = 0`. Przebieg DISFOLD różni się od zwykłego tylko w `it_fold` (2 �
 | `b_fwd` | f | B do następnej instrukcji | 3 | 2 | 2 | 2 | 2 | 1 | 1+P; P = 1 (M3/M4/M33), M0 3, M0+ 2; przed zmianą M4: 3 |
 | `bl_bxlr` | f | BL + BX LR | 7 | 5 | 4 | 4 | 4 | 3 | BL 1+P, BX LR 1+P (P = 1); przed zmianą M4: 6 |
 | `blx_bxlr` | f | BLX Rm + BX LR | 6 | 4 | 5 | 5 | 5 | 3 | BLX Rm: P = 2 (skok z ALU), BX LR: P = 1; przed zmianą M4: 6 |
-| `bl_pushpop` | f | BL + PUSH {r4,lr} + POP {r4,pc} | 13 | 11 | 11 | 11 | 11 | 4 | POP z PC: 1+N+3 (założenie: jak LDR PC) |
+| `bl_pushpop` | f | BL + PUSH {r4,lr} + POP {r4,pc} | 13 | 11 | 11 | 11 | 11 | 4 | POP z PC: 1+N+3 jak LDR PC (G474: 11) |
 | `loop_subs_bne` | f | pętla SUBS + BNE (na obrót) | 4 | 3 | 3 | 3 | 3 | 2 | modm: 3 na M4 (ICode) i M33, 4 z SRAM przez magistralę System; przed zmianą M4: 4 |
 | `ldr_ldr_dep` | f | LDR → LDR [adres z pierwszego] | 4 | 4 | 3 | 3 | 3 | 4 | adres z wyniku LDR: model bez kary (`ldAguPenalty` = 0, M7: 1); z karą 4 |
 | `ldr_alu_ldr` | f | LDR + ADDS + LDR (niezależne) | 5 | 5 | 4 | 4 | 4 | 2 | czy ADDS między odczytami rozdziela potokowanie LDR (`ldPipelined`) |
@@ -490,20 +616,27 @@ z `fpOoo = 0`. Przebieg DISFOLD różni się od zwykłego tylko w `it_fold` (2 �
 | `dual_ldr_ldr` | e | LDR + LDR (niezależne) | 4 | 4 | 2 | 2 | 2 | 2 | M3/M4: potokowane (1 + 1); M33: czy jeszcze szybciej? |
 | `dual_add_str` | e | ADDS + STR | 3 | 3 | 2 | 2 | 2 | 1 | M33 dual issue: 1? |
 | `dual_mov_b` | e | MOVS + B do następnej | 4 | 3 | 3 | 3 | 3 | 1 | M33: MOV razem ze skokiem? |
+| `str_ldr` | f | STR + LDR | 4 | 4 | 2 | 2 | 2 | 2 | STR po LDR poprzedniej kopii 0, LDR po STR 2 (G474: 2) |
+| `ldr_str_alu` | f | LDR + STR + ADDS | 5 | 5 | 3 | 3 | 3 | 3 | STR po LDR 0, ADDS 1 (G474: 3) |
 | `add32` | f | ADD.W | – | – | 1 | 1 | 1 | 1 | 32-bit: 1 na cykl przy 0 WS |
 | `b_al32` | f | NOP + B.N → ADD.W pod 4n | – | – | 4 | 4 | 4 | 2 | cel wyrównany; przed zmianą M4: 5 |
-| `b_unal32` | f | (NOP) + B.N → ADD.W pod 4n+2 | – | – | 5 | 5 | 5 | 2 | cel 32-bit pod 4n+2: +1 (założenie z opisu TRM) |
+| `b_unal32` | f | (NOP) + B.N → ADD.W pod 4n+2 | – | – | 5 | 5 | 5 | 2 | cel 32-bit pod 4n+2: +1 (G474: 5) |
 | `mla` | f | MLA (łańcuch przez akumulator) | – | – | 2 | 1 | 1 | 1 | M3 2, M4/M33 1 |
 | `umull` | f | UMULL (małe argumenty) | – | – | 3 | 1 | 1 | 1 | M3 3–5 (wcześniejsze zakończenie), M4 1 |
-| `udiv_small` | f | UDIV 1000/7 | – | – | 4 | 4 | 4 | 7 | TRM 2–12; model 2 + ⌈b/4⌉ |
-| `udiv_big` | f | UDIV 0xFFFFFFFF/3 | – | – | 10 | 10 | 10 | 19 | j.w. |
+| `udiv_small` | f | UDIV 1000/7 | – | – | 4 | 6 | 6 | 7 | TRM 2–12; M4: 4 + ⌈q/4⌉, q = bity ilorazu (G474: 6); M3: 2 + ⌈b/4⌉ |
+| `udiv_big` | f | UDIV 0xFFFFFFFF/3 | – | – | 10 | 12 | 12 | 19 | j.w. (G474: 12) |
 | `lsl_use` | f | LSLS + ADDS z wynikiem | – | – | 2 | 2 | 2 | 1 | bez przestoju |
 | `ldr_unal` | f | LDR.W niewyrównany + ADDS | – | – | 5 | 5 | 5 | 3 | TRM: +1/+2 za niewyrównanie |
-| `ldr_str` | f | LDR + STR wczytanej wartości | – | – | 3 | 3 | 3 | 3 | TRM M4 3.3.3: 3 cykle |
+| `ldr_str` | f | LDR + STR wczytanej wartości | – | – | 2 | 2 | 2 | 3 | STR po LDR o cykl tańszy (TRM 3.3.2/3.3.3; G474: 2); przykład w TRM: 3 |
 | `it_fold` | f | CMP + IT + ADDEQ | – | – | 2 | 2 | 2 | 1 | IT po 16-bit: 0 cykli (folding) |
 | `loop_al32` | f | pętla SUBS.W + BNE, cel pod 4n | – | – | 3 | 3 | 3 | 2 | jak `loop_subs_bne`, instrukcja 32-bit na celu skoku |
 | `loop_unal32` | f | pętla SUBS.W + BNE, cel pod 4n+2 | – | – | 4 | 4 | 4 | 2 | cel 32-bit pod 4n+2 w pętli: `alignP` = 1 (+1) |
 | `dual_add_w` | e | ADDS + ADD.W (niezależne) | – | – | 2 | 2 | 2 | 1 | para 16 + 32 bit: M33 dual issue? |
+| `udiv_b4` | f | UDIV 0x100/0x10 (iloraz 5 bitów) | – | – | 3 | 6 | 6 | 6 | M4: 4 + ⌈5/4⌉ (G474: 6); M3: 2 + ⌈4/4⌉ |
+| `udiv_lt` | f | UDIV 7/1000 (iloraz 0) | – | – | 2 | 3 | 3 | 3 | M4: 3 (G474); TRM M3: minimum 2 |
+| `udiv_zero` | f | UDIV 1000/0 | – | – | 2 | 2 | 2 | 3 | minimum 2 (TRM; G474: 2) |
+| `sdiv_neg` | f | SDIV −1000/7 | – | – | 4 | 6 | 6 | 7 | ze znakiem jak z modułów (G474: 6) |
+| `ldrh_wb2` | f | 2× LDRH z zapisem bazy | – | – | 4 | 2 | 2 | 2 | M4 nakłada (G474: 2, pętla `dot_q15_c`); M3: „not normally pipelined” (TRM DDI0337I) |
 | `smlad` | f | SMLAD (łańcuch) | – | – | – | 1 | 1 | 1 | TRM: 1 |
 | `smlal` | f | SMLAL (łańcuch) | – | – | – | 1 | 1 | 1 | TRM: 1 |
 | `vfma_acc` | a | VFMA, łańcuch przez akumulator | – | – | – | 3 | 3 | 3 | TRM 3, uwaga 3; GCC: łańcuch 3 |
@@ -518,7 +651,7 @@ z `fpOoo = 0`. Przebieg DISFOLD różni się od zwykłego tylko w `it_fold` (2 �
 | `vfma_ldr_alu` | b | VFMA + LDR + ADDS | – | – | – | 4 | 4 | 3 | LDR 2 + ADDS 1: jeden cykl ponad cień; DISOOFP: 6 |
 | `vfma_mul_alu` | b | VFMA + MULS + ADDS | – | – | – | 3 | 3 | 3 | MUL w cieniu; DISOOFP: 5 |
 | `vfma_vldr` | b | VFMA + VLDR | – | – | – | 5 | 5 | 3 | VLDR czeka na FPU (GCC), potem 2 |
-| `vfma_vstr` | b | VFMA + VSTR | – | – | – | 4 | 4 | 3 | VSTR czeka; 1 (GCC) czy 2 (TRM)? |
+| `vfma_vstr` | b | VFMA + VSTR | – | – | – | 4 | 4 | 3 | VSTR czeka na FPU, potem 1 (G474: 4) |
 | `vfma_vadd` | b | VFMA + VADD (niezależny) | – | – | – | 4 | 4 | 3 | VADD czeka na FPU |
 | `vdiv_8alu` | b | VDIV + 8× ADDS | – | – | – | 14 | 14 | 16 | TRM uwaga 1: całkowite w cieniu VDIV; DISOOFP: 22 |
 | `vdiv_vadd` | b | VDIV + VADD | – | – | – | 15 | 15 | 17 | VADD czeka 14 |
@@ -528,14 +661,14 @@ z `fpOoo = 0`. Przebieg DISFOLD różni się od zwykłego tylko w `it_fold` (2 �
 | `vmul_dep` | c | VMUL łańcuch | – | – | – | 2 | 2 | 3 | j.w. |
 | `vadd_vstr` | c | VADD → VSTR wyniku | – | – | – | 3 | 3 | 3 | VADD 1 + 1 + VSTR 1 |
 | `vldr_vadd` | c | VLDR → VADD | – | – | – | 3 | 3 | 2 | VLDR 2, wynik od razu |
-| `vmov_rs_use` | c | VMOV r0, s8 → ADDS | – | – | – | 3 | 3 | 1 | VMOV 2 (TRM) |
-| `vmov_sr_use` | c | VMOV s0, r1 → VADD | – | – | – | 3 | 3 | 2 | VMOV 2 |
-| `vmov_rs_x2` | c | 2× VMOV r, s | – | – | – | 4 | 4 | 1 | 2 + 2 |
-| `vcmp_vmrs` | c | VCMP + VMRS APSR | – | – | – | 2 | 2 | 4 | 1 + 1; czy VMRS czeka na flagi? |
-| `vcvt_use` | c | VCVT → VMOV wyniku | – | – | – | 4 | 4 | 3 | VCVT 1 + 1 (uwaga 2) + VMOV 2 |
+| `vmov_rs_use` | c | VMOV r0, s8 → ADDS | – | – | – | 2 | 2 | 1 | VMOV 1 (G474: 2; tabela TRM: VMOV 2) |
+| `vmov_sr_use` | c | VMOV s0, r1 → VADD | – | – | – | 2 | 2 | 2 | VMOV 1 (G474: 2) |
+| `vmov_rs_x2` | c | 2× VMOV r, s | – | – | – | 2 | 2 | 1 | 1 + 1 (G474: 2; TRM: 2 + 2) |
+| `vcmp_vmrs` | c | VCMP + VMRS APSR | – | – | – | 2 | 2 | 4 | 1 + 1, VMRS nie czeka na flagi (G474: 2) |
+| `vcvt_use` | c | VCVT → VMOV wyniku | – | – | – | 3 | 3 | 3 | VCVT 1 + 1 (uwaga 2) + VMOV 1 (G474: 3) |
 | `vcvt_x4` | c | 4× VCVT niezależne | – | – | – | 4 | 4 | 4 | 1 każdy |
 | `vldr_x4` | d | 4× VLDR | – | – | – | 4 | 4 | 4 | nakładają się jak LDR (GCC, pomiary RWT) |
-| `vstr_x4` | d | 4× VSTR | – | – | – | 4 | 4 | 4 | GCC 1 każdy; TRM 2 każdy |
+| `vstr_x4` | d | 4× VSTR | – | – | – | 4 | 4 | 4 | GCC 1 każdy; TRM 2 każdy (G474: 4) |
 | `ldr_vldr` | d | LDR + VLDR | – | – | – | 2 | 2 | 2 | nakładają się |
 | `vldm4` | d | VLDM {s0-s3} | – | – | – | 5 | 5 | 4 | TRM: 1+N |
 | `vpush_vpop4` | d | VPUSH + VPOP {s0-s3} | – | – | – | 10 | 10 | 9 | TRM: 1+N każde |
@@ -550,8 +683,14 @@ z `fpOoo = 0`. Przebieg DISFOLD różni się od zwykłego tylko w `it_fold` (2 �
 | `vadd_2alu_vstr` | c | VADD + 2× ADDS + VSTR wyniku | – | – | – | 4 | 4 | 3 | VSTR bez czekania; `fpStCycles` = 2: 5 |
 | `vcmp_vmrs_use` | c | VCMP + VMRS APSR + ADCS (użycie C) | – | – | – | 3 | 3 | 4 | flagi od razu po VMRS; `fpCmpLat` = 2: 4 |
 | `vcmp_alu_vmrs` | c | VCMP + ADDS + VMRS APSR | – | – | – | 3 | 3 | 4 | VMRS jedną instrukcję dalej |
+| `vmov_rrd` | c | VMOV r0, r1, d4 → ADDS | – | – | – | 3 | 3 | 3 | para rejestrów 2 (TRM; G474: 3 z ADDS) |
+| `vmov32_rd` | c | VMOV.32 r0, d4[1] → ADDS | – | – | – | 2 | 2 | 1 | połówka D 1 (TRM; G474: 2 z ADDS) |
+| `vstr_vldr` | d | VSTR + VLDR | – | – | – | 2 | 2 | 2 | VSTR po VLDR poprzedniej kopii 0, VLDR 2 (G474: 2) |
 
 ## Co mają rozstrzygnąć pomiary
+
+Pomiar na NUCLEO-G474RE (2026-12-10) potwierdził kolumnę „Model (M4)” w pierwszych dziewięciu wierszach (wiersze
+o M33 i M3 wymagają innych płytek).
 
 | Pytanie | Przypadki | Model (M4) | Alternatywa |
 |---|---|---|---|
@@ -565,4 +704,5 @@ z `fpOoo = 0`. Przebieg DISFOLD różni się od zwykłego tylko w `it_fold` (2 �
 | BL/BX LR i BLX Rm | `bl_bxlr`, `blx_bxlr`, `b_fwd`, `loop_subs_bne` | 4, 5, 2, 3 | stary model (P = 2): 6, 6, 3, 4 |
 | LDR po LDR | `ldr_ldr_dep`, `ldr_alu_ldr`, `dual_ldr_ldr`, `ldr_x4` | 3, 4, 2, 4 | adres z wyniku LDR z karą (`ldAguPenalty = 1`): `ldr_ldr_dep` 4 |
 | M33: które pary idą razem (dual issue)? | `alu_pair`, `dual_add_ldr`, `dual_ldr_add`, `dual_ldr_ldr`, `dual_add_str`, `dual_mov_b`, `dual_add_w` | 2, 3, 3, 2, 2, 3, 2 | para w 1 cyklu: o 1 mniej; `dual_add_dep` (zależne) zawsze 2; przebieg DISFOLD wyłącza dual issue i pokazuje różnicę wprost |
-| Dzielenie i długie mnożenie na M3 | `udiv_small`, `udiv_big`, `umull` | 4, 10, 3 | Arm podaje tylko zakresy |
+| Dzielenie i długie mnożenie na M3 | `udiv_small`, `udiv_big`, `udiv_b4`, `udiv_lt`, `udiv_zero`, `sdiv_neg`, `umull` | 4, 10, 3, 2, 2, 4, 3 (M3) | Arm podaje tylko zakresy; M4 zmierzony: 6, 12, 6, 3, 2, 6, 1 |
+| STR po LDR i odczyty z zapisem bazy na M3 | `ldr_str`, `str_ldr`, `ldr_str_alu`, `ldrh_wb2` | 2, 2, 3, 4 (M3) | M4 zmierzony: 2, 2, 3, 2; TRM M3 DDI0337I: odczyt z zapisem bazy się nie nakłada |

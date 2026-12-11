@@ -13,6 +13,14 @@
  *   E    170 MHz, kod przypadków z CCM SRAM (0x1000 0000: magistrale I-Code/D-Code), dane w SRAM1 (ma wyjść jak A)
  *   F    170 MHz, kod przypadków z SRAM1 (0x2000 C000: magistrala S): kara pobierania instrukcji przez magistralę S
  *   H170 170 MHz (jak C): kernele jak w H16
+ *   X16  16 MHz (jak A, jeden przebieg): dodatkowe przypadki g474_cases.h (kod tylko we flashu)
+ *   XC   170 MHz, LATENCY 4, ART: te same dodatkowe przypadki
+ *   XD   170 MHz, LATENCY 4, ART wyłączony: te same dodatkowe przypadki
+ *   G170 170 MHz, LATENCY 4, ART: sekwencje fazy G (wektor i kod procedur we flashu z wait-state'ami)
+ *   I    170 MHz: wyniki instrukcji (g474_func.S) do porównania z emulatorem słowo po słowie; zapis do SRAM1
+ *        od 0x2000 C000 (po fazie F kopia kodu z tego obszaru nie jest już potrzebna)
+ * Fazy X16 trzeba wykonać przed przełączeniem na 170 MHz, więc kolejność w tablicy g4_plan to: A, B, G, H16, X16, C, D,
+ * E, F, H170, XC, XD, G170, I.
  * Wyniki: blok calib_result (RAM 0x2000 0040; wersja 2 = nagłówek wersji 1 + rozszerzenie g4_ext_t + opisy faz
  * g4_phase_t + dane) do odczytu przez SWD, a po pomiarze podsumowanie i zrzut bloku na wirtualnym porcie COM
  * ST-LINK (LPUART1, 115200 8N1): linie „CLCB2 …” z CRC32, które board.py --uart-log dekoduje z zapisanego logu.
@@ -35,19 +43,28 @@
  */
 #include <stdint.h>
 #include "g474.h"
+#include "g474_cases.h" /* G474_CASES(X): tylko liczba dodatkowych przypadków (G4_NXCASES) */
 
 #define CB_G474 1 /* board.c bez własnego Reset_Handler i tablicy wektorów */
 #define G4_VERSION 2u
 #define G4_BOARD 0x34373447u /* "G474" */
 #define G4_DEV_ID 0x469u     /* [RM] 47.6.1: DEV_ID kategorii 3 (STM32G471/473/474/483/484) */
-#define G4_NPHASES 9u
-#define G4_NIRQ 17u
+#define G4_NPHASES 14u
+#define G4_NIRQ 129u /* pozycje fazy G: g4_irq_names */
+#define G4_X_ONE(n, k, p, b) +1u
+#define G4_NXCASES (0u G474_CASES(G4_X_ONE))
+#define G4_XREPS 3u        /* powtórzenia faz X16, XC, XD, G170 (mniej niż CB_NREPS: miejsce w RAM) */
+#define G4_FUNC_OUT 0x2000C000u /* faza I: wyniki instrukcji (do 8192 słów, obszar kopii kodu fazy F) */
+#define G4_FUNC_MAX 8192u
 #define G4_EXT_WORDS 32u
 #define G4_PH_WORDS 16u
 #define G4_NONE 0xFFFFFFFFu /* wartość nieznana (zdarzenie nie nastąpiło) */
 /* dane: A = 3 przebiegi, B–F po 1 przebiegu (× CB_NREPS × CAL_NCASES); G: CB_NREPS × G4_NIRQ; H16, H170: kernel ×
- * (CB_NREPS cykli + suma kontrolna). Makra rozwijane w board.c, gdzie CAL_NCASES i CB_HDR_WORDS są już znane. */
-#define G4_DATA_WORDS (8u * CB_NREPS * CAL_NCASES + CB_NREPS * G4_NIRQ + 2u * G4_NKERN * (CB_NREPS + 1u))
+ * (CB_NREPS cykli + suma kontrolna); X16, XC, XD: G4_XREPS × G4_NXCASES; G170: G4_XREPS × G4_NIRQ; I: poza blokiem
+ * (G4_FUNC_OUT). Makra rozwijane w board.c, gdzie CAL_NCASES i CB_HDR_WORDS są już znane. */
+#define G4_DATA_WORDS                                                                                              \
+  (8u * CB_NREPS * CAL_NCASES + CB_NREPS * G4_NIRQ + 2u * G4_NKERN * (CB_NREPS + 1u) + 3u * G4_XREPS * G4_NXCASES + \
+   G4_XREPS * G4_NIRQ)
 #define CB_RESULT_WORDS (CB_HDR_WORDS + G4_EXT_WORDS + G4_NPHASES * G4_PH_WORDS + G4_DATA_WORDS)
 static void g4_error_hook(uint32_t code);
 #define CB_ERROR_HOOK(code) g4_error_hook(code)
@@ -137,7 +154,7 @@ typedef struct {
   uint32_t pwr_cr5, uart_brr, uart_kclk, fpccr_reset;                 /* 240 */
   uint32_t kern_names_addr, kern_names_size, irq_names_addr, irq_names_size; /* 256 */
   uint32_t nkern, nirq, ccm_code, sram_code;                          /* 272 */
-  uint32_t systick_load, uart_status, reserved[2];                    /* 288 */
+  uint32_t systick_load, uart_status, xnames_addr, xnames_size;       /* 288: nazwy dodatkowych przypadków */
 } g4_ext_t;
 /* opis fazy; board.py: G4_PHASE_FIELDS */
 typedef struct {
@@ -145,7 +162,7 @@ typedef struct {
   uint32_t acr, code, npasses, nreps;   /* code: adres mierzonego kodu (calib_leaf kopii, kernel 0, handler) */
   uint32_t nitems, offset, words, cycles; /* offset: słowa od początku bloku; cycles: CYCCNT całej fazy */
   uint32_t actlr[3];
-  uint32_t aux;                         /* G: SysTick LOAD */
+  uint32_t aux;                         /* G, G170: SysTick LOAD; I: liczba testów (g474_func.S) */
 } g4_phase_t;
 _Static_assert(sizeof(g4_ext_t) == G4_EXT_WORDS * 4, "rozszerzenie: 128 bajtów");
 _Static_assert(sizeof(g4_phase_t) == G4_PH_WORDS * 4, "opis fazy: 64 bajty");
@@ -156,6 +173,8 @@ _Static_assert(sizeof(g4_phase_t) == G4_PH_WORDS * 4, "opis fazy: 64 bajty");
 #define G4_K_CALIB 1u
 #define G4_K_IRQ 2u
 #define G4_K_KERN 3u
+#define G4_K_CALIBX 4u /* dodatkowe przypadki (g474_cases.h, calib_run_x) */
+#define G4_K_FUNC 5u   /* wyniki instrukcji (g474_func.S); dane pod adresem code, words słów */
 /* stan fazy */
 #define G4_S_NONE 0u   /* jeszcze nie wykonana */
 #define G4_S_OK 1u
@@ -175,39 +194,69 @@ _Static_assert(sizeof(g4_phase_t) == G4_PH_WORDS * 4, "opis fazy: 64 bajty");
 #define MB_F_PHASES (1u << 4)
 #define MB_F_NOUART (1u << 5)
 
-enum { PH_A, PH_B, PH_G, PH_H16, PH_C, PH_D, PH_E, PH_F, PH_H170 };
+enum { PH_A, PH_B, PH_G, PH_H16, PH_X16, PH_C, PH_D, PH_E, PH_F, PH_H170, PH_XC, PH_XD, PH_G170, PH_I };
 #define G4_ALL ((1u << G4_NPHASES) - 1u)
 #define G4_CODE_FLASH 0u
 #define G4_CODE_CCM 1u
 #define G4_CODE_SRAM 2u
 typedef struct {
   char id[5];
-  uint8_t kind, fast, code, passes;
+  uint8_t kind, fast, code, passes, reps;
   uint32_t art;
 } g4_plan_t;
 static const g4_plan_t g4_plan[G4_NPHASES] = {
-    {"A", G4_K_CALIB, 0, G4_CODE_FLASH, CB_NPASS, ACR_ICEN | ACR_DCEN}, /* ART jak po resecie (bez PRFTEN) */
-    {"B", G4_K_CALIB, 0, G4_CODE_FLASH, 1, 0},
-    {"G", G4_K_IRQ, 0, G4_CODE_FLASH, 1, ACR_ICEN | ACR_DCEN},
-    {"H16", G4_K_KERN, 0, G4_CODE_FLASH, 1, ACR_ICEN | ACR_DCEN},
-    {"C", G4_K_CALIB, 1, G4_CODE_FLASH, 1, ACR_ART},
-    {"D", G4_K_CALIB, 1, G4_CODE_FLASH, 1, 0},
-    {"E", G4_K_CALIB, 1, G4_CODE_CCM, 1, ACR_ART},
-    {"F", G4_K_CALIB, 1, G4_CODE_SRAM, 1, ACR_ART},
-    {"H170", G4_K_KERN, 1, G4_CODE_FLASH, 1, ACR_ART},
+    {"A", G4_K_CALIB, 0, G4_CODE_FLASH, CB_NPASS, CB_NREPS, ACR_ICEN | ACR_DCEN}, /* ART jak po resecie (bez PRFTEN) */
+    {"B", G4_K_CALIB, 0, G4_CODE_FLASH, 1, CB_NREPS, 0},
+    {"G", G4_K_IRQ, 0, G4_CODE_FLASH, 1, CB_NREPS, ACR_ICEN | ACR_DCEN},
+    {"H16", G4_K_KERN, 0, G4_CODE_FLASH, 1, CB_NREPS, ACR_ICEN | ACR_DCEN},
+    {"X16", G4_K_CALIBX, 0, G4_CODE_FLASH, 1, G4_XREPS, ACR_ICEN | ACR_DCEN},
+    {"C", G4_K_CALIB, 1, G4_CODE_FLASH, 1, CB_NREPS, ACR_ART},
+    {"D", G4_K_CALIB, 1, G4_CODE_FLASH, 1, CB_NREPS, 0},
+    {"E", G4_K_CALIB, 1, G4_CODE_CCM, 1, CB_NREPS, ACR_ART},
+    {"F", G4_K_CALIB, 1, G4_CODE_SRAM, 1, CB_NREPS, ACR_ART},
+    {"H170", G4_K_KERN, 1, G4_CODE_FLASH, 1, CB_NREPS, ACR_ART},
+    {"XC", G4_K_CALIBX, 1, G4_CODE_FLASH, 1, G4_XREPS, ACR_ART},
+    {"XD", G4_K_CALIBX, 1, G4_CODE_FLASH, 1, G4_XREPS, 0},
+    {"G170", G4_K_IRQ, 1, G4_CODE_FLASH, 1, G4_XREPS, ACR_ART},
+    {"I", G4_K_FUNC, 1, G4_CODE_FLASH, 1, 1, ACR_ART},
 };
 
 /* kopie kodu przypadków (calib.c skompilowany z -Dcalib_run=calib_run_ccm itd.; link_g474.ld) */
-extern int calib_run_ccm(void), calib_run_sram(void);
-extern volatile uint32_t calib_cycles_ccm[], calib_cycles_sram[];
-extern void calib_leaf_ccm(void), calib_leaf_sram(void);
+extern int calib_run_ccm(void), calib_run_sram(void), calib_run_x(void);
+extern volatile uint32_t calib_cycles_ccm[], calib_cycles_sram[], calib_cycles_x[];
+extern void calib_leaf_ccm(void), calib_leaf_sram(void), calib_leaf_x(void);
+extern const uint32_t calib_ncases_x, calib_name_blob_size_x;
+extern const char calib_name_blob_x[];
+/* faza I: g474_func.S (generator gen_func.py); słaba zastępcza wersja, gdy programu testów nie ma w budowaniu */
+__attribute__((weak)) uint32_t g4_func_run(uint32_t *out, uint32_t *scratch)
+{
+  (void)out;
+  (void)scratch;
+  return 0;
+}
+static uint32_t g4_func_scratch[64] __attribute__((aligned(8)));
 extern uint32_t _siccm, _sccm, _eccm, _sisram, _ssram, _esram, __hash_start, __hash_end;
 
 /* nazwy pozycji fazy G i odjęty narzut (indeks pozycji bazowej; 0xFE: SysTick LOAD + 1; 0xFF: bez) */
 __attribute__((used)) const char g4_irq_names[] =
     "cpsie_base\0ret_base\0entry\0exit\0tail\0tail_exit\0preempt\0preempt_exit\0fp_entry_lazy\0fp_exit_lazy\0"
-    "fp_lazy_save\0fp_use_nolazy\0fp_exit_saved\0fp_entry_full\0fp_exit_full\0fp_entry_aspen0\0systick\0";
-static const uint8_t g4_irq_base[G4_NIRQ] = {0xFF, 0xFF, 0, 1, 1, 1, 0, 1, 0, 1, 11, 0xFF, 1, 0, 1, 0, 0xFE};
+    "fp_lazy_save\0fp_use_nolazy\0fp_exit_saved\0fp_entry_full\0fp_exit_full\0fp_entry_aspen0\0systick\0"
+    "cpsie_ret_noisb\0cpsie_ret_isb\0cpsie_noisb_base\0entry_noisb\0cpsie_ret_16\0entry_16\0cpsie_ret_cpsid\0"
+    "msr_ret\0entry_msr\0pop_base\0exit_pop\0exit_al\0exit_pop_al\0pop_base_al\0win_udiv_ret\0win_udiv_entry\0"
+    "win_ldm_ret\0win_ldm_entry\0win_vdiv_ret\0win_vdiv_entry\0svc_entry\0svc_exit\0pendsv_entry\0pendsv_ret\0"
+    "entry_sp4\0exit_sp4\0wfi_pend\0wfi_systick\0st_udiv_0\0st_udiv_1\0st_udiv_2\0st_udiv_3\0st_udiv_4\0"
+    "st_udiv_5\0st_udiv_6\0st_udiv_7\0st_udiv_8\0st_udiv_9\0st_udiv_10\0st_udiv_11\0st_ldm_0\0st_ldm_1\0"
+    "st_ldm_2\0st_ldm_3\0st_ldm_4\0st_ldm_5\0st_ldm_6\0st_ldm_7\0st_ldm_8\0st_vdiv_0\0st_vdiv_1\0st_vdiv_2\0"
+    "st_vdiv_3\0st_vdiv_4\0st_vdiv_5\0st_vdiv_6\0st_vdiv_7\0st_vdiv_8\0st_vdiv_9\0st_vdiv_10\0st_vdiv_11\0"
+    "st_vdiv_12\0st_vdiv_13\0la_01\0la_02\0la_03\0la_04\0la_05\0la_06\0la_07\0la_08\0la_09\0la_10\0la_11\0"
+    "la_12\0la_13\0la_14\0la_15\0la_16\0la_17\0la_18\0la_19\0la_20\0la_21\0la_22\0la_23\0la_24\0la_25\0la_26\0"
+    "la_27\0la_28\0la_29\0la_30\0la_31\0la_32\0la_33\0la_34\0la_35\0la_36\0la_37\0la_38\0la_39\0la_40\0a_body\0"
+    "systick_body\0wfi_sl_cyc\0wfi_sl_val\0wfi_dbg_val\0busy_val\0wfe_sl_val\0busy_cyc\0wfi_dbg_cyc\0";
+static const uint8_t g4_irq_base[G4_NIRQ] = {0xFF, 0xFF, 0,    1,    1,    1,    0,    1,    0,    1,
+                                             11,   0xFF, 1,    0,    1,    0,    0xFE, 0xFF, 0xFF, 0xFF,
+                                             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 26,   1,    30,
+                                             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                             0xFF, 0,    1,    0xFF, 0xFE, [45 ... G4_NIRQ - 1] = 0xFF};
 #define G4_ST_LOAD 199u /* SysTick: przerwanie LOAD + 1 = 200 cykli po włączeniu */
 
 /* ------------------------------------------------------------------ stan programu */
@@ -537,6 +586,8 @@ static uint32_t g4_clock_170(void)
 #define S_TB1 9  /* procedura B: pierwsza instrukcja */
 #define S_TB2 10 /* procedura B: przed BX LR */
 #define S_FLAG 11
+#define S_RETPC 12 /* procedura A: adres powrotu z ramki wyjątku (pierwsza niewykonana instrukcja wątku) */
+#define S_TS 14    /* SysTick w trybie S_MODE ≠ 0 (g4_la_seq): pierwsza instrukcja procedury */
 /* tryb (r0 sekwencji, S_MODE dla procedur) */
 #define M_PENDA 1u    /* wątek ustawia oczekiwanie przerwania A (NVIC_STIR) przy PRIMASK = 1 */
 #define M_PENDB 2u    /* … i przerwania B */
@@ -545,6 +596,23 @@ static uint32_t g4_clock_170(void)
 #define M_RETBASE 16u /* bez przerwań: zwykłe wywołanie i powrót (narzut pomiaru wyjścia) */
 #define H_FPUSE 32u   /* procedura A używa FPU */
 #define H_PREEMPT 64u /* procedura A ustawia oczekiwanie B (wyższy priorytet) i włącza przerwania */
+#define M_NOISB 128u  /* wątek bez ISB po CPSIE i: rdzeń może wykonać jeszcze 1–2 instrukcje (AN321 4.7) */
+#define M_ADDS16 256u /* … po CPSIE i cztery 16-bitowe ADDS (ile z nich wykona się przed wejściem) */
+#define M_CPSID 512u  /* … po CPSIE i od razu CPSID i (AN321 4.7: przerwanie wchodzi między nimi) */
+#define M_MSR 1024u   /* … przerwania włącza MSR PRIMASK zamiast CPSIE i */
+#define H_POPRET 2048u /* procedura A kończy się POP {r4, pc} zamiast BX LR */
+#define M_POPBASE 4096u /* bez przerwań: wywołanie funkcji z PUSH {r4, lr} … POP {r4, pc} (narzut exit_pop) */
+#define M_ALIGN 8192u /* powrót (z przerwania albo z g4_pop_base) do 32-bitowego LDR pod adresem 4n, nie 4n+2 */
+
+/* zwykła funkcja: to samo co koniec procedury A w trybie H_POPRET (odczyt t2, POP {r4, pc}), bez wyjątku */
+__attribute__((naked, noinline, used)) void g4_pop_base(void)
+{
+  __asm volatile(".syntax unified\n\t"
+                 "push {r4, lr}\n\t"
+                 "ldr.w r0, [r1]\n\t"
+                 "str r0, [r12, #8]\n\t"
+                 "pop {r4, pc}\n");
+}
 
 /* zwykła funkcja: to samo co koniec procedury A (odczyt t2, BX LR), bez wyjątku */
 __attribute__((naked, noinline, used)) void g4_ret_base(void)
@@ -597,15 +665,110 @@ __attribute__((naked, noinline, used)) void g4_irq_seq(__attribute__((unused)) u
                  "isb\n\t"
                  "tst r0, #16\n\t"        /* M_RETBASE */
                  "bne 5f\n\t"
+                 "tst r0, #4096\n\t"      /* M_POPBASE */
+                 "bne 7f\n\t"
+                 "tst r0, #256\n\t"       /* M_ADDS16 */
+                 "bne 8f\n\t"
+                 "tst r0, #512\n\t"       /* M_CPSID */
+                 "bne 9f\n\t"
+                 "tst r0, #1024\n\t"      /* M_MSR */
+                 "bne 10f\n\t"
+                 "tst r0, #8192\n\t"      /* M_ALIGN */
+                 "bne 11f\n\t"
+                 "tst r0, #128\n\t"       /* M_NOISB */
+                 "bne 6f\n\t"
+                 ".p2align 2\n\t"         /* stałe położenie: CPSIE pod 4n, adres powrotu (t3) pod 4n+2 */
                  "ldr.w r0, [r1]\n\t"     /* t0 */
                  "str r0, [r12, #0]\n\t"
+                 ".global g4_cpsie_isb\n"
+                 "g4_cpsie_isb:\n\t"
                  "cpsie i\n\t"
+                 "isb\n\t"                /* [AN321] 4.7: przerwanie wchodzi przed następną instrukcją */
                  "ldr.w r0, [r1]\n\t"     /* t3 */
                  "str r0, [r12, #12]\n\t"
                  "cpsid i\n\t"
                  "pop {r4, pc}\n"
+                 "6:\n\t"
+                 ".p2align 2\n\t"
+                 "nop\n\t"                /* CPSIE pod 4n+2 */
+                 "ldr.w r0, [r1]\n\t"     /* t0 */
+                 "str r0, [r12, #0]\n\t"
+                 ".global g4_cpsie_noisb\n"
+                 "g4_cpsie_noisb:\n\t"
+                 "cpsie i\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t3 (może wykonać się jeszcze przed wejściem w przerwanie) */
+                 "str r0, [r12, #12]\n\t"
+                 "cpsid i\n\t"
+                 "pop {r4, pc}\n"
                  "5:\n\t"
-                 "bl g4_ret_base\n\t"
+                 ".p2align 2\n\t"
+                 "bl g4_ret_base\n\t"     /* powrót do LDR pod 4n */
+                 "ldr.w r0, [r1]\n\t"     /* t3 */
+                 "str r0, [r12, #12]\n\t"
+                 "pop {r4, pc}\n"
+                 "7:\n\t"
+                 "tst r0, #8192\n\t"      /* M_ALIGN */
+                 "bne 12f\n\t"
+                 ".p2align 2\n\t"
+                 "nop\n\t"
+                 "bl g4_pop_base\n\t"     /* powrót do LDR pod 4n+2 */
+                 "ldr.w r0, [r1]\n\t"     /* t3 */
+                 "str r0, [r12, #12]\n\t"
+                 "pop {r4, pc}\n"
+                 "8:\n\t"
+                 ".p2align 2\n\t"         /* CPSIE pod 4n */
+                 "ldr.w r0, [r1]\n\t"     /* t0 */
+                 "str r0, [r12, #0]\n\t"
+                 ".global g4_cpsie_16\n"
+                 "g4_cpsie_16:\n\t"
+                 "cpsie i\n\t"
+                 "adds r3, #1\n\t"        /* 16-bitowe: ile wykona się przed wejściem w przerwanie */
+                 "adds r3, #1\n\t"
+                 "adds r3, #1\n\t"
+                 "adds r3, #1\n\t"
+                 "ldr.w r0, [r1]\n\t"
+                 "str r0, [r12, #12]\n\t"
+                 "cpsid i\n\t"
+                 "pop {r4, pc}\n"
+                 "9:\n\t"
+                 ".p2align 2\n\t"
+                 "nop\n\t"                /* CPSIE pod 4n+2 */
+                 "ldr.w r0, [r1]\n\t"     /* t0 */
+                 "str r0, [r12, #0]\n\t"
+                 ".global g4_cpsie_cpsid\n"
+                 "g4_cpsie_cpsid:\n\t"
+                 "cpsie i\n\t"
+                 "cpsid i\n\t"            /* AN321 4.7, rys. 18: przerwanie wchodzi między CPSIE i a CPSID i */
+                 "ldr.w r0, [r1]\n\t"
+                 "str r0, [r12, #12]\n\t"
+                 "pop {r4, pc}\n"
+                 "10:\n\t"
+                 "movs r3, #0\n\t"
+                 ".p2align 2\n\t"
+                 "nop\n\t"                /* MSR pod 4n+2 */
+                 "ldr.w r0, [r1]\n\t"     /* t0 */
+                 "str r0, [r12, #0]\n\t"
+                 ".global g4_msr_noisb\n"
+                 "g4_msr_noisb:\n\t"
+                 "msr primask, r3\n\t"    /* to samo co CPSIE i ([AN321] 4.7: „the same requirement applies” do MSR) */
+                 "ldr.w r0, [r1]\n\t"
+                 "str r0, [r12, #12]\n\t"
+                 "cpsid i\n\t"
+                 "pop {r4, pc}\n"
+                 "11:\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t0 */
+                 "str r0, [r12, #0]\n\t"
+                 "nop\n\t"                /* CPSIE pod 4n+2, ISB pod 4n+4: adres powrotu (t3) pod 4n */
+                 "cpsie i\n\t"
+                 "isb\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t3 */
+                 "str r0, [r12, #12]\n\t"
+                 "cpsid i\n\t"
+                 "pop {r4, pc}\n"
+                 "12:\n\t"
+                 ".p2align 2\n\t"
+                 "bl g4_pop_base\n\t"     /* BL pod 4n: powrót do LDR pod 4n */
                  "ldr.w r0, [r1]\n\t"     /* t3 */
                  "str r0, [r12, #12]\n\t"
                  "pop {r4, pc}\n");
@@ -617,6 +780,8 @@ __attribute__((naked, noinline, used)) void g4_irq_a(void)
   __asm volatile(".syntax unified\n\t"
                  "ldr.w r0, [r1]\n\t"     /* t1 */
                  "str r0, [r12, #4]\n\t"
+                 "ldr r3, [sp, #24]\n\t"  /* PC z ramki wyjątku (MSP; ramka FPU ma go w tym samym miejscu) */
+                 "str r3, [r12, #48]\n\t" /* S_RETPC */
                  "ldr r0, [r12, #32]\n\t" /* tryb */
                  "tst r0, #32\n\t"        /* H_FPUSE */
                  "beq 1f\n\t"
@@ -638,12 +803,21 @@ __attribute__((naked, noinline, used)) void g4_irq_a(void)
                  "ldr.w r0, [r1]\n\t"     /* tp0 */
                  "str r0, [r12, #24]\n\t"
                  "cpsie i\n\t"            /* B (wyższy priorytet) wywłaszcza tutaj */
+                 "isb\n\t"
                  "ldr.w r0, [r1]\n\t"     /* tp3 */
                  "str r0, [r12, #28]\n"
                  "2:\n\t"
+                 "ldr r3, [r12, #32]\n\t" /* tryb (r0 zmienił odczyt tp3) */
+                 "tst r3, #2048\n\t"      /* H_POPRET */
+                 "bne 3f\n\t"
                  "ldr.w r0, [r1]\n\t"     /* t2 */
                  "str r0, [r12, #8]\n\t"
-                 "bx lr\n");
+                 "bx lr\n"
+                 "3:\n\t"
+                 "push {r4, lr}\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t2 */
+                 "str r0, [r12, #8]\n\t"
+                 "pop {r4, pc}\n");          /* powrót z wyjątku przez POP: EXC_RETURN z LR */
 }
 
 /* procedura przerwania B (IRQ 55) */
@@ -695,16 +869,457 @@ __attribute__((naked, noinline, used)) void g4_systick_seq(__attribute__((unused
                  "pop {r4, pc}\n");
 }
 
+/* Procedura SysTick. Tryb (S_MODE) 0: t1 w S_T1, stop, flaga, t2 w S_T2. Inny tryb (g4_la_seq): czas tylko pierwszego wejścia
+ * w S_TS, stop, skasowanie oczekującego SysTick (ICSR.PENDSTCLR, [PM] 4.4.3), flaga. */
 __attribute__((naked, noinline, used)) void g4_systick(void)
 {
   __asm volatile(".syntax unified\n\t"
                  "ldr.w r0, [r1]\n\t"     /* t1 */
+                 "ldr r3, [r12, #32]\n\t" /* S_MODE */
+                 "cbnz r3, 1f\n\t"
                  "str r0, [r12, #4]\n\t"
                  "movs r0, #0\n\t"
                  "str r0, [r2]\n\t"       /* r2 = SYST_CSR (z wątku): stop */
                  "movs r0, #1\n\t"
                  "str r0, [r12, #44]\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t2 */
+                 "str r0, [r12, #8]\n\t"
+                 "bx lr\n"
+                 "1:\n\t"
+                 "ldr r3, [r12, #56]\n\t" /* S_TS */
+                 "cbnz r3, 2f\n\t"
+                 "str r0, [r12, #56]\n"
+                 "2:\n\t"
+                 "movs r0, #0\n\t"
+                 "str r0, [r2]\n\t"
+                 "movw r3, #0xED04\n\t"
+                 "movt r3, #0xE000\n\t"
+                 "mov.w r0, #0x02000000\n\t" /* ICSR.PENDSTCLR */
+                 "str r0, [r3]\n\t"
+                 "movs r0, #1\n\t"
+                 "str r0, [r12, #44]\n\t"
                  "bx lr\n");
+}
+
+/* SVCall i PendSV (priorytet 0 po resecie): t1, adres powrotu z ramki, t2 przed BX LR */
+__attribute__((naked, noinline, used)) void g4_sys_h(void)
+{
+  __asm volatile(".syntax unified\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t1 */
+                 "str r0, [r12, #4]\n\t"
+                 "ldr r3, [sp, #24]\n\t"
+                 "str r3, [r12, #48]\n\t" /* S_RETPC */
+                 "ldr.w r0, [r1]\n\t"     /* t2 */
+                 "str r0, [r12, #8]\n\t"
+                 "bx lr\n");
+}
+
+/* Okno po CPSIE i z długą instrukcją (r0: 0 UDIV 0xFFFFFFFF / 3, 1 LDM 7 rejestrów, 2 VDIV), r1 = g4_slots.
+ * Przerwanie A oczekuje; CPSIE pod 4n+2, instrukcja w oknie pod 4n (jak cpsie_ret_noisb). S_RETPC − etykieta: 2 =
+ * instrukcja porzucona albo niezaczęta przed wejściem, 6 = wykonana przed wejściem. */
+__attribute__((naked, noinline, used)) void g4_win_seq(__attribute__((unused)) uint32_t kind, __attribute__((unused)) volatile uint32_t *slots)
+{
+  __asm volatile(".syntax unified\n\t"
+                 "push {r3-r11, lr}\n\t"
+                 "mov r12, r1\n\t"
+                 "movs r3, #0\n\t"
+                 "str r3, [r12, #32]\n\t" /* S_MODE = 0: procedura A bez dodatków */
+                 "movw r1, #0x1004\n\t"
+                 "movt r1, #0xE000\n\t"
+                 "mvn r4, #0\n\t"
+                 "movs r5, #3\n\t"
+                 "mov r6, r12\n\t"
+                 "cmp r0, #2\n\t"
+                 "beq 1f\n\t"
+                 "mrs r2, control\n\t"
+                 "bic r2, r2, #4\n\t"     /* CONTROL.FPCA = 0 */
+                 "msr control, r2\n\t"
+                 "isb\n\t"
+                 "b 2f\n"
+                 "1:\n\t"
+                 "vmov.f32 s0, #1.0\n\t"  /* FPCA = 1 */
+                 "vmov.f32 s1, #3.0\n"
+                 "2:\n\t"
+                 "cpsid i\n\t"
+                 "movw r2, #0xEF00\n\t"
+                 "movt r2, #0xE000\n\t"
+                 "movs r3, #54\n\t"
+                 "str r3, [r2]\n\t"
+                 "dsb\n\t"
+                 "isb\n\t"
+                 "cmp r0, #1\n\t"
+                 "beq 4f\n\t"
+                 "cmp r0, #2\n\t"
+                 "beq 5f\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t0 */
+                 "str r0, [r12, #0]\n\t"
+                 ".global g4_win_udiv\n"
+                 "g4_win_udiv:\n\t"
+                 "cpsie i\n\t"
+                 "udiv r7, r4, r5\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t3 */
+                 "str r0, [r12, #12]\n\t"
+                 "cpsid i\n\t"
+                 "pop {r3-r11, pc}\n"
+                 "4:\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r0, [r1]\n\t"
+                 "str r0, [r12, #0]\n\t"
+                 ".global g4_win_ldm\n"
+                 "g4_win_ldm:\n\t"
+                 "cpsie i\n\t"
+                 "ldmia.w r6, {r4, r5, r7, r8, r9, r10, r11}\n\t"
+                 "ldr.w r0, [r1]\n\t"
+                 "str r0, [r12, #12]\n\t"
+                 "cpsid i\n\t"
+                 "pop {r3-r11, pc}\n"
+                 "5:\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r0, [r1]\n\t"
+                 "str r0, [r12, #0]\n\t"
+                 ".global g4_win_vdiv\n"
+                 "g4_win_vdiv:\n\t"
+                 "cpsie i\n\t"
+                 "vdiv.f32 s2, s1, s0\n\t"
+                 "ldr.w r0, [r1]\n\t"
+                 "str r0, [r12, #12]\n\t"
+                 "cpsid i\n\t"
+                 "pop {r3-r11, pc}\n");
+}
+
+/* SVC (r0 = 0) albo PendSV (r0 = 1: zapis ICSR.PENDSVSET, bez ISB), r1 = g4_slots; przerwania włączone, nic nie
+ * oczekuje. t0 tuż przed SVC / zapisem ICSR, t3 pierwsza instrukcja po powrocie. */
+__attribute__((naked, noinline, used)) void g4_svc_seq(__attribute__((unused)) uint32_t kind, __attribute__((unused)) volatile uint32_t *slots)
+{
+  __asm volatile(".syntax unified\n\t"
+                 "push {r4, lr}\n\t"
+                 "mov r12, r1\n\t"
+                 "movw r1, #0x1004\n\t"
+                 "movt r1, #0xE000\n\t"
+                 "mrs r2, control\n\t"
+                 "bic r2, r2, #4\n\t"
+                 "msr control, r2\n\t"
+                 "movw r2, #0xED04\n\t"
+                 "movt r2, #0xE000\n\t"   /* ICSR */
+                 "mov.w r3, #0x10000000\n\t" /* PENDSVSET */
+                 "cpsie i\n\t"
+                 "isb\n\t"
+                 "cbnz r0, 1f\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t0 */
+                 "str r0, [r12, #0]\n\t"
+                 ".global g4_svc_at\n"
+                 "g4_svc_at:\n\t"
+                 "svc #0\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t3 */
+                 "str r0, [r12, #12]\n\t"
+                 "cpsid i\n\t"
+                 "pop {r4, pc}\n"
+                 "1:\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t0 */
+                 "str r0, [r12, #0]\n\t"
+                 ".global g4_pendsv_at\n"
+                 "g4_pendsv_at:\n\t"
+                 "str r3, [r2]\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t3 (może wykonać się przed wejściem) */
+                 "str r0, [r12, #12]\n\t"
+                 "cpsid i\n\t"
+                 "pop {r4, pc}\n");
+}
+
+/* Przerwanie A przy stosie wyrównanym tylko do 4 bajtów (SP mod 8 = 4: ramka z wyrównaniem, CCR.STKALIGN = 1).
+ * Jak ścieżka z ISB w g4_irq_seq; r0 = g4_slots. */
+__attribute__((naked, noinline, used)) void g4_sp4_seq(__attribute__((unused)) volatile uint32_t *slots)
+{
+  __asm volatile(".syntax unified\n\t"
+                 "push {r4, lr}\n\t"
+                 "mov r12, r0\n\t"
+                 "movs r3, #0\n\t"
+                 "str r3, [r12, #32]\n\t"
+                 "movw r1, #0x1004\n\t"
+                 "movt r1, #0xE000\n\t"
+                 "mrs r2, control\n\t"
+                 "bic r2, r2, #4\n\t"
+                 "msr control, r2\n\t"
+                 "isb\n\t"
+                 "cpsid i\n\t"
+                 "movw r2, #0xEF00\n\t"
+                 "movt r2, #0xE000\n\t"
+                 "movs r3, #54\n\t"
+                 "str r3, [r2]\n\t"
+                 "dsb\n\t"
+                 "isb\n\t"
+                 "sub sp, #4\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t0 */
+                 "str r0, [r12, #0]\n\t"
+                 "cpsie i\n\t"
+                 "isb\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t3 */
+                 "str r0, [r12, #12]\n\t"
+                 "cpsid i\n\t"
+                 "add sp, #4\n\t"
+                 "pop {r4, pc}\n");
+}
+
+/* WFI. r0 = 0: przy PRIMASK = 1 i oczekującym przerwaniu A (WFI nie usypia albo budzi się od razu): t0 przed WFI,
+ * t3 po nim. r0 = LOAD > 0: SysTick (jak g4_systick_seq), zamiast pętli WFI; t0 przed startem SysTick, t1 w procedurze. */
+__attribute__((naked, noinline, used)) void g4_wfi_seq(__attribute__((unused)) uint32_t load, __attribute__((unused)) volatile uint32_t *slots)
+{
+  __asm volatile(".syntax unified\n\t"
+                 "push {r4, lr}\n\t"
+                 "mov r12, r1\n\t"
+                 "movw r1, #0x1004\n\t"
+                 "movt r1, #0xE000\n\t"
+                 "movw r2, #0xE010\n\t"
+                 "movt r2, #0xE000\n\t"   /* SYST_CSR */
+                 "movs r3, #0\n\t"
+                 "str r3, [r2]\n\t"
+                 "str r3, [r12, #44]\n\t"
+                 "cbnz r0, 1f\n\t"
+                 "cpsid i\n\t"
+                 "movw r4, #0xEF00\n\t"
+                 "movt r4, #0xE000\n\t"
+                 "movs r3, #54\n\t"
+                 "str r3, [r4]\n\t"
+                 "dsb\n\t"
+                 "isb\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t0 */
+                 "wfi\n\t"
+                 "ldr.w r3, [r1]\n\t"     /* t3 */
+                 "str r0, [r12, #0]\n\t"
+                 "str r3, [r12, #12]\n\t"
+                 "pop {r4, pc}\n"
+                 "1:\n\t"
+                 "str r0, [r2, #4]\n\t"   /* SYST_RVR = LOAD */
+                 "str r3, [r2, #8]\n\t"   /* SYST_CVR = 0 */
+                 "movs r0, #7\n\t"
+                 "movs r4, #0\n\t"
+                 "movt r4, #0x10\n\t"
+                 "dsb\n\t"
+                 "isb\n\t"
+                 "cpsie i\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r3, [r1]\n\t"     /* t0 */
+                 "str r0, [r2]\n\t"       /* start */
+                 "str r3, [r12, #0]\n\t"
+                 "wfi\n"
+                 "2:\n\t"
+                 "ldr r0, [r12, #44]\n\t" /* WFI mógł się obudzić wcześniej: czekaj na flagę */
+                 "cbnz r0, 3f\n\t"
+                 "subs r4, r4, #1\n\t"
+                 "bne 2b\n"
+                 "3:\n\t"
+                 "cpsid i\n\t"
+                 "movs r0, #0\n\t"
+                 "str r0, [r2]\n\t"
+                 "pop {r4, pc}\n");
+}
+
+/* Prawdziwy sen (noc 10/11.12). r0 = LOAD, r1 = g4_slots, r2 = tryb: bit 0 WFI, bit 1 WFE (SEV + WFE kasują rejestr
+ * zdarzeń, drugi WFE usypia), bez obu bitów wątek od razu czeka na flagę; bit 2: DBGMCU_CR.DBG_SLEEP = 0, bit 4:
+ * DBG_SLEEP = 1 na czas pomiaru ([RM] 47.6.2; przy DBG_SLEEP = 1 zegar rdzenia biegnie we śnie; STM32_Programmer_CLI
+ * zostawia DBGMCU_CR = 0x6, czyli DBG_SLEEP = 0), potem wartość sprzed pomiaru; bit 3:
+ * procedura SysTick czyta SYST_CVR zamiast CYCCNT (r1 = adres odczytu w procedurze), bo CYCCNT może stać we śnie.
+ * t0 (CYCCNT) tuż przed startem SysTick. Wynik: t1 w S_T1 (CYCCNT albo VAL w chwili wejścia w procedurę). */
+__attribute__((naked, noinline, used)) void g4_sleep_seq(__attribute__((unused)) uint32_t load, __attribute__((unused)) volatile uint32_t *slots, __attribute__((unused)) uint32_t mode)
+{
+  __asm volatile(".syntax unified\n\t"
+                 "push {r4, r5, r6, lr}\n\t"
+                 "mov r12, r1\n\t"
+                 "mov r5, r2\n\t"         /* r5 = tryb */
+                 "movw r2, #0xE010\n\t"
+                 "movt r2, #0xE000\n\t"   /* r2 = SYST_CSR */
+                 "movs r3, #0\n\t"
+                 "str r3, [r2]\n\t"       /* stop */
+                 "str r0, [r2, #4]\n\t"   /* SYST_RVR = LOAD */
+                 "str r3, [r2, #8]\n\t"   /* SYST_CVR = 0 */
+                 "str r3, [r12, #44]\n\t" /* flaga */
+                 "movw r4, #0x2004\n\t"
+                 "movt r4, #0xE004\n\t"   /* r4 = DBGMCU_CR */
+                 "ldr r6, [r4]\n\t"       /* r6 = DBGMCU_CR tak, jak zostawił go programator */
+                 "bic r3, r6, #1\n\t"     /* DBG_SLEEP = 0 (bit 2) */
+                 "tst r5, #16\n\t"
+                 "it ne\n\t"
+                 "orrne r3, r3, #1\n\t"   /* DBG_SLEEP = 1 (bit 4) */
+                 "tst r5, #20\n\t"
+                 "it ne\n\t"
+                 "strne r3, [r4]\n\t"
+                 "movw r1, #0x1004\n\t"
+                 "movt r1, #0xE000\n\t"   /* r1 = DWT_CYCCNT */
+                 "mov r3, r1\n\t"
+                 "tst r5, #8\n\t"
+                 "it ne\n\t"
+                 "addne r1, r2, #8\n\t"   /* r1 = SYST_CVR */
+                 "movs r0, #7\n\t"        /* ENABLE | TICKINT | CLKSOURCE */
+                 "dsb\n\t"
+                 "isb\n\t"
+                 "cpsie i\n\t"
+                 "tst r5, #2\n\t"
+                 "bne 5f\n\t"
+                 "tst r5, #1\n\t"
+                 "beq 4f\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r3, [r3]\n\t"     /* t0 */
+                 "str r0, [r2]\n\t"       /* start */
+                 "wfi\n\t"
+                 "b 6f\n"
+                 "4:\n\t"
+                 "ldr.w r3, [r3]\n\t"     /* t0, bez snu */
+                 "str r0, [r2]\n\t"
+                 "b 6f\n"
+                 "5:\n\t"
+                 "sev\n\t"
+                 "wfe\n\t"
+                 "ldr.w r3, [r3]\n\t"     /* t0 */
+                 "str r0, [r2]\n\t"
+                 "wfe\n"
+                 "6:\n\t"
+                 "str r3, [r12, #0]\n\t"
+                 "movs r0, #0\n\t"
+                 "movt r0, #0x10\n"       /* limit obiegów */
+                 "7:\n\t"
+                 "ldr r3, [r12, #44]\n\t" /* sen mógł się skończyć wcześniej (inne zdarzenie): czekaj na flagę */
+                 "cbnz r3, 8f\n\t"
+                 "subs r0, r0, #1\n\t"
+                 "bne 7b\n"
+                 "8:\n\t"
+                 "cpsid i\n\t"
+                 "movs r0, #0\n\t"
+                 "str r0, [r2]\n\t"
+                 "str r6, [r4]\n\t"       /* DBGMCU_CR z powrotem */
+                 "dsb\n\t"
+                 "pop {r4, r5, r6, pc}\n");
+}
+
+/* SysTick w środku ciągu długich instrukcji: r0 = LOAD, r1 = g4_slots, r2 = rodzaj (0: 32 × UDIV 0xFFFFFFFF / 3,
+ * 1: 40 × LDM 8 rejestrów, 2: 32 × VDIV). t0 tuż przed startem SysTick, t1 w procedurze; opóźnienie przerwania =
+ * t1 − t0 − (LOAD + 1) zależy od tego, w którym miejscu długiej instrukcji przychodzi zgłoszenie. Przy LDM także t3 po
+ * całym ciągu: przerwany LDM wykonany od nowa (restart) wydłuża ciąg o swoją wykonaną część, kontynuowany (ICI) nie. */
+__attribute__((naked, noinline, used)) void g4_st_stream(__attribute__((unused)) uint32_t load, __attribute__((unused)) volatile uint32_t *slots, __attribute__((unused)) uint32_t kind)
+{
+  __asm volatile(".syntax unified\n\t"
+                 "push {r3-r11, lr}\n\t"
+                 "mov r12, r1\n\t"
+                 "mov r7, r2\n\t"
+                 "movw r2, #0xE010\n\t"
+                 "movt r2, #0xE000\n\t"
+                 "movs r3, #0\n\t"
+                 "str r3, [r2]\n\t"
+                 "str r0, [r2, #4]\n\t"
+                 "str r3, [r2, #8]\n\t"
+                 "str r3, [r12, #44]\n\t"
+                 "movw r1, #0x1004\n\t"
+                 "movt r1, #0xE000\n\t"
+                 "mvn r4, #0\n\t"
+                 "movs r5, #3\n\t"
+                 "mov r6, r12\n\t"
+                 "vmov.f32 s0, #1.0\n\t"
+                 "vmov.f32 s1, #3.0\n\t"
+                 "movs r0, #7\n\t"
+                 "dsb\n\t"
+                 "isb\n\t"
+                 "cpsie i\n\t"
+                 "cmp r7, #1\n\t"
+                 "beq 2f\n\t"
+                 "cmp r7, #2\n\t"
+                 "beq 3f\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r3, [r1]\n\t"     /* t0 */
+                 "str r0, [r2]\n\t"       /* start */
+                 "str r3, [r12, #0]\n\t"
+                 ".rept 32\n\t"
+                 "udiv r8, r4, r5\n\t"
+                 ".endr\n\t"
+                 "b 4f\n"
+                 "2:\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r3, [r1]\n\t"
+                 "str r0, [r2]\n\t"
+                 "str r3, [r12, #0]\n\t"
+                 ".rept 40\n\t"
+                 "ldmia.w r6, {r3, r4, r5, r7, r8, r9, r10, r11}\n\t"
+                 ".endr\n\t"
+                 "ldr.w r3, [r1]\n\t"     /* t3: koniec ciągu LDM */
+                 "str r3, [r12, #12]\n\t"
+                 "b 4f\n"
+                 "3:\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r3, [r1]\n\t"
+                 "str r0, [r2]\n\t"
+                 "str r3, [r12, #0]\n\t"
+                 ".rept 32\n\t"
+                 "vdiv.f32 s2, s1, s0\n\t"
+                 ".endr\n"
+                 "4:\n\t"
+                 "movs r3, #0\n\t"
+                 "movt r3, #0x10\n"
+                 "5:\n\t"
+                 "ldr r0, [r12, #44]\n\t"
+                 "cbnz r0, 6f\n\t"
+                 "subs r3, r3, #1\n\t"
+                 "bne 5b\n"
+                 "6:\n\t"
+                 "cpsid i\n\t"
+                 "movs r0, #0\n\t"
+                 "str r0, [r2]\n\t"
+                 "pop {r3-r11, pc}\n");
+}
+
+/* Późne zgłoszenie i zgłoszenie w czasie powrotu: przerwanie A (priorytet 0x80) oczekuje i wchodzi po CPSIE i,
+ * SysTick (priorytet 0, wyższy) zgłasza się LOAD + 1 taktów po starcie. r0 = LOAD, r1 = g4_slots. Czas pierwszego
+ * wejścia SysTick w S_TS, wejścia A w S_T1, powrotu do wątku w S_T3 (procedura SysTick w trybie S_MODE ≠ 0). */
+__attribute__((naked, noinline, used)) void g4_la_seq(__attribute__((unused)) uint32_t load, __attribute__((unused)) volatile uint32_t *slots)
+{
+  __asm volatile(".syntax unified\n\t"
+                 "push {r4, lr}\n\t"
+                 "mov r12, r1\n\t"
+                 "movw r2, #0xE010\n\t"
+                 "movt r2, #0xE000\n\t"
+                 "movs r3, #0\n\t"
+                 "str r3, [r2]\n\t"
+                 "str r0, [r2, #4]\n\t"
+                 "str r3, [r2, #8]\n\t"
+                 "str r3, [r12, #44]\n\t"
+                 "mov.w r3, #0x100000\n\t"
+                 "str r3, [r12, #32]\n\t" /* S_MODE: bit 20 (procedura A go nie sprawdza) */
+                 "mrs r3, control\n\t"
+                 "bic r3, r3, #4\n\t"
+                 "msr control, r3\n\t"
+                 "isb\n\t"
+                 "movw r1, #0x1004\n\t"
+                 "movt r1, #0xE000\n\t"
+                 "cpsid i\n\t"
+                 "movw r4, #0xEF00\n\t"
+                 "movt r4, #0xE000\n\t"
+                 "movs r3, #54\n\t"
+                 "str r3, [r4]\n\t"
+                 "movs r0, #7\n\t"
+                 "movs r4, #0\n\t"
+                 "movt r4, #0x10\n\t"
+                 "dsb\n\t"
+                 "isb\n\t"
+                 ".p2align 2\n\t"
+                 "ldr.w r3, [r1]\n\t"     /* t0 */
+                 "str r0, [r2]\n\t"       /* start SysTick */
+                 "str r3, [r12, #0]\n\t"
+                 "cpsie i\n\t"
+                 "isb\n\t"
+                 "ldr.w r0, [r1]\n\t"     /* t3 */
+                 "str r0, [r12, #12]\n"
+                 "1:\n\t"
+                 "ldr r0, [r12, #44]\n\t"
+                 "cbnz r0, 2f\n\t"
+                 "subs r4, r4, #1\n\t"
+                 "bne 1b\n"
+                 "2:\n\t"
+                 "cpsid i\n\t"
+                 "movs r0, #0\n\t"
+                 "str r0, [r2]\n\t"
+                 "pop {r4, pc}\n");
 }
 
 static uint32_t g4_d(uint32_t a, uint32_t b)
@@ -731,10 +1346,33 @@ static void g4_scenario(uint32_t mode, uint32_t fpccr)
   cb_sync();
 }
 
+/* przygotowanie i sprzątanie po sekwencjach z nowszej części fazy G (pozycje od 31) */
+#define SCB_ICSR 0xE000ED04u
+static void g4_pre(uint32_t fpccr)
+{
+  for (int i = 0; i < 16; i++) g4_slots[i] = 0;
+  REG32(FPCCR) = fpccr;
+  cb_sync();
+}
+static void g4_post(void)
+{
+  REG32(SYST_CSR) = 0;
+  REG32(FPCCR) = FPCCR_ASPEN | FPCCR_LSPEN;
+  REG32(NVIC_ICPR1) = (1u << (G4_IRQ_A - 32u)) | (1u << (G4_IRQ_B - 32u));
+  REG32(SCB_ICSR) = (1u << 27) | (1u << 25); /* PENDSVCLR, PENDSTCLR */
+  cb_sync();
+}
+
 /* Jedno powtórzenie wszystkich scenariuszy fazy G: v[pozycja] = surowa różnica CYCCNT (g4_irq_names). Priorytety:
  * A 0x80, B 0x80 (równe: przy dwóch oczekujących najpierw niższy numer, A, potem tail-chaining do B), w scenariuszu
  * wywłaszczania B 0x40 (wyższy). FPCCR: ASPEN | LSPEN (stan po resecie), LSPEN = 0 (od razu pełna ramka FPU),
  * 0 (ASPEN = 0: instrukcja FPU nie ustawia FPCA). */
+extern const char g4_cpsie_noisb[], g4_cpsie_isb[], g4_cpsie_16[], g4_cpsie_cpsid[], g4_msr_noisb[];
+extern const char g4_win_udiv[], g4_win_ldm[], g4_win_vdiv[], g4_svc_at[], g4_pendsv_at[];
+static uint32_t g4_retpc(const char *at)
+{
+  return g4_slots[S_RETPC] ? g4_slots[S_RETPC] - (uint32_t)(uintptr_t)at : G4_NONE;
+}
 static void g4_irq_round(volatile uint32_t *v)
 {
   const uint32_t lazy = FPCCR_ASPEN | FPCCR_LSPEN;
@@ -746,6 +1384,7 @@ static void g4_irq_round(volatile uint32_t *v)
   g4_scenario(M_PENDA, lazy);
   v[2] = g4_d(S_T0, S_T1);
   v[3] = g4_d(S_T2, S_T3);
+  v[120] = g4_d(S_T1, S_T2); /* a_body: procedura A od t1 do t2 (ta sama ścieżka co w g4_la_seq) */
   g4_scenario(M_PENDA | M_PENDB, lazy);
   v[4] = g4_d(S_T2, S_TB1);
   v[5] = g4_d(S_TB2, S_T3);
@@ -770,6 +1409,103 @@ static void g4_irq_round(volatile uint32_t *v)
   for (int i = 0; i < 16; i++) g4_slots[i] = 0;
   g4_systick_seq(G4_ST_LOAD, g4_slots);
   v[16] = g4_d(S_T0, S_T1);
+  v[121] = g4_d(S_T1, S_T2); /* systick_body: procedura SysTick (tryb 0) od t1 do t2 */
+  /* ile bajtów kodu po CPSIE i wątek wykonał przed wejściem w przerwanie (2 = sama CPSIE): bez ISB i z ISB */
+  g4_scenario(M_PENDA | M_NOISB, lazy);
+  v[17] = g4_retpc(g4_cpsie_noisb);
+  v[20] = g4_d(S_T0, S_T1);
+  g4_scenario(M_PENDA, lazy);
+  v[18] = g4_retpc(g4_cpsie_isb);
+  /* CPSIE i bez ISB: narzut bez przerwania, po CPSIE 16-bitowe ADDS, CPSID i, MSR PRIMASK zamiast CPSIE */
+  g4_scenario(M_NOISB, lazy);
+  v[19] = g4_d(S_T0, S_T3);
+  g4_scenario(M_PENDA | M_ADDS16, lazy);
+  v[21] = g4_retpc(g4_cpsie_16);
+  v[22] = g4_d(S_T0, S_T1);
+  g4_scenario(M_PENDA | M_CPSID, lazy);
+  v[23] = g4_retpc(g4_cpsie_cpsid);
+  g4_scenario(M_PENDA | M_MSR, lazy);
+  v[24] = g4_retpc(g4_msr_noisb);
+  v[25] = g4_d(S_T0, S_T1);
+  /* powrót z wyjątku przez POP {r4, pc} i ten sam koniec zwykłej funkcji */
+  g4_scenario(M_POPBASE, lazy);
+  v[26] = g4_d(S_T2, S_T3);
+  g4_scenario(M_PENDA | H_POPRET, lazy);
+  v[27] = g4_d(S_T2, S_T3);
+  /* to samo z powrotem do instrukcji pod adresem 4n */
+  g4_scenario(M_PENDA | M_ALIGN, lazy);
+  v[28] = g4_d(S_T2, S_T3);
+  g4_scenario(M_PENDA | M_ALIGN | H_POPRET, lazy);
+  v[29] = g4_d(S_T2, S_T3);
+  g4_scenario(M_POPBASE | M_ALIGN, lazy);
+  v[30] = g4_d(S_T2, S_T3);
+  /* długa instrukcja w oknie po CPSIE i: adres powrotu względem CPSIE i czas wejścia */
+  static const char *const win[3] = {g4_win_udiv, g4_win_ldm, g4_win_vdiv};
+  for (uint32_t k = 0; k < 3u; k++) {
+    g4_pre(lazy);
+    g4_win_seq(k, g4_slots);
+    g4_post();
+    v[31 + 2u * k] = g4_retpc(win[k]);
+    v[32 + 2u * k] = g4_d(S_T0, S_T1);
+  }
+  /* SVC i PendSV */
+  g4_pre(lazy);
+  g4_svc_seq(0, g4_slots);
+  g4_post();
+  v[37] = g4_d(S_T0, S_T1);
+  v[38] = g4_d(S_T2, S_T3);
+  g4_pre(lazy);
+  g4_svc_seq(1, g4_slots);
+  g4_post();
+  v[39] = g4_d(S_T0, S_T1);
+  v[40] = g4_retpc(g4_pendsv_at);
+  /* stos wyrównany do 4 bajtów */
+  g4_pre(lazy);
+  g4_sp4_seq(g4_slots);
+  g4_post();
+  v[41] = g4_d(S_T0, S_T1);
+  v[42] = g4_d(S_T2, S_T3);
+  /* WFI: z oczekującym przerwaniem przy PRIMASK = 1; budzenie przez SysTick */
+  g4_pre(lazy);
+  g4_wfi_seq(0, g4_slots);
+  g4_post();
+  v[43] = g4_d(S_T0, S_T3);
+  g4_pre(lazy);
+  g4_wfi_seq(G4_ST_LOAD, g4_slots);
+  g4_post();
+  v[44] = g4_d(S_T0, S_T1);
+  /* prawdziwy sen (g4_sleep_seq): WFI z DBG_SLEEP = 0 (czas z CYCCNT i z SYST_CVR), WFI z DBG_SLEEP = 1, bez snu,
+   * WFE z DBG_SLEEP = 0, bez snu i WFI z DBG_SLEEP = 1 z CYCCNT. Pozycje z SYST_CVR: LOAD − VAL w chwili wejścia
+   * w procedurę; pozycje z CYCCNT: t1 − t0 (z LOAD + 1). */
+  static const uint8_t slm[7] = {1u | 4u, 1u | 4u | 8u, 1u | 8u | 16u, 8u, 2u | 4u | 8u, 0u, 1u | 16u};
+  for (uint32_t k = 0; k < 7u; k++) {
+    g4_pre(lazy);
+    g4_sleep_seq(G4_ST_LOAD, g4_slots, slm[k]);
+    g4_post();
+    const uint32_t t1 = g4_slots[S_T1];
+    v[122u + k] = !(slm[k] & 8u) ? g4_d(S_T0, S_T1) : (t1 && t1 <= G4_ST_LOAD) ? G4_ST_LOAD - t1 : G4_NONE;
+  }
+  /* SysTick w środku ciągu UDIV, LDM, VDIV: opóźnienie dla kolejnych LOAD (krok 1 takt); przy LDM w górnej połowie
+   * słowa czas całego ciągu t3 − t0 (restart czy kontynuacja przerwanego LDM) */
+  static const uint8_t nst[3] = {12, 9, 14};
+  uint32_t i = 45;
+  for (uint32_t k = 0; k < 3u; k++)
+    for (uint32_t s = 0; s < nst[k]; s++, i++) {
+      g4_pre(lazy);
+      g4_st_stream(G4_ST_LOAD + s, g4_slots, k);
+      g4_post();
+      const uint32_t d = g4_d(S_T0, S_T1), e = g4_d(S_T0, S_T3);
+      v[i] = d == G4_NONE ? G4_NONE : d - (G4_ST_LOAD + s + 1u);
+      if (k == 1u && v[i] != G4_NONE) v[i] = e == G4_NONE || e > 0xFFFFu ? G4_NONE : (v[i] & 0xFFFFu) | e << 16;
+    }
+  /* późne zgłoszenie i zgłoszenie w czasie powrotu: SysTick LOAD = 1…40; (S_TS − t0) | (S_T1 − t0) << 16 */
+  for (uint32_t s = 1; s <= 40u; s++, i++) {
+    g4_pre(lazy);
+    g4_la_seq(s, g4_slots);
+    g4_post();
+    const uint32_t a = g4_d(S_T0, S_TS), b = g4_d(S_T0, S_T1);
+    v[i] = (a == G4_NONE || b == G4_NONE) ? G4_NONE : (a & 0xFFFFu) | (b << 16);
+  }
 }
 
 static void g4_phase_irq(volatile g4_phase_t *ph, volatile uint32_t *vals)
@@ -781,7 +1517,7 @@ static void g4_phase_irq(volatile g4_phase_t *ph, volatile uint32_t *vals)
   cb_sync();
   uint32_t scratch[G4_NIRQ];
   g4_irq_round(scratch); /* rozgrzewka */
-  for (uint32_t r = 0; r < CB_NREPS; r++) {
+  for (uint32_t r = 0; r < ph->nreps; r++) {
     HDR->progress = (PH_G << 16) | (r + 1u);
     g4_irq_round(vals + r * G4_NIRQ);
     g4_tick();
@@ -802,8 +1538,14 @@ static void g4_phase_calib(uint32_t p, volatile g4_phase_t *ph, volatile uint32_
 {
   int (*run)(void) = calib_run;
   volatile uint32_t *cyc = calib_cycles;
-  uint32_t code = (uint32_t)(uintptr_t)&calib_leaf;
-  if (g4_plan[p].code == G4_CODE_CCM) {
+  uint32_t code = (uint32_t)(uintptr_t)&calib_leaf, n = CAL_NCASES;
+  const uint32_t nreps = ph->nreps;
+  if (g4_plan[p].kind == G4_K_CALIBX) {
+    run = calib_run_x;
+    cyc = calib_cycles_x;
+    code = (uint32_t)(uintptr_t)&calib_leaf_x;
+    n = G4_NXCASES;
+  } else if (g4_plan[p].code == G4_CODE_CCM) {
     run = calib_run_ccm;
     cyc = calib_cycles_ccm;
     code = (uint32_t)(uintptr_t)&calib_leaf_ccm;
@@ -825,15 +1567,28 @@ static void g4_phase_calib(uint32_t p, volatile g4_phase_t *ph, volatile uint32_
       HDR->progress = (p << 16) | (ps << 8);
     }
     (void)run(); /* rozgrzewka: akcelerator flash, bufory pobierania */
-    for (uint32_t r = 0; r < CB_NREPS; r++) {
+    for (uint32_t r = 0; r < nreps; r++) {
       HDR->progress = (p << 16) | (ps << 8) | (r + 1u);
       (void)run();
-      for (uint32_t i = 0; i < CAL_NCASES; i++) vals[(ps * CB_NREPS + r) * CAL_NCASES + i] = cyc[i];
+      for (uint32_t i = 0; i < n; i++) vals[(ps * nreps + r) * n + i] = cyc[i];
       g4_tick();
     }
   }
   REG32(0xE000E008u) = actlr0;
   cb_sync();
+}
+
+/* faza I: wyniki instrukcji do G4_FUNC_OUT (obszar kopii kodu fazy F, już niepotrzebnej) */
+static void g4_phase_func(volatile g4_phase_t *ph)
+{
+  uint32_t *out = (uint32_t *)G4_FUNC_OUT;
+  for (uint32_t i = 0; i < G4_FUNC_MAX; i++) out[i] = 0xDEADBEEFu;
+  cb_sync();
+  const uint32_t n = g4_func_run(out, g4_func_scratch);
+  __asm volatile("vmsr fpscr, %0" ::"r"(0u) : "memory");
+  ph->code = G4_FUNC_OUT;
+  ph->words = n <= G4_FUNC_MAX ? n : G4_FUNC_MAX;
+  ph->nitems = ph->words;
 }
 
 static void g4_phase_kern(uint32_t p, volatile g4_phase_t *ph, volatile uint32_t *vals)
@@ -1031,12 +1786,13 @@ static void g4_dump_region(const volatile uint32_t *w, uint32_t n)
 
 static void g4_dump(void)
 {
-  g4_puts("CLCB2 BEGIN 1 4");
+  g4_puts("CLCB2 BEGIN 1 5");
   g4_nl();
   g4_dump_region(calib_result, G4EXT->block_words);
   g4_dump_region((const volatile uint32_t *)(uintptr_t)calib_name_blob, (sizeof calib_name_blob + 3u) / 4u);
   g4_dump_region((const volatile uint32_t *)(uintptr_t)g4_kern_names, (g4_kern_names_size + 3u) / 4u);
   g4_dump_region((const volatile uint32_t *)(uintptr_t)g4_irq_names, (sizeof g4_irq_names + 3u) / 4u);
+  g4_dump_region((const volatile uint32_t *)(uintptr_t)calib_name_blob_x, (calib_name_blob_size_x + 3u) / 4u);
   g4_puts("CLCB2 END");
   g4_nl();
 }
@@ -1169,6 +1925,8 @@ static void g4_header_init(void)
   e->nirq = G4_NIRQ;
   e->ccm_code = (uint32_t)(uintptr_t)&calib_leaf_ccm;
   e->sram_code = (uint32_t)(uintptr_t)&calib_leaf_sram;
+  e->xnames_addr = (uint32_t)(uintptr_t)calib_name_blob_x;
+  e->xnames_size = calib_name_blob_size_x;
   uint32_t off = CB_HDR_WORDS + G4_EXT_WORDS + G4_NPHASES * G4_PH_WORDS;
   for (uint32_t p = 0; p < G4_NPHASES; p++) {
     volatile g4_phase_t *ph = &G4PH[p];
@@ -1176,12 +1934,30 @@ static void g4_header_init(void)
     ph->id = (uint32_t)(uint8_t)pl->id[0] | (uint32_t)(uint8_t)pl->id[1] << 8 | (uint32_t)(uint8_t)pl->id[2] << 16 |
              (uint32_t)(uint8_t)pl->id[3] << 24;
     ph->kind = pl->kind;
-    ph->nreps = CB_NREPS;
+    ph->nreps = pl->reps;
     ph->npasses = pl->kind == G4_K_CALIB ? pl->passes : 1u;
-    ph->nitems = pl->kind == G4_K_CALIB ? CAL_NCASES : pl->kind == G4_K_IRQ ? G4_NIRQ : G4_NKERN;
-    ph->words = pl->kind == G4_K_CALIB ? pl->passes * CB_NREPS * CAL_NCASES
-                : pl->kind == G4_K_IRQ ? CB_NREPS * G4_NIRQ
-                                        : G4_NKERN * (CB_NREPS + 1u);
+    switch (pl->kind) {
+    case G4_K_CALIB:
+      ph->nitems = CAL_NCASES;
+      ph->words = pl->passes * pl->reps * CAL_NCASES;
+      break;
+    case G4_K_CALIBX:
+      ph->nitems = G4_NXCASES;
+      ph->words = pl->reps * G4_NXCASES;
+      break;
+    case G4_K_IRQ:
+      ph->nitems = G4_NIRQ;
+      ph->words = pl->reps * G4_NIRQ;
+      break;
+    case G4_K_KERN:
+      ph->nitems = G4_NKERN;
+      ph->words = G4_NKERN * (pl->reps + 1u);
+      break;
+    default: /* G4_K_FUNC: dane poza blokiem (code, words po wykonaniu) */
+      ph->nitems = 0;
+      ph->words = 0;
+      break;
+    }
     ph->offset = off;
     off += ph->words;
   }
@@ -1193,6 +1969,7 @@ __attribute__((noreturn)) static void g4_main(void)
 {
   g4_header_init();
   if (((REG32(SCB_CPACR) >> 20) & 0xFu) != 0xFu) cb_error(CB_ERR_NOFPU);
+  if (calib_ncases_x != G4_NXCASES) cb_error(CB_ERR_FAULT); /* g474_cases.h i calib_x.o z różnych wersji */
   HDR->features |= CB_F_FP | CB_F_DSP | CB_F_CYCCNT;
   HDR->timer_check = cb_timer_check(); /* włącza też DWT->CYCCNT */
   g4_led_t = g4_now();
@@ -1252,10 +2029,12 @@ __attribute__((noreturn)) static void g4_main(void)
     if (p == PH_A) HDR->acr_run = ph->acr;
     volatile uint32_t *vals = calib_result + ph->offset;
     const uint32_t t0 = g4_now();
-    if (pl->kind == G4_K_CALIB)
+    if (pl->kind == G4_K_CALIB || pl->kind == G4_K_CALIBX)
       g4_phase_calib(p, ph, vals);
     else if (pl->kind == G4_K_IRQ)
       g4_phase_irq(ph, vals);
+    else if (pl->kind == G4_K_FUNC)
+      g4_phase_func(ph);
     else
       g4_phase_kern(p, ph, vals);
     ph->cycles = g4_now() - t0;
@@ -1314,7 +2093,10 @@ __attribute__((noreturn, used)) void Reset_Handler(void)
 __attribute__((section(".isr_vector"), used)) void (*const g4_vectors[G4_NVECT])(void) = {
     [0] = (void (*)(void))(&_estack),
     [1] = Reset_Handler,
-    [2 ... 14] = cb_fault_entry,
+    [2 ... 10] = cb_fault_entry,
+    [11] = g4_sys_h, /* SVCall */
+    [12 ... 13] = cb_fault_entry,
+    [14] = g4_sys_h, /* PendSV */
     [15] = g4_systick,
     [16 ... 16 + G4_IRQ_A - 1] = cb_fault_entry,
     [16 + G4_IRQ_A] = g4_irq_a,

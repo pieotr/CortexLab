@@ -36,7 +36,101 @@
     icWays: 2,
     dcWays: 4,
     miss: 10,
+    // prefetch-unit model (fetchUnit; off with fetchQ = 0: the simpler 128-bit line model above)
+    fetchQ: 0,
+    fline: 16,
+    dcLine: 32,
+    sFetch: 0,
+    sOff: 1,
+    swPen: 0,
   };
+  // STM32G4 (RM0440 Rev 9 3.3; NUCLEO-G474RE, 2026-12-10, docs/calibration.md): flash read 64 bits wide, ART with
+  // 1 KB I-cache and 256 B D-cache (8 lines of 4 × 64 bits), the core's prefetch unit 3 words ahead, code in SRAM
+  // fetched over the System bus one cycle slower, one cycle for a back-to-back access to another bus-matrix slave
+  const MEM_G4 = {
+    model: 'flash',
+    ws: 4,
+    art: true,
+    artLines: 64,
+    dLines: 8,
+    fetchQ: 3,
+    fline: 8,
+    dcLine: 32,
+    sFetch: 1,
+    sOff: 1,
+    swPen: 1,
+  };
+  // Memory parameters for the settings view: label, range, the G4 value and where it comes from (src: SRC_LABEL key;
+  // cases: calibration cases of docs/calibration.md that fix the value)
+  const MEM_META = [
+    { key: 'ws', label: "wait-state'y flash", min: 0, max: 15, g4: 4, src: 'rm', ref: 'RM0440 3.3.3 tab. 9 (170 MHz)' },
+    {
+      key: 'fetchQ',
+      label: 'bufor pobrań rdzenia [słowa 32-bit]',
+      min: 0,
+      max: 4,
+      g4: 3,
+      src: 'meas',
+      ref: 'D: b_al32, b_unal16, dual_mov_b, loop_al32, loop_unal32; F: b_fwd, b_unal32, loop_*',
+      note: '0 = prostszy model linii 128-bit (bez modelu jednostki pobierania)',
+    },
+    {
+      key: 'fline',
+      label: 'szerokość odczytu flash [B]',
+      min: 8,
+      max: 16,
+      step: 8,
+      g4: 8,
+      src: 'rm',
+      ref: 'RM0440 3.3.2 (64 bity); D: alu, vmul_subn — 6 cykli na 8 B',
+    },
+    {
+      key: 'artLines',
+      label: 'I-cache ART [linie 16 B]',
+      min: 0,
+      max: 256,
+      g4: 64,
+      src: 'rm',
+      ref: 'RM0440 3.3.4 (1 KB); XC: ciała ≤ 768 B trafiają, ≥ 864 B nie',
+    },
+    {
+      key: 'dLines',
+      label: 'D-cache ART [linie]',
+      min: 0,
+      max: 64,
+      g4: 8,
+      src: 'rm',
+      ref: 'RM0440 3.3.4 (8 × 4 × 64 bity)',
+    },
+    { key: 'dcLine', label: 'linia D-cache [B]', min: 8, max: 64, step: 8, g4: 32, src: 'rm', ref: 'RM0440 3.3.4' },
+    {
+      key: 'sFetch',
+      label: 'kod z SRAM (magistrala S) [+cykle/słowo]',
+      min: 0,
+      max: 3,
+      g4: 1,
+      src: 'meas',
+      ref: 'F: add32 2, vadd_x4 8, b_fwd 4, loop_subs_bne 4',
+    },
+    {
+      key: 'sOff',
+      label: 'faza adresu pobrania na magistrali S [cykle]',
+      min: 0,
+      max: 2,
+      g4: 1,
+      src: 'meas',
+      ref: 'F: vldr_x4 8, ldr_x4 6, ldr_use 4',
+    },
+    {
+      key: 'swPen',
+      label: "zmiana slave'a matrycy magistral [cykle]",
+      min: 0,
+      max: 3,
+      g4: 1,
+      src: 'meas',
+      ref: 'X16: ldr_flash_ldr, str_ldr_flash, ldr_flash_str_ind, s2_s_ld, s_s2_st, l_s_st, f_f_s_st (f_s_ld, s_f_ld: 0)',
+    },
+  ];
   const BASE = {
     clockMHz: 168,
     stages: 3,
@@ -47,6 +141,14 @@
     bxP: 2,
     popPcP: 3,
     alignP: 0,
+    // the largest P with the alignment penalty included (TRM M3/M4 tab. 3-1: "P ranges from 1 to 3")
+    brPMax: 3,
+    // a store to the PPB delays the next instruction by ppbSt cycles when that instruction writes a core register and is
+    // not a load or store (measured on M4)
+    ppbSt: 0,
+    // 1: a taken branch that waited in decode behind VSTM/VLDM has already fetched its target, which hides that many
+    // cycles of the alignP penalty (measured on M4: VSTMIA + BNE to LDR.W at 4n+2 as fast as to 4n)
+    brSpec: 0,
     itFold: true,
     aluLat: 1,
     mulCycles: 1,
@@ -62,6 +164,46 @@
     stImmCycles: 1,
     stRegCycles: 2,
     ldrdCycles: 3,
+    // 1: STR with an immediate offset and VSTR right after a load (TRM: "one cycle is removed from the cost of the next
+    // instruction") cost 0 cycles; 0: always stImmCycles / fpStCycles
+    stPipe: 0,
+    // 1: loads with base writeback pipeline like other loads (TRM M4 100166 3.3.3 has no exception for them); 0: they
+    // do not (TRM M3 DDI0337I 3.3.2: "Any load with a base update is not normally pipelined")
+    ldWbPipe: 0,
+    // 1: the base register written back by a load or store is an ALU result for the next address (aguPenalty); 0: it
+    // is forwarded to the next address at once (measured on M4: LDR r0,[r3],#4 back to back 1 cycle each)
+    wbAgu: 1,
+    // 1: an unaligned STR/STRH is not buffered: it costs like a load (ldCycles, or ldPipelined right after a load) plus
+    // the TRM penalty, and the next load or store pipelines behind it (measured on M4: STR.W to 4n+1 + ADDS 5, two
+    // such STR.W 6, STRH.W to an odd address + ADDS 4); 0: stImmCycles + penalty
+    stUnalLd: 0,
+    // pipeline reload P of a taken CBZ/CBNZ; 0: branchP (measured on M4: taken CBNZ 3 cycles, taken B<c> 2)
+    cbP: 0,
+    // 1: DSB waits until the stores before it are done (measured on M4: STR + DSB 3 cycles, STR + DMB 2)
+    dsbSt: 0,
+    // 1: VMRS waits for the result of every FP arithmetic instruction before it, which may set FPSCR flags (measured on
+    // M4: VADD + VMRS r0, FPSCR 3 cycles, VDIV + VMRS 16); 0: only for VCMP / VMSR
+    vmrsWait: 0,
+    // Exceptions (nvic.js). irqAtPend 1: the entry starts when the exception arrives, also in the middle of an
+    // instruction or of a stall; UDIV/SDIV are abandoned, LDM/STM/PUSH/POP interrupted and executed again after the
+    // return; 0: it starts after the instruction. ppbPend: a set-pending or clear-pending store to ISPR/ICPR, ICSR or
+    // STIR takes effect that many cycles after it started; stStart: SysTick counts from that many cycles after the
+    // store that enables it. irqLate: cycles from the arrival of a late-arriving or pop-pre-empting exception to its
+    // handler (0: irqTail); lateCut: the last cycles of an entry that no longer accept a late arrival; firstCut: an
+    // exception that arrives in the last cycles of an entry lets the first instruction of the handler execute.
+    irqAtPend: 0,
+    // retLook 1: an exception that arrives when one of the next two instructions of a handler is its exception return
+    // is tail-chained after that return instead of preempting the handler (nvic.js)
+    retLook: 0,
+    ppbPend: 0,
+    stStart: 0,
+    irqLate: 0,
+    lateCut: 0,
+    firstCut: 0,
+    // a load from the Private Peripheral Bus (0xE000_0000–0xE00F_FFFF: DWT, SysTick, NVIC, SCB) waits for the store
+    // before it to complete and keeps the load/store unit ppbLd cycles longer (the next load or store waits, its result
+    // is ready ppbLd cycles later)
+    ppbLd: 0,
     // TRM M3 3.3.2 / M4 3.3.3 "Load/store timings": LDR PC = 2 + 3 (pipeline reload), TBB/TBH = 2 + 1 (add) + 3
     ldPcP: 3,
     tbCycles: 3,
@@ -75,6 +217,8 @@
     shiftLat: 0,
     divMin: 2,
     divMax: 12,
+    // 1: UDIV/SDIV time from the length of the quotient (M4, measured); 0: from the difference of the operand lengths
+    divQ: 0,
     hwDiv: true,
     fpAddLat: 2,
     fpMulLat: 2,
@@ -108,6 +252,13 @@
     irqExit: 12,
     irqTail: 6,
     irqLazyFp: 17,
+    // irqLazySave (M4, M33): deferred (lazy) save of S0–S15 and FPSCR by the first FP instruction of a handler; without
+    // it the save costs irqLazyFp like the stacking at entry (nvic.js fpUse)
+    // 1: exception return and tail-chaining are counted from the start of the returning BX (its own cycle and the
+    // pipeline reload P of BX/POP/LDM/LDR PC are part of irqExit / irqTail); an exception taken after CPSIE i or an
+    // MSR to PRIMASK/BASEPRI/FAULTMASK starts irqEntry cycles after that instruction began, and the next 4 bytes of
+    // instructions execute first (AN321 4.7); 0: costs added after the instruction
+    excRetFold: 0,
     bpMispredict: 0,
     bpFirst: 0,
   };
@@ -122,7 +273,54 @@
   // (note a: "Pipeline reload is longer when branching to unaligned 32-bit instructions"): +1 (alignP, the amount is
   // the model's), P at most 3. Branches through a load (LDR PC, TBB, POP/LDM with PC) reload the pipeline in 3 cycles
   // (TRM M3 3.3.2, M4 3.3.3: LDR PC = 2 + 3).
-  const V7BR = { branchP: 1, blP: 1, bxP: 2, popPcP: 3, alignP: 1 };
+  // stPipe: TRM M3 3.3.2 / M4 3.3.3 "if the next instruction is an LDR or STR, and the destination of the first LDR is
+  // not used to compute the address for the next instruction, then one cycle is removed from the cost of the next
+  // instruction": STR Rt,[Rn,#imm] (1 cycle) after a load costs 0; measured on M4 (NUCLEO-G474RE: LDR + STR 2,
+  // LDR + STR + ADDS 3, STR + LDR 2, VLDR + VSTR 2). excRetFold: the TRM times (M4 3.9.2: entry 12, return 10,
+  // tail-chaining 6) reproduce the same board when counted from the start of BX LR / CPSIE i (see nvic.js).
+  const V7BR = { branchP: 1, blP: 1, bxP: 2, popPcP: 3, alignP: 1, stPipe: 1, excRetFold: 1 };
+  // Measured on NUCLEO-G474RE (STM32G474RE, Cortex-M4F r0p1), 16 MHz 0 WS, tests/calib/board/g474.c phases A/G,
+  // 2026-12-10; the same values for M33 (no Arm data: the model uses the M4 timings). VMOV Sn <-> Rt 1 cycle
+  // (TRM tab. 7-1 gives 2); loads with base writeback pipeline (LDRH r0,[r3,#2]! + LDRH r1,[r12,#2]! = 2); a load
+  // from the PPB (DWT_CYCCNT) one cycle longer; UDIV/SDIV 4 + ceil(q/4), q = length of the quotient in bits (3 when the
+  // quotient is 0, 2 for a zero divisor); deferred lazy FP save 19 (stacking at entry 17, TRM 3.9.2); POP {.., pc} to
+  // a 32-bit instruction at 4n+2: P = 3 + 1.
+  // Second round (tests/calib/board/g474_cases.h, phase X16): the base register of LDR [Rn],#imm forwarded to the
+  // next address (wbAgu), unaligned stores like loads (stUnalLd), taken CBZ/CBNZ 3 cycles (cbP), DSB after a store 2
+  // (dsbSt), WFI/WFE that do not sleep 2 (wfiCycles), VMRS after FP arithmetic waits for its result (vmrsWait).
+  // Phase G, second round: SysTick latency constant within UDIV, LDM and VDIV streams and UDIV/LDM right after
+  // CPSIE i returning to the instruction itself (irqAtPend), PendSV set through ICSR taken after the next instruction
+  // (ppbPend), SysTick handler LOAD + 16 cycles after the enabling store (stStart), SysTick arriving during the entry
+  // of a lower priority interrupt: late arrival until 6 cycles before its handler, 8 cycles after it arrives (lateCut,
+  // irqLate), then before or after the first instruction of that handler (firstCut); pop pre-emption 8 (irqLate).
+  // Third and fourth round (cases b42_*, vstm_b42_*): a branch to a 32-bit instruction at 4n+2 costs 1 more than to 4n
+  // also for LDR.W and VLDR targets, unless the branch waited in decode behind VSTMIA (brSpec); an
+  // instruction writing a core register right after a store to the PPB waits 1 cycle (ppbSt, cases pst_*); SysTick
+  // arriving 1-3 cycles before the BX LR of a lower priority handler, when one of the next two instructions is that
+  // BX LR, is tail-chained 8 cycles later (retLook).
+  const M4MEAS = {
+    fpXferCycles: 1,
+    ldWbPipe: 1,
+    ppbLd: 1,
+    divQ: 1,
+    irqLazySave: 19,
+    brPMax: 4,
+    wbAgu: 0,
+    stUnalLd: 1,
+    cbP: 2,
+    dsbSt: 1,
+    wfiCycles: 2,
+    vmrsWait: 1,
+    irqAtPend: 1,
+    ppbPend: 2,
+    stStart: 1,
+    irqLate: 8,
+    lateCut: 2,
+    firstCut: 1,
+    brSpec: 1,
+    ppbSt: 1,
+    retLook: 1,
+  };
   function core(over) {
     const c = Object.assign({}, BASE, over);
     c.mem = Object.assign({}, MEM_DEF, over.mem || {});
@@ -222,6 +420,7 @@
       short: 'M4F',
       family: 'STM32F3 / F4 / G4 / L4 / WB',
       clockMHz: 168,
+      ...M4MEAS,
       // TRM M4 r0p1 (100166) 3.9.2: "Returns from interrupts similarly take ten cycles" (M3: twelve); with an active
       // FP context in the frame 27 = 10 + irqLazyFp, entry without lazy stacking 29 = 12 + irqLazyFp
       irqExit: 10,
@@ -234,6 +433,7 @@
       short: 'M33',
       family: 'STM32L5 / U5 / H5 / WBA',
       clockMHz: 160,
+      ...M4MEAS,
       arch: 'v8mm',
       fpv5: true,
       gcc: { cpu: 'cortex-m33', fpu: 'fpv5-sp-d16' },
@@ -364,7 +564,15 @@
 
   // Skąd pochodzi wartość domyślna parametru: trm = Technical Reference Manual, arm = inne publikacje ARM,
   // gcc = model potoku w GCC, meas = niezależne pomiary, typ = typowe taktowanie rodziny STM32, model = założenie.
-  const SRC_LABEL = { trm: 'TRM', arm: 'ARM', gcc: 'GCC', meas: 'pomiary', typ: 'typowe', model: 'założenie' };
+  const SRC_LABEL = {
+    trm: 'TRM',
+    arm: 'ARM',
+    gcc: 'GCC',
+    meas: 'pomiary',
+    typ: 'typowe',
+    model: 'założenie',
+    rm: 'RM',
+  };
   const PROVENANCE = (() => {
     const v6 = {
       clockMHz: 'typ',
@@ -388,7 +596,8 @@
     // POP; alignP: the TRM names the alignment of the target as a factor of P ("longer when branching to unaligned
     // 32-bit instructions"), the +1 for a 32-bit target at a halfword address is the model's; aguPenalty: TRM M3 3.3.2,
     // M4 3.3.3 "Any load or store that generates an address dependent on the result of a preceding data processing
-    // operation stalls the pipeline for an additional cycle"; irqExit: TRM M3 3.9.2 twelve, M4 3.9.2 ten cycles
+    // operation stalls the pipeline for an additional cycle"; irqExit: TRM M3 3.9.2 twelve, M4 3.9.2 ten cycles;
+    // stPipe: TRM M3 3.3.2, M4 3.3.3 ("one cycle is removed from the cost of the next instruction" also for STR)
     const v7 = {
       clockMHz: 'typ',
       branchP: 'meas',
@@ -416,6 +625,39 @@
       irqEntry: 'arm',
       irqExit: 'trm',
       irqTail: 'trm',
+      stPipe: 'trm',
+    };
+    // meas = NUCLEO-G474RE (STM32G474RE, Cortex-M4F r0p1), 16 MHz 0 WS, tests/calib/board/g474.c phases A/G,
+    // 2026-12-10 (tests/calib/measurements/nucleo_g474re_2026-12-10.md): LDR + STR 2 cycles (stPipe), two LDRH with
+    // writeback 2 (ldWbPipe), LDR of DWT_CYCCNT 3 (ppbLd), UDIV/SDIV with quotients of 0…31 bits 3…12 (divQ), VMOV
+    // S <-> R 1 (fpXferCycles), VSTR 1 (fpStCycles: 4 VSTR = 4, the TRM table gives 2), deferred lazy FP save 19
+    // (irqLazySave), POP {r4, pc} to 4n+2 one cycle longer than to 4n (brPMax), handler 12 cycles after CPSIE i,
+    // thread 10 after BX LR, tail-chain 6 after BX LR (excRetFold)
+    const g474 = {
+      fpStCycles: 'meas',
+      stPipe: 'meas',
+      ldWbPipe: 'meas',
+      ppbLd: 'meas',
+      divQ: 'meas',
+      fpXferCycles: 'meas',
+      irqLazySave: 'meas',
+      brPMax: 'meas',
+      excRetFold: 'meas',
+      wbAgu: 'meas',
+      stUnalLd: 'meas',
+      cbP: 'meas',
+      dsbSt: 'meas',
+      wfiCycles: 'meas',
+      vmrsWait: 'meas',
+      irqAtPend: 'meas',
+      ppbPend: 'meas',
+      stStart: 'meas',
+      irqLate: 'meas',
+      lateCut: 'meas',
+      firstCut: 'meas',
+      brSpec: 'meas',
+      ppbSt: 'meas',
+      retLook: 'meas',
     };
     // TRM M4 tab. 7-1: 1 cycle (VADD, VMUL, VCVT), 3 (VMLA/VFMA), 14 (VDIV/VSQRT); note 2 "take one cycle longer if
     // their result is consumed by the following instruction" gives latencies 2, 4 and 15, note 3 (addend read one cycle
@@ -446,10 +688,13 @@
       m0: v6,
       // TRM M0+ (DDI0484C) 3.6.1: "The worst case interrupt latency ... in a zero wait-state system ... is 15 cycles"
       m0p: Object.assign({}, v6, { irqEntry: 'trm' }),
-      // TRM M3 r2p0 (DDI0337G) tab. 18-1 note a: taken branches with an immediate: 1 cycle of pipeline reload
-      m3: Object.assign({}, v7, { branchP: 'trm' }),
-      m4: Object.assign({}, v7, fp4),
-      // M33: only the taken-branch cost is measured (modm delay loop: SUBS + BPL = 3 cycles on H5/L5/U5)
+      // TRM M3 r2p0 (DDI0337G) tab. 18-1 note a: taken branches with an immediate: 1 cycle of pipeline reload.
+      // excRetFold on M3: the M4 reading of the same TRM sentence ("Returns from interrupts similarly take twelve
+      // cycles"), not measured on an M3
+      m3: Object.assign({}, v7, { branchP: 'trm', excRetFold: 'model' }),
+      m4: Object.assign({}, v7, fp4, g474),
+      // M33: only the taken-branch cost is measured (modm delay loop: SUBS + BPL = 3 cycles on H5/L5/U5); the M4
+      // values measured on the G474 (M4MEAS, excRetFold) are model assumptions here
       m33: { clockMHz: 'typ', irqEntry: 'arm', branchP: 'meas' },
       // meas = quinapalus.com/cm7cycles.html (STM32H730): "vadd.d d0,d1,d2" 2 (occupancy), "vmul.d" 5, "vdiv.d" 30,
       // "vsqrt.d" 28 / 30 with a dependency; gcc = gcc/config/arm/cortex-m7.md (cortex_m7_fpalu: VABS/VNEG, VCVT,
@@ -914,6 +1159,8 @@
     return [4 + k, 3 + k];
   }
 
+  // FP arithmetic that may set the cumulative exception flags of FPSCR (vmrsWait)
+  const FP_FLAG_CLS = new Set(['fpadd', 'fpmul', 'fparith', 'fpcvt', 'fpmac', 'fpdiv']);
   class Timer {
     constructor(params) {
       const base = (params && params.id && CORES[params.id]) || CORES.m4;
@@ -938,6 +1185,12 @@
       this.prev16 = false;
       this.prevBranch = false;
       this.brPen = 0;
+      this.brHide = 0;
+      this.ppbStEnd = 0;
+      this.prevCls = '';
+      // ppbLd: when the load/store unit is free after a PPB load, when the last store has completed
+      this.lsuFree = 0;
+      this.stDone = 0;
       this.stats = new Map();
       this.reasonTotals = {};
       this.clsAcc = new Float64Array(256);
@@ -961,6 +1214,12 @@
       this.icTick = 0;
       this.lastLine = -1;
       this.lineStart = 0;
+      // fetch64: the line being executed, the line in the flash interface buffer, the prefetched line, port free time
+      this.fu = { fa: -1, q: [], busFree: 0, useEnd: -1, buf: -1, bufReady: 0, pf: -1, pfFrom: 0, pfReady: 0 };
+      Object.assign(this.fu, { pfPort: 0, port: 0, dbuf: -1, sbus: 0, sbusI: 0 });
+      this.ic8 = new Map();
+      this.dc8 = new Map();
+      this.lsuLast = null;
       const m = this.p.mem;
       this.ic = new Cache(m.icKB, m.line, m.icWays);
       this.dc = new Cache(m.dcKB, m.line, m.dcWays);
@@ -986,6 +1245,17 @@
     }
     now() {
       return this.p.dual ? Math.max(this.cyc + 1, this.busy + 1) : this.exFree;
+    }
+    /** When the load `ins` from the PPB (DWT_CYCCNT, SysTick) executed now reads the register: at the start of the
+     *  load, after the second fetch of a 32-bit instruction at 4n+2 right after a branch, when the load/store unit is
+     *  free and the previous store has completed (ppbLd; the address operands are not checked). */
+    ppbNow(ins) {
+      const P = this.p;
+      let t = this.now();
+      if (!P.ppbLd || P.dual) return t;
+      if (ins && this.brPen && ins.size === 4 && ins.addr & 2)
+        t += Math.max(0, Math.min(P.alignP || 0, P.brPMax - this.brPen) - this.brHide);
+      return Math.max(t, this.lsuFree, this.stDone);
     }
     /** Cycles per instruction class ({cls: cycles}). */
     get classTotals() {
@@ -1019,6 +1289,7 @@
       const m = this.p.mem,
         a = ins.addr;
       if (m.model === 'cache') return this.cacheable(a) ? (this.ic.touch(a) ? 0 : m.miss) : 0;
+      if (m.fetchQ > 0) return this.fetchUnit(ins, m);
       if (m.model !== 'flash' || !this.inFlash(a)) return 0;
       const line = a >>> 4;
       if (line === this.lastLine) return 0;
@@ -1045,10 +1316,278 @@
       }
       return wasSeq ? Math.max(0, m.ws - Math.max(0, spent - 1)) : m.ws;
     }
+    /** Instruction fetch through the prefetch unit of the core (fetchQ words fetched ahead of decode, one bus
+     *  transfer at a time, a transfer under way cannot be abandoned) from:
+     *  - flash read 64 bits at a time (STM32G4, RM0440 3.3.2–3.3.3): a read of ws + 1 cycles on one read port; the
+     *    interface keeps the last line read (a word of it in one cycle); with the ART on the lines read go to the
+     *    instruction cache (LRU, artLines × 16 B) and the next line is read ahead while the port is free;
+     *  - SRAM on the System bus (0x2000_0000…0x3FFF_FFFF, sFetch extra cycles per word);
+     *  - other memory: one cycle per word, as in the ideal model.
+     *  A taken branch discards the words fetched ahead and asks for its target one cycle before the target could
+     *  execute with ideal memory; a transfer issued before that still holds the bus, the flash port and its buffer. */
+    fetchUnit(ins, m) {
+      const f = this.fu,
+        Q = m.fetchQ || 3,
+        a = ins.addr,
+        now = this.now(),
+        w0 = a & ~3,
+        w1 = (a + ins.size - 1) & ~3;
+      // the words of the previous instruction leave the buffer when it starts
+      if (f.useEnd >= 0) {
+        for (const e of f.q) if (e.used < 0 && e.w + 4 <= f.useEnd) e.used = this.lastStart;
+        f.useEnd = -1;
+      }
+      const have = f.fa >= 0 && (w0 === f.fa || (w0 < f.fa && f.q.length > 0 && f.q[0].w <= w0));
+      // a branch that waited in decode (brHide, brSpec) asked for its target that much earlier
+      if (this.prevBranch || !have) {
+        const r = now - 1 - (this.prevBranch ? this.brHide : 0);
+        if (this.prevBranch && f.fa >= 0) this.fuIssue(m, r - 1, Q, Infinity);
+        f.q.length = 0;
+        f.fa = w0;
+        f.busFree = Math.max(f.busFree, r);
+      }
+      if (f.fa <= w1) this.fuIssue(m, Infinity, Q, w1);
+      let avail = 0;
+      for (const e of f.q) if (e.w >= w0 && e.w <= w1 && e.ready > avail) avail = e.ready;
+      f.useEnd = a + ins.size;
+      // a 32-bit target at 4n+2 waits for its second word: the ideal model counts that cycle already (alignP)
+      const P = this.p,
+        ap =
+          this.brPen && ins.size === 4 && a & 2
+            ? Math.max(0, Math.min(P.alignP || 0, P.brPMax - this.brPen) - this.brHide)
+            : 0;
+      return Math.max(0, avail - now - ap);
+    }
+    /** Issue fetches of the next words while the bus is free and the buffer has room, up to time T or word `upto`. */
+    fuIssue(m, T, Q, upto) {
+      const f = this.fu,
+        q = f.q;
+      while (f.fa <= upto) {
+        let t = f.busFree;
+        // room: fewer than Q fetched words not yet used up at time t (q is in fetch order, used times grow)
+        let live = 0;
+        for (const e of q) if (e.used < 0 || e.used > t) live++;
+        if (live >= Q) {
+          let k = live - Q,
+            free = -1;
+          for (const e of q)
+            if (e.used < 0 || e.used > t) {
+              if (k-- === 0) {
+                free = e.used;
+                break;
+              }
+            }
+          if (free < 0) {
+            if (upto === Infinity) return;
+          } else t = free;
+        }
+        if (t > T) return;
+        const ready = this.fuRead(m, f.fa, t);
+        q.push({ w: f.fa, ready, used: -1 });
+        f.fa += 4;
+        f.busFree = ready;
+        while (q.length && ((q[0].used >= 0 && q[0].used <= t) || q.length > 2 * Q + 4)) q.shift();
+      }
+    }
+    /** When the word at `w` asked for at time t arrives. */
+    fuRead(m, w, t) {
+      const f = this.fu;
+      if (m.model === 'flash' && this.inFlash(w)) {
+        const L = Math.floor(w / (m.fline || 8)),
+          R = m.ws + 1;
+        if (m.art && this.ic8Hit(L)) return t + 1;
+        let ready;
+        if (L === f.buf) ready = Math.max(t + 1, f.bufReady);
+        else if (m.art && L === f.pf) {
+          ready = Math.max(t + 1, f.pfReady);
+          f.buf = L;
+          f.bufReady = f.pfReady;
+          f.pf = -1;
+        } else {
+          ready = Math.max(t, f.port) + R;
+          f.port = ready;
+          f.buf = L;
+          f.bufReady = ready;
+        }
+        if (m.art) {
+          this.ic8Put(L, m);
+          // prefetch: the next line is read as soon as the port is free (RM0440 3.3.3 PRFTEN)
+          if (f.pf !== L + 1 && !this.ic8Has(L + 1)) {
+            f.pf = L + 1;
+            f.pfPort = f.port;
+            f.pfFrom = Math.max(f.port, f.bufReady);
+            f.pfReady = f.pfFrom + R;
+            f.port = f.pfReady;
+          }
+        }
+        return ready;
+      }
+      if (m.sFetch && w >= 0x20000000 && w < 0x40000000) {
+        const d = m.sOff || 0,
+          s = Math.max(t + d, f.sbus);
+        f.sbus = s + 1;
+        f.sbusI = s + 1;
+        return s - d + 1 + m.sFetch;
+      }
+      return t + 1;
+    }
+    /** Data access of `ins` (address c.ea, address phase at `t`) on a path it shares with instruction fetch
+     *  (prefetch-unit model): flash data through the D-code side of the flash interface, which has one read port with
+     *  the I-code side (D-code first when both wait, a read under way finishes: RM0440 3.3.3), with the ART through the
+     *  D-cache; SRAM and peripherals through the System bus, which also carries code fetched from SRAM. Returns the
+     *  extra cycles of the instruction. */
+    busData(ins, c, t, m) {
+      const f = this.fu,
+        a = c.ea >>> 0;
+      if (f.fa < 0) return 0;
+      // the words of this instruction leave the buffer now; fetches issued before the access go first
+      if (f.useEnd >= 0) {
+        for (const e of f.q) if (e.used < 0 && e.w + 4 <= f.useEnd) e.used = t;
+        f.useEnd = -1;
+      }
+      this.fuIssue(m, t - 1, m.fetchQ, Infinity);
+      const cls = ins.cls,
+        load = cls !== 'store' && cls !== 'storem' && cls !== 'fpstore' && cls !== 'fpstorem' && cls !== 'stored',
+        n = cls === 'loadm' || cls === 'storem' || cls === 'fploadm' || cls === 'fpstorem' ? ins.n || 1 : 1;
+      if (m.model === 'flash' && this.inFlash(a)) {
+        if (!load) return 0;
+        const R = m.ws + 1;
+        let extra = 0,
+          at = t;
+        const fl = m.fline || 8;
+        for (let L = Math.floor(a / fl), L1 = Math.floor((a + 4 * n - 1) / fl); L <= L1; L++) {
+          if (m.art) {
+            const r = this.dc8Get(L, m);
+            if (r >= 0) {
+              extra = Math.max(extra, r - (t + 1));
+              continue;
+            }
+          } else if (L === f.dbuf) continue;
+          let ready;
+          if (m.art && f.pf >= 0 && f.pfFrom >= at) {
+            // a prefetch that has not started yet waits for the data read
+            ready = Math.max(at, f.pfPort) + R;
+            f.pfFrom = ready;
+            f.pfReady = ready + R;
+            f.port = f.pfReady;
+          } else {
+            ready = Math.max(at, f.port) + R;
+            f.port = ready;
+          }
+          f.dbuf = L;
+          if (m.art) {
+            this.dc8Put(L, m, ready);
+            // dPf: the next 64-bit parts of the cache line are read after the part asked for
+            const D = m.dcLine || 32;
+            for (let k = L + 1; k <= L + (m.dPf || 0) && (k * fl) % D; k++)
+              if (this.dc8Get(k, m) < 0) {
+                f.port = Math.max(f.port, ready) + R;
+                this.dc8Put(k, m, f.port);
+              }
+          }
+          extra = Math.max(extra, ready - (t + 1));
+          at = ready;
+        }
+        return extra;
+      }
+      if (m.sFetch && a >= 0x20000000 && a < 0x40000000) {
+        // waits for a code fetch on the bus; with the code on the same bus also for the previous data access (the
+        // overlap of LDR/STR pairs is lost: F str_ldr, ldr_str)
+        const codeS = ins.addr >= 0x20000000 && ins.addr < 0x40000000,
+          s = Math.max(t, codeS ? f.sbus : f.sbusI);
+        f.sbus = Math.max(f.sbus, s + n);
+        return s - t;
+      }
+      return 0;
+    }
+    /** ART data cache of the prefetch-unit model: dLines lines of dcLine bytes (STM32G4: 8 × 4 × 64 bits, RM0440
+     *  3.3.4), LRU; a miss reads only the 64-bit part asked for, which is then valid in the line. */
+    /** When the cached 64-bit part L arrives(ed), -1 if it is not in the cache. */
+    /** Bus matrix (swPen, measured on STM32G474, X16 groups i, k, m): an access whose address phase falls in the
+     *  data phase of the previous access to another slave waits one cycle more when the previous access was itself
+     *  such a back-to-back access or when it is a store (F→S LDR pair: +2 per copy; F, S, NOP, NOP: 0; L, STR S: +1).
+     *  t: the address phase (a load or store pipelined after a load: one cycle before its start). */
+    slaveSwitch(ins, c, t, m) {
+      const cls = ins.cls,
+        st = cls === 'store' || cls === 'storem' || cls === 'fpstore' || cls === 'fpstorem' || cls === 'stored',
+        n = cls === 'loadm' || cls === 'storem' || cls === 'fploadm' || cls === 'fpstorem' ? ins.n || 1 : 1,
+        sl = this.slaveOf(c.ea >>> 0, m),
+        p = this.lsuLast;
+      const b2b = !!p && t <= p.s + p.n && t > p.s;
+      // the PPB is the core's private bus, not a slave of the bus matrix (G, G170: no penalty next to PPB accesses)
+      const pen = b2b && sl !== p.sl && sl !== 'ppb' && p.sl !== 'ppb' && (p.b2b || st) ? m.swPen : 0;
+      this.lsuLast = { s: t + pen, n, sl, b2b };
+      return pen;
+    }
+    /** Bus-matrix slave of a data address (STM32G4 memory map, RM0440 2.1, 2.2). */
+    slaveOf(a, m) {
+      if (a >= 0xe0000000) return 'ppb';
+      if (a >= 0x40000000) return 'per';
+      if (a >= 0x20018000) return 'ccm';
+      if (a >= 0x20014000) return 'sram2';
+      if (a >= 0x20000000) return 'sram1';
+      if (a >= 0x10000000) return 'ccm';
+      return 'flash';
+    }
+    dc8Get(L, m) {
+      const D = m.dcLine || 32,
+        fl = m.fline || 8,
+        e = this.dc8.get(Math.floor((L * fl) / D)),
+        p = Math.floor(((L * fl) % D) / fl);
+      if (!e || !(e.v & (1 << p))) return -1;
+      e.t = ++this.icTick;
+      return e.r[p];
+    }
+    dc8Put(L, m, ready) {
+      const D = m.dcLine || 32,
+        fl = m.fline || 8,
+        k = Math.floor((L * fl) / D),
+        p = Math.floor(((L * fl) % D) / fl);
+      let e = this.dc8.get(k);
+      if (!e) {
+        e = { v: 0, t: ++this.icTick, r: [0, 0, 0, 0, 0, 0, 0, 0] };
+        this.dc8.set(k, e);
+        if (this.dc8.size > m.dLines) {
+          let o = -1,
+            ot = Infinity;
+          for (const [kk, v] of this.dc8)
+            if (v.t < ot) {
+              ot = v.t;
+              o = kk;
+            }
+          this.dc8.delete(o);
+        }
+      }
+      e.v |= 1 << p;
+      e.r[p] = ready;
+      e.t = ++this.icTick;
+    }
+    ic8Has(L) {
+      return this.ic8.has(L);
+    }
+    ic8Hit(L) {
+      if (!this.ic8.has(L)) return false;
+      this.ic8.set(L, ++this.icTick);
+      return true;
+    }
+    ic8Put(L, m) {
+      this.ic8.set(L, ++this.icTick);
+      const cap = Math.floor((m.artLines * 16) / (m.fline || 8));
+      if (this.ic8.size > cap) {
+        let o = -1,
+          ot = Infinity;
+        for (const [k, v] of this.ic8)
+          if (v < ot) {
+            ot = v;
+            o = k;
+          }
+        this.ic8.delete(o);
+      }
+    }
     dataPenalty(addr) {
       const m = this.p.mem;
       if (m.model === 'cache') return this.cacheable(addr) ? (this.dc.touch(addr) ? 0 : m.miss) : 0;
-      if (m.model !== 'flash' || !this.inFlash(addr)) return 0;
+      if (m.model !== 'flash' || !this.inFlash(addr) || m.fetchQ > 0) return 0;
       if (!m.art) return m.ws;
       const line = addr >>> 4;
       if (this.dcache.has(line)) {
@@ -1114,6 +1653,9 @@
       this.prevBlocks = false;
       this.prevBranch = true;
       this.brPen = 0;
+      this.brHide = 0;
+      this.ppbStEnd = 0;
+      this.prevCls = '';
       this.lastLine = -1;
       this.irqCycles += cycles;
       this.reasonTotals.irq = (this.reasonTotals.irq || 0) + cycles;
@@ -1526,7 +2068,9 @@
     accountScalar(ins, pass, c) {
       const P = this.p,
         cls = ins.cls,
-        free = this.exFree;
+        free = this.exFree,
+        prevStart = this.lastStart,
+        prevCls = this.prevCls;
       let need = free,
         why = '';
       const fpen = this.fetchPenalty(ins);
@@ -1535,20 +2079,24 @@
         why = 'fetch';
       }
       // first instruction after a taken branch: a 32-bit instruction at a halfword address needs a second fetch
-      // before it can be decoded (alignP; TRM: P = 1…3 depending on the alignment and width of the target)
+      // before it can be decoded (alignP; TRM: P = 1…3 depending on the alignment and width of the target; brPMax 4
+      // on M4: POP {r4, pc} to 4n+2 measured one cycle longer than to 4n)
       if (this.brPen && ins.size === 4 && ins.addr & 2) {
-        const ap = Math.min(P.alignP || 0, 3 - this.brPen);
+        const ap = Math.min(P.alignP || 0, P.brPMax - this.brPen) - this.brHide;
         if (ap > 0) {
           need += ap;
           why = why || 'branch';
         }
       }
       this.brPen = 0;
+      this.brHide = 0;
       const isFP = cls.charCodeAt(0) === 102 && cls.charCodeAt(1) === 112;
       const isMem = isMemIns(ins);
       if (!pass) {
         this.finish(ins, need, need - free, why, 1, 0, false, fpen);
         this.exFree = need + 1;
+        this.ppbStEnd = 0;
+        this.prevCls = cls;
         this.prevLoad = false;
         this.prevBlocks = false;
         this.prev16 = ins.size === 2;
@@ -1594,6 +2142,22 @@
         need = this.fpuFree;
         why = 'fpu-busy';
       }
+      // PPB load (ppbLd; measured on M4, STM32G474: LDR of DWT_CYCCNT + STR 3 cycles, + VADD 3, after a STR 4)
+      const ppb = P.ppbLd && (cls === 'load' || cls === 'fpload') && c.ea >= 0xe0000000 && c.ea < 0xe0100000;
+      if (P.ppbLd && isMem) {
+        const t = ppb && this.stDone > this.lsuFree ? this.stDone : this.lsuFree;
+        if (t > need) {
+          need = t;
+          why = 'load';
+        }
+      }
+      // PPB store (ppbSt; measured on M4, STM32G474): the next instruction, if it writes a core register and is not a
+      // load or store, waits ppbSt cycles (STR to NVIC_IPR + ADDS or MOV 3 cycles, + NOP or another such STR 2)
+      if (this.ppbStEnd > need && !isMem && !isFP && ins.wi.length) {
+        need = this.ppbStEnd;
+        why = 'load';
+      }
+      this.ppbStEnd = 0;
       const start = need,
         stall = start - free - fpen;
       let ex = 1,
@@ -1603,14 +2167,16 @@
         bpen = 0,
         extra = 0;
       const taken = c.taken;
-      // LDR/STR pipelining (TRM M3 3.3.2, M4 3.3.3): a load, STR with register offset or STREX right after a load
-      // (or STREX) costs one cycle less, unless its address uses the destination of that load
+      // LDR/STR pipelining (TRM M3 3.3.2, M4 3.3.3): a load, STR or STREX right after a load (or STREX) costs one
+      // cycle less, unless its address uses the destination of that load (STR with an immediate offset and VSTR:
+      // 0 cycles with stPipe)
       const pipeOK =
         P.ldPipelined < P.ldCycles &&
         this.prevLoad &&
         !this.prevBlocks &&
         (this.prevLoadDst < 0 || ar.indexOf(this.prevLoadDst) < 0);
-      let strex = false;
+      let strex = false,
+        stUnal = false;
       switch (cls) {
         case 'alu': {
           // MRS/MSR and barriers (M0 4, M0+ 3; M3/M4: MRS/MSR 1, DMB/DSB 1+B, ISB 1+P)
@@ -1618,7 +2184,8 @@
           if (c0 === 109 || c0 === 100 || c0 === 105) {
             const mn = ins.mn;
             if (mn === 'mrs' || mn === 'msr') ex = P.sysCycles;
-            else if (mn === 'dmb' || mn === 'dsb') ex = P.barrierCycles;
+            else if (mn === 'dmb') ex = P.barrierCycles;
+            else if (mn === 'dsb') ex = P.barrierCycles + (P.dsbSt ? Math.max(0, this.stDone - start) : 0);
             else if (mn === 'isb') {
               ex = P.barrierCycles;
               if (P.arch !== 'v6m') bpen = P.bxP;
@@ -1664,11 +2231,19 @@
           break;
         case 'div': {
           // 2 to 12 cycles; "Minimum time is for cases of divisor larger than dividend and divisor of zero" (TRM M3
-          // r2p0 tab. 18-1 note e); in between 2 + ceil(b/4), b = difference of the operand lengths in bits (model)
+          // r2p0 tab. 18-1 note e). M3: in between 2 + ceil(b/4), b = difference of the operand lengths in bits
+          // (model). M4 (divQ, measured on STM32G474: 1000/999 5, 0x100/0x10 6, 0xFFFF/0xFF 7, 0xFFFFFF/0xFF 9,
+          // 1000/7 6, 0xFFFFFFFF/3 12, 7/1000 3, divisor 0 2; SDIV takes the magnitudes): 4 + ceil(q/4), q = length of
+          // the quotient in bits, 3 for a zero quotient
           const a = Math.abs(c.divA),
             b = Math.abs(c.divB);
-          const bits = b ? Math.max(0, 32 - Math.clz32(a) - (32 - Math.clz32(b))) : 0;
-          ex = Math.min(P.divMax, Math.max(P.divMin, 2 + Math.ceil(bits / 4)));
+          if (P.divQ) {
+            const q = b ? Math.floor(a / b) : 0;
+            ex = !b ? P.divMin : !q ? P.divMin + 1 : Math.min(P.divMax, 4 + Math.ceil((32 - Math.clz32(q)) / 4));
+          } else {
+            const bits = b ? Math.max(0, 32 - Math.clz32(a) - (32 - Math.clz32(b))) : 0;
+            ex = Math.min(P.divMax, Math.max(P.divMin, 2 + Math.ceil(bits / 4)));
+          }
           lat = ex;
           wcls = 'div';
           break;
@@ -1677,10 +2252,14 @@
         case 'fpload': {
           // LDR PC is always blocking: 2 cycles for the load + 3 for the pipeline reload (TRM M3 3.3.2, M4 3.3.3)
           const ldpc = ins.br === 'ldrpc';
-          const pipe = pipeOK && !ins.wb && !ldpc;
+          const pipe = pipeOK && (!ins.wb || P.ldWbPipe) && !ldpc;
           ex = pipe ? P.ldPipelined : cls === 'fpload' ? P.fpLdCycles : P.ldCycles;
           if (P.ioPort && this.ioPortAddr(c.ea)) ex = 1;
           lat = ex;
+          if (ppb) {
+            lat += P.ppbLd;
+            this.lsuFree = start + ex + P.ppbLd;
+          }
           wcls = 'load';
           extra += this.unaligned(ins, c) + this.dataPenalty(c.ea);
           if (ldpc && taken) bpen = P.ldPcP;
@@ -1690,18 +2269,22 @@
         case 'store':
           // STREX (and STLEX) has a result register and is timed like LDR: 2 cycles, pipelined (TRM M3 3.3.2, M4 3.3.3)
           strex = ins.wi.length > 0 && !ins.wb;
-          if (strex) {
+          stUnal = P.stUnalLd && !strex && this.unaligned(ins, c) > 0;
+          if (strex || stUnal) {
             ex = pipeOK ? P.ldPipelined : P.ldCycles;
-            lat = ex;
-            wcls = 'load';
+            if (strex) {
+              lat = ex;
+              wcls = 'load';
+            }
           } else if (ins.regoff) ex = pipeOK ? P.ldPipelined : P.stRegCycles;
-          else ex = P.stImmCycles;
+          else ex = pipeOK && P.stPipe ? 0 : P.stImmCycles;
           if (P.ioPort && this.ioPortAddr(c.ea)) ex = 1;
           // unaligned word or halfword loads or stores add 1 or 2 cycles (TRM M3 3.3.2, M4 3.3.3)
           extra += this.unaligned(ins, c);
           break;
         case 'fpstore':
-          ex = P.fpStCycles;
+          // VSTR after VLDR/LDR: 0 with stPipe (measured on M4: VLDR + VSTR 2, VSTR + VLDR 2)
+          ex = pipeOK && P.stPipe ? 0 : P.fpStCycles;
           occ = ex;
           break;
         case 'loadd':
@@ -1720,12 +2303,15 @@
           break;
         case 'loadm':
           ex = 1 + ins.n;
+          // continued after an exception (nvic.js rollback): only the part it had not run yet
+          if (c.contCredit && c.contCredit.pc === ins.addr) ex = Math.max(1, ex - c.contCredit.c);
           lat = ex;
           wcls = 'load';
           if (ins.br === 'ret' && taken) bpen = P.popPcP;
           break; // POP{..,PC}: M3/M4 1+N+P (P = 3, like LDR PC), M0 4+N, M0+ 3+N
         case 'storem':
           ex = 1 + ins.n;
+          if (c.contCredit && c.contCredit.pc === ins.addr) ex = Math.max(1, ex - c.contCredit.c);
           break;
         case 'fploadm':
         case 'fpstorem':
@@ -1747,7 +2333,8 @@
           // forwarded in decode (V7BR): B, B<c>, CBZ/CBNZ, BL, and BX LR unless the previous instruction wrote LR
           const br = ins.br;
           if (br === 'bl') bpen = P.blP;
-          else if (br === 'b' || br === 'cb') bpen = P.branchP;
+          else if (br === 'b') bpen = P.branchP;
+          else if (br === 'cb') bpen = P.cbP || P.branchP;
           else if (br === 'ret') bpen = this.ir[14] > 0 && this.ir[14] >= start ? P.bxP : P.branchP;
           else bpen = P.bxP;
           break;
@@ -1813,19 +2400,47 @@
         default:
           break;
       }
+      // data accesses on a path shared with instruction fetch (prefetch-unit memory model)
+      if (P.mem.fetchQ > 0 && isMem && pass) extra += this.busData(ins, c, start, P.mem);
+      if (P.mem.swPen && isMem && pass) extra += this.slaveSwitch(ins, c, start - (pipeOK ? 1 : 0), P.mem);
       if (ins.dp && !P.hasDP) this.dpWarn++;
+      // exception return (EXC_RETURN loaded into PC, excRetFold): the pipeline reload is part of irqExit / irqTail and
+      // BX LR itself too (measured on M4: thread code 10 cycles after the start of BX LR, 10 after the end of the
+      // loads of POP {r4, pc}); nvic.js Exc.ret adds irqExit
+      if (c.excRet && P.excRetFold) {
+        bpen = 0;
+        if (cls === 'branch') ex = 0;
+      }
       ex += extra;
       if (extra) this.memCycles += extra;
       this.writeResults(ins, start, lat, ex, wcls);
       if (occ) this.fpuFree = start + occ;
       this.finish(ins, start, stall, why, ex, bpen, isFP, fpen);
       this.exFree = start + ex + bpen;
-      this.prevLoad = ((cls === 'load' || cls === 'fpload') && !ins.wb && ins.br !== 'ldrpc') || strex;
+      // the data phase of a store follows its address phase (TRM M4 3.3.3: "performed at the same time as the next
+      // instruction is executing")
+      if (
+        (P.ppbLd || P.dsbSt) &&
+        (cls === 'store' || cls === 'fpstore' || cls === 'storem' || cls === 'fpstorem' || cls === 'stored')
+      )
+        this.stDone = start + ex + 1;
+      if (P.ppbSt && cls === 'store' && c.ea >= 0xe0000000 && c.ea < 0xe0100000) this.ppbStEnd = start + ex + P.ppbSt;
+      this.prevLoad =
+        ((cls === 'load' || cls === 'fpload') && (!ins.wb || P.ldWbPipe) && ins.br !== 'ldrpc') || strex || stUnal;
       this.prevLoadDst = (cls === 'load' || strex) && ins.wi.length ? ins.wi[0] : -1;
       this.prevBlocks = cls === 'store' && ins.regoff;
       this.prev16 = ins.size === 2;
       this.prevBranch = taken;
-      this.brPen = taken ? bpen : 0;
+      // a taken branch or ISB: the next instruction is fetched anew
+      this.brPen = bpen;
+      // brSpec (measured on M4): a branch that waited in decode behind VSTM/VLDM has fetched its target already, so a
+      // 32-bit target at 4n+2 costs that many cycles less (VSTMIA + BNE: no penalty; CMP + BNE and, in
+      // arm_bitreversal_32, STR [Rn,Rm] + BCC: +1)
+      this.brHide =
+        bpen && P.brSpec && ins.target >= 0 && (prevCls === 'fpstorem' || prevCls === 'fploadm')
+          ? Math.max(0, start - prevStart - 1)
+          : 0;
+      this.prevCls = cls;
     }
     writeResults(ins, start, lat, ex, wcls) {
       const P = this.p,
@@ -1842,7 +2457,7 @@
       if (ins.wb && ins.ar.length) {
         const b = ins.ar[0];
         this.ir[b] = start + 1;
-        this.ia[b] = start + 1 + P.aguPenalty;
+        this.ia[b] = start + 1 + (P.wbAgu ? P.aguPenalty : 0);
         this.iw[b] = 'alu';
       }
       // fa: kiedy wynik może być akumulatorem VMLA/VFMA (wynik MAC: fpMacAccLat, inne wyniki FPU: o cykl wcześniej)
@@ -1855,9 +2470,12 @@
       }
       if (ins.wf) this.flagsReady = start + 1;
       if (ins.wfp) this.fpflagsReady = start + lat;
+      else if (P.vmrsWait && wcls === 'fpu' && FP_FLAG_CLS.has(cls))
+        this.fpflagsReady = Math.max(this.fpflagsReady, start + lat);
     }
     finish(ins, start, stall, why, ex, bpen, isFP, fpen) {
       const before = this.exFree;
+      this.lastFree = before;
       this.lastStart = start;
       this.lastCost = start - before + ex + bpen;
       this.nIns++;
@@ -2317,5 +2935,8 @@
     provenance,
     PROVENANCE,
     SRC_LABEL,
+    MEM_DEF,
+    MEM_G4,
+    MEM_META,
   };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

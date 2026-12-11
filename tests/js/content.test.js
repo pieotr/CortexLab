@@ -213,3 +213,43 @@ test('CMSIS catalog and topics reference real functions', () => {
     assert.ok(names.has(fn), fn);
   }
 });
+
+test('CMSIS catalog shows the Cortex-M API, not the Neon variants of the headers', () => {
+  const fn = (n) => CL.CMSIS_CATALOG.funcs.find((f) => f.n === n);
+  assert.match(fn('arm_rfft_fast_f32').s, /float32_t \* pOut, uint8_t ifftFlag\);$/);
+  assert.match(fn('arm_cfft_f32').s, /float32_t \* p1, uint8_t ifftFlag, uint8_t bitReverseFlag\);$/);
+  assert.match(fn('arm_cfft_q15').s, /q15_t \* p1, uint8_t ifftFlag, uint8_t bitReverseFlag\);$/);
+  assert.doesNotMatch(fn('arm_rfft_q31').s, /tmp|ifftFlag/);
+  assert.equal(fn('arm_biquad_cascade_df2T_compute_coefs_f32'), undefined, 'Neon-only function');
+  assert.match(fn('arm_biquad_cascade_df1_mve_init_f32').b, /Helium/);
+});
+
+test('ISA: Thumb-2-only forms inside ARMv6-M entries are marked M3+', () => {
+  // TRM Cortex-M0 DDI0432C tab. 3-1: tylko LDM Rn!/LDM Rn (Rn na liście), STM Rn!, LDR [Rn, #imm]/[Rn, Rm], CPSID/CPSIE i
+  const t2 = /LSL #n\]|\], #off|\]!|DB Rn!|CPSID f/;
+  for (const e of CL.ISA.list.filter((x) => x.isa === 'v6m')) {
+    for (const s of e.syn) if (t2.test(s)) assert.match(s, /M3\+/, `${e.m}: ${s}`);
+  }
+});
+
+test('ISA: FPU compare, low-overhead loops and IT on M55 say what the sources say', () => {
+  const e = (m) => CL.ISA.list.find((x) => x.m === m);
+  // „mniejsze” po VCMP: MI (N=1); LT (N!=V) jest prawdą także dla NaN (C=V=1)
+  assert.match(e('VCMP').ex, /\nbmi /);
+  assert.doesNotMatch(e('VCMP').ex, /\nblt /);
+  // TRM Cortex-M55 101051, 3.6: LO_BRANCH_INFO po resecie wyłączone (CCR.LOB)
+  assert.match(e('LE').n, /LOB/);
+  assert.match(e('LE').n, /CCR/);
+  // SOG Cortex-M55 102692: IT to zwykła instrukcja ALU (klasa dual-issue), nie CSEL
+  assert.doesNotMatch(e('IT').cy.m55, /CSEL/);
+});
+
+test('interrupt lesson: M3/M4 latencies follow TRM 3.9.2, M55 is marked as an estimate', () => {
+  const html = CL.Lessons.list.find((l) => l.id === 'przerwania').html;
+  assert.match(html, /<td>M3<\/td><td class="n">12<\/td><td class="n">12<\/td><td class="n">6<\/td>/);
+  assert.match(
+    html,
+    /<td>M4<\/td><td class="n">12 [^<]*29\)<\/td><td class="n">10 [^<]*27\)<\/td><td class="n">6<\/td>/,
+  );
+  assert.match(html, /<td>M55<\/td><td class="n">≈12\*<\/td>/);
+});

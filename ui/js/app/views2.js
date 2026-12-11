@@ -442,8 +442,10 @@
     if (core.hasFPU && !core.m55 && !core.dual)
       P2.push(
         ['fpOoo', 'liczby całkowite w cieniu VFMA/VDIV', '1 = tak (ACTLR.DISOOFP = 0), 0 = nie'],
-        ['fpStCycles', 'VSTR', 'cykle (GCC: 1, tabela TRM: 2)'],
+        ['fpStCycles', 'VSTR', 'cykle (pomiar na M4 i GCC: 1, tabela TRM: 2)'],
       );
+    if (core.irqLazySave !== undefined && !core.m55)
+      P2.push(['irqLazySave', 'leniwe odłożenie FPU w ISR', 'cykle, przy pierwszej instrukcji FPU procedury']);
     if (core.dual)
       P2.push(
         ['bpMispredict', 'błędna predykcja skoku', 'cykle'],
@@ -487,7 +489,22 @@
         <h3 class="mt">Pamięć programu</h3>
         <div class="row memrow"><label class="fld">Model <select id="memM"><option value="ideal"${mem.model === 'ideal' ? ' selected' : ''}>idealna (RAM, trafienia ART)</option><option value="flash"${mem.model === 'flash' ? ' selected' : ''}>flash + wait-state'y + ART</option><option value="cache"${mem.model === 'cache' ? ' selected' : ''}>cache I/D (M7)</option><option value="tcm"${mem.model === 'tcm' ? ' selected' : ''}>TCM (bez oczekiwania)</option></select></label>
         <label class="fld sm" data-tip="Model „flash”: cykle oczekiwania na odczyt z flash przy danym zegarze (np. STM32F4 przy 168 MHz: 5).">wait-states <input id="memWs" type="number" min="0" max="15" value="${mem.ws}"></label><label class="ck" data-tip="Model „flash”: akcelerator ART (bufor prefetch i cache instrukcji STM32) ukrywa większość wait-state'ów."><input type="checkbox" id="memArt"${mem.art ? ' checked' : ''}> ART</label>
-        <label class="fld sm" data-tip="Model „cache I/D” (M7): koszt chybienia w cyklach.">chybienie cache [cykle] <input id="memMiss" type="number" min="0" max="100" value="${mem.miss}"></label></div>
+        <label class="fld sm" data-tip="Model „cache I/D” (M7): koszt chybienia w cyklach.">chybienie cache [cykle] <input id="memMiss" type="number" min="0" max="100" value="${mem.miss}"></label>${
+          core.id === 'm4' && TMd().MEM_G4
+            ? `<button class="btn sm" id="memG4" data-tip="Flash STM32G4 z ART i modelem jednostki pobierania, dopasowany do pomiarów na NUCLEO-G474RE; wait-state'y według zegaru modelu (RM0440, zakres 1 boost).">STM32G4 (NUCLEO-G474RE)</button>`
+            : ''
+        }</div>
+        ${
+          TMd().MEM_META
+            ? `<details class="memadv mt"><summary>Zaawansowane: jednostka pobierania i magistrale (model „flash”)</summary><p class="sub">Parametry dopasowane do pomiarów na NUCLEO-G474RE. „bufor pobrań” 0 wyłącza model jednostki pobierania (prostszy model linii 128-bit). Wartość STM32G4 w nawiasie.</p><table class="tbl ptab"><tbody>${TMd()
+                .MEM_META.filter((x) => x.key !== 'ws')
+                .map((x) => {
+                  const sk = x.src || 'model';
+                  return `<tr><td>${esc(x.label)} <span class="src src-${sk}" title="źródło wartości STM32G4">${esc(TMd().SRC_LABEL[sk] || sk)}</span><br><small class="muted">${esc(x.ref || '')}${x.note ? ' · ' + esc(x.note) : ''}</small></td><td class="nw"><input type="number" class="sm" data-mp="${x.key}" min="${x.min}" max="${x.max}" step="${x.step || 1}" value="${mem[x.key] != null ? mem[x.key] : 0}" aria-label="${esc(x.label)}"> <small class="muted">(${x.g4})</small></td></tr>`;
+                })
+                .join('')}</tbody></table></details>`
+            : ''
+        }
         <div class="scroll"><table class="tbl ptab">${paramGroups(P2)
           .map(
             (g) =>
@@ -502,7 +519,7 @@
         <div class="row"><button class="btn" id="cpReset">Przywróć wartości domyślne</button><button class="btn pri" id="cpApply">Zastosuj i przelicz</button></div>
       </div>
     </div>
-    <div class="panel"><h2>Skąd biorą się liczby</h2><p>Rdzenie M0, M0+, M3, M4 i M33 są modelowane jako potok in-order (scoreboard): instrukcja startuje, gdy wolny jest etap wykonania (i FPU, jeśli go używa), a jej argumenty są gotowe. Dla M0, M0+, M3 i M4 czasy instrukcji pochodzą z dokumentacji technicznej ARM (Technical Reference Manual), a latencje FPU M4 z modelu potoku w GCC (<code>gcc/config/arm/cortex-m4-fpu.md</code>). ARM nie publikuje czasów instrukcji dla M33, więc model używa wartości M4.</p>
+    <div class="panel"><h2>Skąd biorą się liczby</h2><p>Rdzenie M0, M0+, M3, M4 i M33 są modelowane jako potok in-order (scoreboard): instrukcja startuje, gdy wolny jest etap wykonania (i FPU, jeśli go używa), a jej argumenty są gotowe. Dla M0, M0+, M3 i M4 czasy instrukcji pochodzą z dokumentacji technicznej ARM (Technical Reference Manual), a latencje FPU M4 z modelu potoku w GCC (<code>gcc/config/arm/cortex-m4-fpu.md</code>). Model M4 sprawdzono na płytce NUCLEO-G474RE (STM32G474RE, Cortex-M4F r0p1): tam, gdzie płytka różni się od TRM (np. VSTR i VMOV między rejestrami: 1 cykl zamiast 2, POP {pc} do 32-bitowej instrukcji pod 4n+2: P = 4), model idzie za pomiarem, a parametr ma źródło <b>pomiary</b>. ARM nie publikuje czasów instrukcji dla M33, więc model używa wartości M4, także tych zmierzonych. Co płytka pokazała i czego model jeszcze nie liczy: lekcja „Co pokazała płytka NUCLEO-G474RE” (Nauka, rdzeń M4) i panel „Pewność modelu” w zakładce Analiza.</p>
       <p>Cortex-M7 wydaje do dwóch instrukcji na cykl. ARM nie publikuje dla niego tabel, więc reguły parowania i latencje pochodzą z niezależnych pomiarów na STM32H730, uzupełnionych modelem <code>gcc/config/arm/cortex-m7.md</code>. Kara za błędną predykcję skoku to założenie. Opóźnienie wejścia w przerwanie pochodzi z publikacji ARM; wyjście i koszt odkładania FPU to założenia.</p>
       <p>Przy każdym parametrze w tabeli obok widać źródło wartości domyślnej: <b>TRM</b>, <b>ARM</b> (inne publikacje ARM), <b>GCC</b> (model potoku), <b>pomiary</b>, <b>typowe</b> (taktowanie rodziny STM32) albo <b>założenie</b>. Trend i różnice między wariantami są wiarygodne; liczby bezwzględne sprawdzaj na płytce licznikiem <code>DWT-&gt;CYCCNT</code>. Pełna lista źródeł: <code>docs/SOURCES.md</code>.</p></div>
   </section>`;
@@ -612,7 +629,24 @@
         art: U.$('#memArt').checked,
         miss: +U.$('#memMiss').value,
       });
+      U.$$('[data-mp]', el).forEach((i) => {
+        const v = Number(i.value);
+        core.mem[i.dataset.mp] = Number.isFinite(v) ? Math.min(Number(i.max), Math.max(Number(i.min), v)) : 0;
+      });
     };
+    const g4b = U.$('#memG4', el);
+    if (g4b)
+      g4b.onclick = async () => {
+        readCore();
+        const f = core.clockMHz;
+        core.mem = Object.assign({}, core.mem, TMd().MEM_G4, {
+          ws: f <= 34 ? 0 : f <= 68 ? 1 : f <= 102 ? 2 : f <= 136 ? 3 : 4,
+        });
+        save();
+        await A.reanalyze();
+        A.render();
+        U.toast(`Pamięć: STM32G4, ${core.mem.ws} WS przy ${f} MHz, ART`, 'ok');
+      };
     U.$('#cpApply', el).onclick = async () => {
       readCore();
       save();
@@ -673,7 +707,7 @@
       ],
     ],
     ['Helium (MVE)', ['mveIntLat', 'mveMulLat', 'mveLdLat', 'mveRedLat', 'mveRedAccLat', 'gatherFwd']],
-    ['Przerwania', ['irqEntry', 'irqExit', 'irqTail', 'irqLazyFp']],
+    ['Przerwania', ['irqEntry', 'irqExit', 'irqTail', 'irqLazyFp', 'irqLazySave']],
   ];
   /** Wiersze parametrów [id, etykieta, opis] w grupach z PARAM_GROUPS (kolejność grup i wierszy z tabeli grup);
    *  parametr spoza grup trafia do „Inne”. Puste grupy znikają. */
@@ -710,7 +744,7 @@
       ['dpAddLat', 'VADD.F64 latencja', 'podwójna precyzja jest iteracyjna'],
       ['dpMulLat', 'VMUL.F64 latencja', ''],
       ['dpDivLat', 'VDIV.F64 latencja', ''],
-      ['mveIntLat', 'Helium: operacja całkowita', 'latencja ponad 2 takty (beaty)'],
+      ['mveIntLat', 'Helium: operacja całkowita', 'latencja ponad 2 takty'],
       ['mveMulLat', 'Helium: mnożenie', ''],
       ['mveLdLat', 'Helium: VLDR → użycie', ''],
       ['mveRedLat', 'Helium: redukcja (VADDV, VMLADAV…)', ''],

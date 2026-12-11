@@ -538,7 +538,7 @@
       }
       switch (a) {
         case 0xe0001004:
-          return Math.floor(timer.now()) >>> 0; // DWT->CYCCNT
+          return Math.floor(timer.ppbNow(cpu.curIns())) >>> 0; // DWT->CYCCNT
         case 0xe0001000:
           return sys.dwtCtrl;
         case 0xe000edfc:

@@ -8,7 +8,9 @@
 
   const TABS = [
     ['kod', 'Kod'],
+    ['przeglad', 'Przegląd'],
     ['porownanie', 'Porównanie'],
+    ['analiza', 'Analiza'],
     ['wyjscia', 'Wyjścia'],
     ['potok', 'Potok'],
     ['przerwania', 'Przerwania'],
@@ -22,8 +24,7 @@
     ['nauka', 'Nauka'],
     ['ustawienia', 'Ustawienia'],
   ];
-  const TAB_GROUP_START = new Set(['cmsis', 'instrukcje', 'ustawienia']);
-  const MODEL_VER = 3; // 3: P skoków M3/M4/M33 (bxP, popPcP, alignP), fpOoo
+  const MODEL_VER = 4; // 3: P skoków M3/M4/M33 (bxP, popPcP, alignP), fpOoo; 4: poprawki z TRM (irqExit M4 itd.)
   const TM = CL.Timing;
   function freshModel(id) {
     return JSON.parse(JSON.stringify(TM.CORES[id] || TM.CORES.m4));
@@ -253,6 +254,7 @@
       v.innerHTML = `<div class="band"><div class="err">Błąd widoku: ${U.esc(e.message)}</div></div>`;
     }
     U.toastPos(); // inna zakładka: pasek uruchomienia pojawił się albo zniknął
+    if (CL.Shell && CL.Shell.badges) CL.Shell.badges();
   }
   CL.App.setTab = setTab;
   CL.App.render = render;
@@ -373,7 +375,8 @@
     const overMsg = over.length
       ? `Przeciążenie przerwaniami w ${over.length === 1 ? 'buildzie' : `${over.length} buildach`} ${over.map(buildLabel).join(', ')} — program główny nie kończy pracy (przyczyna w zakładce Przerwania).`
       : '';
-    if (!failed && !over.length) U.toast(`Gotowe: ${total} buildów`, 'ok');
+    const toOverview = S.tab !== 'przeglad' ? { label: 'Wnioski →', run: () => setTab('przeglad') } : null;
+    if (!failed && !over.length) U.toast(`Gotowe: ${total} buildów`, 'ok', toOverview);
     else if (!failed) U.toast(`Gotowe: ${total} buildów. ${overMsg}`, 'warn');
     else
       U.toast(
@@ -598,16 +601,23 @@
     };
   }
   CL.App.showOffline = showOffline;
+  /** Otwiera przykład jak lista „Otwórz przykład” w zakładce Kod (paleta poleceń, Przegląd). */
+  async function openExample(id) {
+    const ex = EX.byId(id);
+    if (!ex) return;
+    if (!(await CL.Projects.replaceCode(ex.title, () => loadExample(id, true)))) return;
+    if (S.tab !== 'kod') setTab('kod');
+    else render();
+    if (CL.DEMO && CL.DEMO.examples[id]) runAll({ demo: !R.helper.online });
+  }
+  CL.App.openExample = openExample;
 
   // ------------------------------------------------------------------ init
   async function init() {
     U.initTips();
     const nav = U.$('.tabs');
-    // grupy: praca z kodem | narzędzia | materiały | ustawienia (separator przed pierwszą zakładką grupy)
-    nav.innerHTML = TABS.map(
-      ([id, l]) =>
-        `${TAB_GROUP_START.has(id) ? '<span class="tsep" aria-hidden="true"></span>' : ''}<button role="tab" id="tab-${id}" data-tab="${id}" aria-selected="false" aria-controls="view" tabindex="-1">${l}</button>`,
-    ).join('');
+    // panel nawigacji z grupami i ikonami, paleta poleceń, motyw, skróty (shell.js)
+    CL.Shell.init();
     U.$('#view').setAttribute('role', 'tabpanel');
     nav.addEventListener('click', (e) => {
       const b = e.target.closest('button[data-tab]');
@@ -617,7 +627,14 @@
     nav.addEventListener('keydown', (e) => {
       const bs = [...nav.querySelectorAll('button[data-tab]')];
       const i = bs.indexOf(document.activeElement);
-      const keys = { ArrowRight: i + 1, ArrowLeft: i - 1 + bs.length, Home: 0, End: bs.length - 1 };
+      const keys = {
+        ArrowRight: i + 1,
+        ArrowDown: i + 1,
+        ArrowLeft: i - 1 + bs.length,
+        ArrowUp: i - 1 + bs.length,
+        Home: 0,
+        End: bs.length - 1,
+      };
       if (i < 0 || !(e.key in keys)) return;
       e.preventDefault();
       const b = bs[keys[e.key] % bs.length];

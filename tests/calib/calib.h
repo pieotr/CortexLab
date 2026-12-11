@@ -18,7 +18,9 @@ extern "C" {
 
 #define CALIB_N1 4
 #define CALIB_N2 20
-#define CALIB_MAX 128 /* górna granica liczby przypadków (faktyczna: calib_ncases) */
+#ifndef CALIB_MAX
+#  define CALIB_MAX 128 /* górna granica liczby przypadków (faktyczna: calib_ncases); g474_cases.h: 384 */
+#endif
 
 /* liczba przypadków na tym rdzeniu (zależy od -mcpu/-mfpu: Thumb-2, DSP, FPU) */
 extern const uint32_t calib_ncases;

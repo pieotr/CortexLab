@@ -18,7 +18,7 @@
   <tr><td>Cortex-M3, M4</td><td class="n">3 (+ prefetch)</td><td>1 / cykl</td><td>1 + P (P = 1…3): B, BL, BX LR 2 cykle; BX Rm, MOV PC 3; LDR PC, POP {pc} P = 3</td></tr>
   <tr><td>Cortex-M33</td><td class="n">3</td><td>1 / cykl</td><td>ARM nie publikuje; model przyjmuje jak M4</td></tr>
   <tr><td>Cortex-M7</td><td class="n">6</td><td>do 2 / cykl (dual-issue)</td><td>trafiona predykcja: 1 cykl, skok może iść w parze z inną instrukcją; chybiona: kilka cykli (ARM nie publikuje dokładnej wartości, model przyjmuje 7)</td></tr>
-  <tr><td>Cortex-M55</td><td class="n">4</td><td>do 2 / cykl tylko dla par instrukcji 16-bitowych; Helium: wektor 128-bit w 2 taktach</td><td>B: 2 cykle, przewidziany skok wstecz i LE: bez kary (Arm Cortex-M55 Software Optimization Guide)</td></tr></tbody></table>
+  <tr><td>Cortex-M55</td><td class="n">4 (FPU i Helium: 5)</td><td>do 2 / cykl tylko dla par instrukcji 16-bitowych; Helium: wektor 128-bit w 2 taktach</td><td>B: 2 cykle, przewidziany skok wstecz i LE od drugiej iteracji: bez kary (Arm Cortex-M55 Software Optimization Guide)</td></tr></tbody></table>
   <p>Potok psują trzy rzeczy. <b>Zależności</b>: instrukcja potrzebuje wyniku, którego jeszcze nie ma. <b>Instrukcje wielocyklowe</b>: LDR, dzielenie, VDIV, PUSH z wieloma rejestrami. <b>Skoki</b>: po wykonanym skoku pobrane instrukcje idą do kosza i potok napełnia się od nowa.</p>`,
       widget: {
         variants: [
@@ -55,7 +55,7 @@
       },
       after: `<p><b>Dlaczego zależne ADD nie są wolniejsze na M0–M4?</b> Każda instrukcja ALU (ADD, SUB, AND, MOV…) trwa 1 cykl, a jej wynik jest przekazywany prosto na wejście ALU w następnym cyklu (forwarding, bypass). Kolejna instrukcja nie czeka na zapis do rejestru, więc łańcuch zależnych ADD idzie z prędkością 1 instrukcja na cykl, tak samo jak niezależne. Potwierdza to tabela czasów w dokumentacji technicznej Cortex-M4 (ADD: 1 cykl) i model potoku M4 w GCC („ALU and multiply is one cycle”).</p>
   <p><b>Kiedy zależność kosztuje?</b> Na M3/M4 wtedy, gdy wynik ALU jest użyty jako <b>adres</b> odczytu lub zapisu w następnej instrukcji: do generatora adresu nie ma ścieżki forwardingu, więc dochodzi 1 cykl (wariant „ADD → adres odczytu”). Kosztują też zależności od odczytu z pamięci, wyników FPU i dzielenia. Na M7 różnica jest widoczna od razu: niezależne ADD idą parami (2 na cykl), zależne nie.</p>
-  <p>W pętli z trzech instrukcji wykonany skok kosztuje na M3/M4 1+P cykli (P to ponowne napełnienie potoku, 1–3 zależnie od wyrównania celu), czyli większość czasu iteracji. Dlatego rozwijanie pętli tyle daje. Zmień rdzeń w nagłówku lekcji i porównaj.</p>`,
+  <p>W pętli z trzech instrukcji wykonany skok kosztuje na M3/M4 1+P cykli (P to ponowne napełnienie potoku, 1–3 zależnie od wyrównania celu i tego, czy adres jest znany wcześnie), czyli połowę czasu iteracji (2 z 4 cykli), a na M0 3 z 5. Dlatego rozwijanie pętli tyle daje. Zmień rdzeń w nagłówku lekcji i porównaj.</p>`,
     },
     {
       id: 'load',
@@ -69,7 +69,7 @@
             label: '4 odczyty razem, potem liczenie',
             asm: 'ldr r0, [r4]\nldr r1, [r4, #4]\nldr r2, [r4, #8]\nldr r3, [r4, #12]\nadds r0, r0, r1\nadds r2, r2, r3',
             c: ['x0 = p[0];', 'x1 = p[1];', 'x2 = p[2];', 'x3 = p[3];', 's0 = x0 + x1;', 's1 = x2 + x3;'],
-            csrc: 'float x0 = p[0], x1 = p[1], x2 = p[2], x3 = p[3];   /* najpierw wszystkie odczyty */\ns0 = x0 + x1; s1 = x2 + x3;',
+            csrc: 'int32_t x0 = p[0], x1 = p[1], x2 = p[2], x3 = p[3];   /* najpierw wszystkie odczyty */\ns0 = x0 + x1; s1 = x2 + x3;',
           },
           {
             id: 'l_mixed',
@@ -124,7 +124,7 @@
           },
         ],
       },
-      after: `<p>GCC przy <code>-O2</code>/<code>-O3</code> <b>nie rozwija</b> pętli o nieznanej liczbie iteracji, chyba że dodasz <code>-funroll-loops</code>. Clang dla rdzeni Cortex-M rozwija takie pętle już przy -O2 (sprawdzone dla clang 18). Na M7 predyktor skoków zwykle ukrywa koszt skoku w pętli, więc zysk z rozwinięcia bierze się głównie z niezależnych akumulatorów i parowania instrukcji.</p>`,
+      after: `<p>GCC przy <code>-O2</code>/<code>-O3</code> <b>nie rozwija</b> pętli o nieznanej liczbie iteracji, chyba że dodasz <code>-funroll-loops</code>. Clang dla rdzeni Cortex-M rozwija takie pętle już przy -O2 (zwykle ×4; sprawdzone dla clang 18 i 23). Na M7 predyktor skoków zwykle ukrywa koszt skoku w pętli, więc zysk z rozwinięcia bierze się głównie z niezależnych akumulatorów i parowania instrukcji.</p>`,
     },
     {
       id: 'tryby',
@@ -174,7 +174,7 @@
   <tr><td><code>-O0</code></td><td>Każda zmienna żyje na stosie, każde wyrażenie to odczyt, obliczenie, zapis. Wygodne w debugowaniu, zwykle kilka razy wolniejsze od -O2.</td></tr>
   <tr><td><code>-O1</code></td><td>Zmienne w rejestrach, proste optymalizacje, inline funkcji wołanych raz.</td></tr>
   <tr><td><code>-O2</code></td><td>Szeregowanie instrukcji pod potok danego rdzenia (modele cortex-m4.md, cortex-m7.md w GCC), inline małych funkcji, propagacja stałych. Bez rozwijania pętli o nieznanej długości.</td></tr>
-  <tr><td><code>-O3</code></td><td>Agresywniejszy inline, <code>-funswitch-loops</code>, klony funkcji dla stałych argumentów, <code>-fpeel-loops</code>. Kod rośnie. Wektoryzacja nie pomaga na M0–M7, bo nie mają NEON ani Helium.</td></tr>
+  <tr><td><code>-O3</code></td><td>Agresywniejszy inline, <code>-funswitch-loops</code>, klony funkcji dla stałych argumentów, <code>-fpeel-loops</code>. Kod rośnie. Wektoryzacja nie pomaga na M0–M7, bo nie mają NEON ani Helium. Na M55 GCC 14 wektoryzuje pętle instrukcjami Helium dopiero przy -O3, clang już przy -O2.</td></tr>
   <tr><td><code>-Os</code></td><td>Jak -O2, ale bez zmian, które powiększają kod.</td></tr>
   <tr><td><code>-Ofast</code></td><td>-O3 + <code>-ffast-math</code>: wolno zmieniać kolejność działań float, zamieniać <code>x/c</code> na <code>x·(1/c)</code>, pomijać NaN/inf i errno. GCC włącza też <code>-fallow-store-data-races</code>. Clang od wersji 19 uznaje <code>-Ofast</code> za przestarzałe i zaleca <code>-O3 -ffast-math</code> (tak CortexLab przekazuje tę opcję do clanga). Wynik może się różnić na ostatnich bitach (pokazuje to zakładka Testy).</td></tr>
   <tr><td><code>-ffp-contract</code></td><td>Łączenie <code>a*b+c</code> w jedną instrukcję VFMA. GCC robi to domyślnie (<code>=fast</code>) w trybie GNU C i w C++; przy <code>-std=c11</code>/<code>c17</code> domyślnie nie. Clang domyślnie łączy tylko w obrębie jednego wyrażenia (<code>=on</code>), a dla M4 i M33 i tak zostawia VMUL+VADD, bo uznaje je za szybsze.</td></tr>
@@ -188,10 +188,10 @@
       title: 'Przerwania: koszt wejścia, wyjścia i tail-chaining',
       html: `<p>Gdy przychodzi przerwanie, rdzeń sprzętowo odkłada na stos 8 rejestrów (R0–R3, R12, LR, PC, xPSR), pobiera adres procedury z tablicy wektorów i ładuje do LR wartość EXC_RETURN. Dzięki temu procedura obsługi to zwykła funkcja w C.</p>
   <table class="tbl"><thead><tr><th>rdzeń</th><th class="n">wejście</th><th class="n">wyjście</th><th class="n">tail-chain</th></tr></thead><tbody>
-  <tr><td>M0</td><td class="n">16</td><td class="n">≈16*</td><td class="n">≈6*</td></tr><tr><td>M0+</td><td class="n">15</td><td class="n">≈15*</td><td class="n">≈6*</td></tr><tr><td>M3, M4</td><td class="n">12</td><td class="n">≈12*</td><td class="n">6</td></tr><tr><td>M33</td><td class="n">12</td><td class="n">≈12*</td><td class="n">≈6*</td></tr><tr><td>M7</td><td class="n">12 (najgorzej 14)</td><td class="n">≈12*</td><td class="n">≈6*</td></tr></tbody></table>
-  <p class="note">Wejście: dane ARM dla pamięci bez wait-state'ów (blog ARM o opóźnieniu przerwań, dokument „Cortex-M for Beginners”). Tail-chaining 6 cykli: dokumentacja M3/M4. Wartości z gwiazdką to założenia modelu (ARM nie podaje ich jedną liczbą), możesz je zmienić w Ustawieniach.</p>
-  <p><b>Tail-chaining</b>: gdy po jednym przerwaniu czeka kolejne, rdzeń nie zdejmuje i nie odkłada ramki, tylko przechodzi do następnej procedury w ok. 6 cyklach. <b>Wywłaszczanie</b>: przerwanie o wyższym priorytecie (mniejsza liczba) przerywa trwającą procedurę. <b>Leniwe odkładanie FPU</b> (M4F, M7, M33): jeśli przerwany kod używał FPU, ramka jest większa (S0–S15, FPSCR), ale rejestry są zapisywane dopiero, gdy procedura sama użyje FPU. ISR bez float nie płaci za FPU.</p>
-  <p>Obciążenie CPU = (czas ISR + wejście + wyjście) × częstotliwość / zegar. Przy 200 kHz na M4 168 MHz między przerwaniami mija 840 cykli, z czego samo wejście i wyjście zajmuje ok. 24 (12 według ARM plus ok. 12 przyjęte dla wyjścia).</p>
+  <tr><td>M0</td><td class="n">16</td><td class="n">≈16*</td><td class="n">≈6*</td></tr><tr><td>M0+</td><td class="n">15</td><td class="n">≈15*</td><td class="n">≈6*</td></tr><tr><td>M3</td><td class="n">12</td><td class="n">12</td><td class="n">6</td></tr><tr><td>M4</td><td class="n">12 (kontekst FPU bez leniwego odkładania: 29)</td><td class="n">10 (z ramką FPU: 27)</td><td class="n">6</td></tr><tr><td>M33</td><td class="n">12</td><td class="n">≈12*</td><td class="n">≈6*</td></tr><tr><td>M7</td><td class="n">12 (najgorzej 14)</td><td class="n">≈12*</td><td class="n">≈6*</td></tr><tr><td>M55</td><td class="n">≈12*</td><td class="n">≈12*</td><td class="n">≈6*</td></tr></tbody></table>
+  <p class="note">Wejście: dane ARM dla pamięci bez wait-state'ów (blog ARM o opóźnieniu przerwań, dokument „Cortex-M for Beginners”). Wyjście i tail-chaining na M3/M4: dokumentacja techniczna (TRM) M3 i M4, rozdz. 3.9.2. Pomiar na płytce NUCLEO-G474RE (M4) daje te same 12, 10 i 6 cykli, licząc od początku <code>CPSIE i</code> albo <code>BX LR</code>; leniwe odłożenie FPU przy pierwszej instrukcji FPU procedury trwa tam 19 cykli. Wartości z gwiazdką to założenia (ARM nie podaje ich dla tych rdzeni). Koszty używane przez model zmienisz w Ustawieniach.</p>
+  <p><b>Tail-chaining</b>: gdy po jednym przerwaniu czeka kolejne, rdzeń nie zdejmuje i nie odkłada ramki, tylko przechodzi do następnej procedury w ok. 6 cyklach. <b>Wywłaszczanie</b>: przerwanie o wyższym priorytecie (mniejsza liczba) przerywa trwającą procedurę. <b>Leniwe odkładanie FPU</b> (M4F, M7, M33, M55): jeśli przerwany kod używał FPU, ramka jest większa (S0–S15, FPSCR), ale rejestry są zapisywane dopiero, gdy procedura sama użyje FPU. ISR bez float nie płaci za FPU.</p>
+  <p>Obciążenie CPU = (czas ISR + wejście + wyjście) × częstotliwość / zegar. Przy 200 kHz na M4 168 MHz między przerwaniami mija 840 cykli, z czego samo wejście i wyjście zajmuje ok. 22 (według TRM M4: 12 na wejście i 10 na powrót), czyli ok. 2,6 % czasu procesora jeszcze przed pierwszą instrukcją procedury.</p>
   <p><button class="btn pri" data-ex="irq">Otwórz przykład z przerwaniami</button></p>`,
     },
     {
@@ -223,7 +223,7 @@
     {
       id: 'pomiar',
       title: 'Jak mierzyć na płytce i testować na PC',
-      html: `<p><b>DWT->CYCCNT</b> to 32-bitowy licznik cykli rdzenia (M3, M4, M7, M33). Harness CortexLab bez <code>CL_SIM</code> używa właśnie jego, więc ten sam benchmark wgrasz na płytkę. M0/M0+ nie mają CYCCNT: tam mierzy się SysTickiem (licznik w dół, 24 bity) albo timerem.</p>
+      html: `<p><b>DWT->CYCCNT</b> to 32-bitowy licznik cykli rdzenia (M3, M4, M7, M33, M55; w M33 i M55 DWT jest opcjonalny, ale układy STM32 go mają). Harness CortexLab bez <code>CL_SIM</code> używa właśnie jego, więc ten sam benchmark wgrasz na płytkę. M0/M0+ nie mają CYCCNT: tam mierzy się SysTickiem (licznik w dół, 24 bity) albo timerem.</p>
 <pre class="asm">DCB-&gt;DEMCR |= DCB_DEMCR_TRCENA_Msk;   /* włącz DWT (CMSIS 6; starsze CMSIS: CoreDebug-&gt;DEMCR) */
 DWT-&gt;CYCCNT = 0;
 DWT-&gt;CTRL  |= DWT_CTRL_CYCCNTENA_Msk;
@@ -295,7 +295,7 @@ uint32_t cykle = DWT-&gt;CYCCNT - t0;</pre>
         title: 'Niewyrównany dostęp kończy się HardFaultem',
         html: `<p>ARMv6-M wymaga, żeby słowo 32-bitowe leżało pod adresem podzielnym przez 4, a 16-bitowe przez 2. Inaczej rdzeń zgłasza HardFault. Typowa pułapka: rzutowanie wskaźnika na bufor bajtów (<code>*(uint32_t *)&buf[1]</code>) albo adres pola struktury <code>__attribute__((packed))</code> przekazany dalej jako zwykły wskaźnik. Na M3/M4/M7 pojedynczy LDR/STR (słowo, połowa słowa) bez wyrównania działa, tylko wolniej; LDRD, LDM i STM nadal wymagają wyrównania. Emulator CortexLab dla M0/M0+ też zatrzyma program z komunikatem.</p>
 <pre class="asm">uint32_t v;
-memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu; kompilator złoży z bajtów */</pre>`,
+memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu: na M0 kompilator złoży słowo z bajtów, na M3+ użyje LDR */</pre>`,
       },
     ],
     m3: [
@@ -325,7 +325,7 @@ memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu; kompilator złoży 
             },
           ],
         },
-        after: `<p>Model CortexLab przyjmuje dla M3 „krótki” wariant, gdy oba argumenty mieszczą się w ±65535, i „długi” w przeciwnym razie.</p>`,
+        after: `<p>Model CortexLab przyjmuje dla M3 „krótki” wariant, gdy oba argumenty mieszczą się w zakresie −65536…65535 (założenie modelu: Arm podaje tylko zakresy 3–5 i 4–7 cykli), i „długi” w przeciwnym razie.</p>`,
       },
       {
         id: 'm3_nodsp',
@@ -496,6 +496,26 @@ memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu; kompilator złoży 
         },
         after: `<p>Na tej technice opierają się funkcje q15 w CMSIS-DSP. Przykład: <button class="lnk" data-ex="q15">q15: C kontra SMLAD</button>.</p>`,
       },
+      {
+        id: 'm4_board',
+        title: 'Co pokazała płytka NUCLEO-G474RE',
+        html: `<p>Model Cortex-M4 w CortexLab sprawdzono na prawdziwym układzie: STM32G474RE z rdzeniem Cortex-M4F r0p1 (CPUID 0x410FC241, ta sama rewizja, którą opisuje TRM Arm 100166). Czas mierzył licznik cykli rdzenia DWT_CYCCNT, a każdy fragment kodu powtórzono 5 razy, przy 16 MHz bez wait-states i przy 170 MHz z akceleratorem ART, z kodem we flashu i w CCM SRAM. Wynik był za każdym razem ten sam.</p>
+  <ul><li><b>91 z 91</b> krótkich fragmentów (pojedyncze instrukcje i ich pary) zgadza się z modelem co do cykla.</li><li><b>294 z 349</b> dłuższych ciągów i <b>171 ze 178</b> pomiarów przerwań zgadza się co do cykla; prawie wszystkie różnice to 32-bitowe instrukcje pod adresem 4n+2 (niżej).</li><li>Wszystkie <b>2622</b> testy instrukcji dały bit w bit te same wyniki co emulator, razem z flagami wyjątków FPU, trybami zaokrąglania oraz trybami FZ i DN.</li><li>Funkcje w C z gcc: czasy w granicach 1–2 cykli od modelu. Ten sam program zbudowany clangiem dał te same sumy kontrolne, ale kernele FPU były do 5 % wolniejsze niż model (niżej).</li><li>Przerwanie w trakcie <code>LDM</code> nie zaczyna go od nowa: rdzeń dokańcza odczyty po powrocie. Sen <code>WFI</code>/<code>WFE</code> nie wydłuża wejścia w przerwanie (12 cykli jak bez snu).</li></ul>
+  <h3>Gdzie płytka różni się od dokumentacji</h3>
+  <table class="tbl"><thead><tr><th>co</th><th class="n">TRM</th><th class="n">płytka</th><th>model CortexLab</th></tr></thead><tbody>
+  <tr><td><code>VMOV Rt, Sn</code> i <code>VMOV Sn, Rt</code></td><td class="n">2</td><td class="n">1</td><td>1 (jak płytka)</td></tr>
+  <tr><td><code>VSTR</code></td><td class="n">2</td><td class="n">1</td><td>1 (jak płytka)</td></tr>
+  <tr><td><code>POP {…, pc}</code> do 32-bitowej instrukcji pod 4n+2</td><td class="n">P = 1…3</td><td class="n">P = 4</td><td>4 (jak płytka)</td></tr>
+  <tr><td><code>CBZ</code>/<code>CBNZ</code> wykonany</td><td class="n">1 albo 1+P</td><td class="n">3</td><td>3 (mieści się w TRM)</td></tr>
+  <tr><td><code>LDR R0,[R1,R2]; STR R0,[R3,#20]</code> (przykład z TRM 3.3.3)</td><td class="n">„zwykle 3”</td><td class="n">2</td><td>2 (jak płytka)</td></tr>
+  </tbody></table>
+  <p>Pomiar nie jest tu podejrzany: ta sama rewizja rdzenia, wynik powtarzalny w każdym przebiegu i przy obu zegarach. Tabele TRM są uproszczone. Podają koszt instrukcji w typowym otoczeniu, a nie każdą kombinację z sąsiednimi instrukcjami i wyrównaniem kodu. Dlatego model CortexLab tam, gdzie płytka i TRM się różnią, idzie za płytką, a w Ustawieniach każdy parametr ma opisane źródło: pomiar, TRM albo inny dokument Arm.</p>
+  <h3>Wyrównanie kodu ma znaczenie</h3>
+  <p>Skok do 32-bitowej instrukcji leżącej pod adresem 4n+2 (w połowie słowa) trwa o cykl dłużej, bo potok musi pobrać drugie słowo. W gorącej pętli to cykl na każdy obieg. GCC przy <code>-O2</code> zostawia część pętli pod 4n+2, a <code>-falign-loops=4</code> je wyrównuje; clang wyrównuje pętle sam. Zakładka <button class="lnk" data-go="analiza">Analiza</button> pokazuje te miejsca w Twoim buildzie i sprawdza zysk eksperymentem.</p>
+  <h3>Czego model nie liczy</h3>
+  <ul><li><b>32-bitowe odczyty, zapisy i VMUL pod 4n+2</b> (LDR.W, STR.W, VLDR, VSTR) w ciągach: na płytce wolniejsze niż pod 4n (ADD.W i VFMA nie). Kara zależy od dokładnego czasu pobierania kodu i nie daje się opisać prostą regułą: w kernelach wynosiła od 0 do ok. 0,26 cyklu na taką instrukcję. Stąd <code>arm_fir_f32</code> i <code>arm_biquad_cascade_df1_f32</code> z gcc są na płytce o ok. 3 % wolniejsze niż model, a kernele FPU z clangiem (który częściej kładzie te instrukcje pod 4n+2) o 2,7–5 %. Analiza podaje górną granicę dla Twojego buildu i pętle, które warto przesunąć o 2 bajty.</li><li><b>Część przejść między pamięciami</b>: preset pamięci „STM32G4” w Ustawieniach liczy cykl za zmianę pamięci tuż po sobie (flash, SRAM1, SRAM2), ale nie dodatkowy cykl CCM SRAM i zapisów do peryferiów rdzenia (+1–2 w części przypadków). Domyślny model pamięci „idealna” liczy każdą pamięć jak SRAM bez oczekiwania.</li><li><b>Flash przy 170 MHz</b> (4 WS z ART): z presetem STM32G4 funkcje CMSIS-DSP są na płytce o 2,5–4,1 % wolniejsze niż model, kernele w C o 1–13 cykli. Bez ART zgodność 84 z 91 krótkich przypadków. Przerwania przy 170 MHz zgadzają się gorzej (133 ze 178): I-cache ART wymienia linie inaczej niż model.</li></ul>
+  <p class="note">Pełne sprawozdanie z pomiarów: <code>tests/calib/measurements/</code> w repozytorium, opis modelu: <code>docs/timing-model.md</code>.</p>`,
+      },
     ],
     m7: [
       {
@@ -605,21 +625,21 @@ memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu; kompilator złoży 
       {
         id: 'm33_tz',
         title: 'TrustZone-M: koszt przejścia między światami',
-        html: `<p>M33 może dzielić pamięć i peryferia na część bezpieczną (Secure) i niezabezpieczoną (Non-secure). Kod Non-secure wywołuje funkcje Secure przez bramę <code>SG</code> w regionie NSC, a powrót idzie przez <code>BXNS</code>. Funkcje wejściowe kompilator oznacza atrybutem <code>cmse_nonsecure_entry</code> i czyści przy wyjściu rejestry, żeby nie wyciekły dane.</p>
+        html: `<p>M33 z rozszerzeniem TrustZone (opcjonalnym, decyduje producent układu) może dzielić pamięć i peryferia na część bezpieczną (Secure) i niezabezpieczoną (Non-secure). Kod Non-secure wywołuje funkcje Secure przez bramę <code>SG</code> w regionie NSC, a powrót idzie przez <code>BXNS</code>. Funkcje wejściowe oznacza się atrybutem <code>cmse_nonsecure_entry</code> (kompilacja z <code>-mcmse</code>); kompilator tworzy dla nich bramę i przy wyjściu czyści rejestry, żeby nie wyciekły dane.</p>
   <ul><li>Każde przejście to dodatkowe instrukcje (brama SG, powrót BXNS) i czyszczenie rejestrów przez kompilator, także rejestrów FPU, jeśli były używane. Dokładny koszt zależy od kodu i konfiguracji.</li><li>Przerwanie z drugiego świata odkłada dodatkowe rejestry (rozszerzona ramka), więc wejście trwa dłużej.</li><li>Wniosek: nie wołaj funkcji Secure w gęstej pętli, przekazuj całe bloki danych.</li></ul>`,
       },
       {
         id: 'm33_dsp',
         title: 'DSP w M33 jest opcjonalne',
-        html: `<p>W odróżnieniu od M4, rozszerzenie DSP (SMLAD, QADD16…) i FPU są w M33 <b>opcjonalne</b>: producent decyduje. STM32L5/U5/H5 mają oba. Kompilator wie o tym z <code>-mcpu=cortex-m33</code> (z DSP) albo <code>-mcpu=cortex-m33+nodsp</code>. ARM nie publikuje tabeli czasów instrukcji dla M33. Model CortexLab przyjmuje wartości z M4 (też 3-etapowy potok, jednocyklowy MAC), więc lekcje M4 o SIMD i FPU dotyczą M33 w przybliżeniu.</p>`,
+        html: `<p>W M4 rozszerzenie DSP (SMLAD, QADD16…) jest zawsze, a opcjonalne jest tylko FPU (M4F). W M33 <b>opcjonalne są oba</b>: producent decyduje. STM32L5/U5/H5 mają oba. Kompilator wie o tym z <code>-mcpu=cortex-m33</code> (z DSP) albo <code>-mcpu=cortex-m33+nodsp</code>. ARM nie publikuje tabeli czasów instrukcji dla M33. Model CortexLab przyjmuje wartości z M4 (też 3-etapowy potok, jednocyklowy MAC), więc lekcje M4 o SIMD i FPU dotyczą M33 w przybliżeniu.</p>`,
       },
     ],
     m55: [
       {
         id: 'm55_helium',
         title: 'Helium (MVE): wektor 128 bitów w dwóch taktach',
-        html: `<p>Cortex-M55 (np. STM32N6) ma rozszerzenie wektorowe <b>Helium</b>: 8 rejestrów Q po 128 bitów, czyli 4 floaty, 8 wartości q15 albo 16 bajtów naraz. Rdzeń liczy wektor w dwóch <b>taktach</b> (beatach) po 64 bity, więc pojedyncza instrukcja wektorowa trwa ok. 2 cykle. Kolejna instrukcja z innej jednostki (odczyt/zapis, liczby całkowite, mnożenie/FPU) może zacząć się, zanim poprzednia skończy drugi takt. Dzięki temu odczyt i mnożenie z akumulacją nakładają się w pętli.</p>
-  <p>Kompilator generuje Helium sam (autowektoryzacja przy <code>-O2</code>/<code>-O3</code> i <code>-mcpu=cortex-m55</code>), a ręcznie można użyć funkcji z <code>arm_mve.h</code> (<code>vldrwq_s32</code>, <code>vmladavaq_s32</code>…). CMSIS-DSP ma gotowe wersje Helium większości funkcji.</p>`,
+        html: `<p>Cortex-M55 (np. STM32N6) ma rozszerzenie wektorowe <b>Helium</b>: 8 rejestrów Q po 128 bitów, czyli 4 floaty, 8 wartości q15 albo 16 bajtów naraz. Rdzeń liczy wektor w dwóch <b>taktach</b> (ang. tick) po 64 bity, czyli po dwa z czterech 32-bitowych „beatów” architektury, więc pojedyncza instrukcja wektorowa trwa ok. 2 cykle. Kolejna instrukcja z innej jednostki (odczyt/zapis, liczby całkowite, mnożenie/FPU) może zacząć się, zanim poprzednia skończy drugi takt. Dzięki temu odczyt i mnożenie z akumulacją nakładają się w pętli.</p>
+  <p>Kompilator generuje Helium sam przy <code>-mcpu=cortex-m55</code> (autowektoryzacja: clang już przy <code>-O2</code>, GCC 14 przy <code>-O3</code>), a ręcznie można użyć funkcji z <code>arm_mve.h</code> (<code>vldrwq_s32</code>, <code>vmladavaq_s32</code>…). CMSIS-DSP ma gotowe wersje Helium większości funkcji (włączane same, gdy kompilator zgłasza <code>__ARM_FEATURE_MVE</code>: makra <code>ARM_MATH_MVEI</code>/<code>ARM_MATH_MVEF</code>).</p>`,
         widget: {
           variants: [
             {
@@ -653,7 +673,7 @@ memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu; kompilator złoży 
         id: 'm55_lob',
         title: 'Pętle bez narzutu: DLS/WLS/LE i LETP',
         html: `<p>Armv8.1-M dodaje instrukcje pętli sprzętowej (Low Overhead Branch). <code>DLS lr, rN</code> (albo <code>WLS</code>, które od razu pomija pustą pętlę) ustawia licznik, a <code>LE lr, etykieta</code> na końcu zmniejsza go i skacze. Rdzeń zapamiętuje początek i koniec pętli, więc od drugiej iteracji skok wstecz nic nie kosztuje: nie trzeba <code>SUBS</code> + <code>BNE</code>. Wersja <code>DLSTP</code>/<code>LETP</code> dodatkowo maskuje ostatnią iterację wektorową.</p>
-  <p>GCC i clang same zamieniają zwykłe pętle <code>for</code> na DLS/LE przy <code>-O2</code> dla <code>-mcpu=cortex-m55</code>. Pierwsze przejście kosztuje kilka cykli (rdzeń dopiero uczy się adresów pętli).</p>`,
+  <p>GCC i clang same zamieniają zwykłe pętle <code>for</code> na DLS/LE przy <code>-O2</code> dla <code>-mcpu=cortex-m55</code>. Pierwsze przejście kosztuje kilka cykli (rdzeń dopiero uczy się adresów pętli). Pamięć adresów pętli jest po resecie wyłączona: włącza ją bit <code>LOB</code> w <code>SCB-&gt;CCR</code> i instrukcja ISB (TRM Cortex-M55, rozdz. 3.6). Bez tego pętla działa, ale każde LE kosztuje jak skok. Model zakłada, że LOB jest włączony.</p>`,
         widget: {
           variants: [
             {
@@ -827,9 +847,12 @@ memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu; kompilator złoży 
         );
       const single = n - 2 * pairs;
       if (single > 0 && !st)
-        tail = ` Bez pary ${single === 1 ? 'została 1 instrukcja' : 'zostały ' + single + ' ' + pl(single, 'instrukcja', 'instrukcje', 'instrukcji')}: każda taka instrukcja zależy od wyniku poprzedniej albo potrzebuje tej samej jednostki co sąsiednia (np. dwa odczyty z pamięci).`;
+        tail = ` Bez pary ${single === 1 ? 'została 1 instrukcja' : 'zostały ' + single + ' ' + pl(single, 'instrukcja', 'instrukcje', 'instrukcji')}: każda taka instrukcja zależy od wyniku poprzedniej albo potrzebuje tej samej jednostki co sąsiednia (np. dwa odczyty z pamięci)${core.m55 ? ', a na M55 także każda instrukcja 32-bitowa i 16-bitowa spoza listy parowania SOG' : ''}.`;
     } else {
-      tail = ' Rdzeń wydaje najwyżej jedną instrukcję na cykl.';
+      tail =
+        core.id === 'm33'
+          ? ' Model M33 wydaje najwyżej jedną instrukcję na cykl: M33 umie w ograniczonym zakresie parować instrukcje 16-bitowe, ale Arm nie publikuje reguł, więc model tego nie liczy.'
+          : ' Rdzeń wydaje najwyżej jedną instrukcję na cykl.';
       if (!st && !bp)
         tail =
           ' Brak przestojów: każda instrukcja dostała argumenty na czas, bo wynik ALU jest przekazywany prosto do następnej instrukcji (forwarding). Dlatego zależne i niezależne instrukcje ALU kosztują tu tyle samo.' +
