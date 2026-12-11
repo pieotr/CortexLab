@@ -1055,7 +1055,7 @@
       out.push({
         lvl: 'warn',
         id: 'lines',
-        html: `<b>${!pa.hasLines && !pb.hasLines ? 'Oba pliki nie mają' : (pa.hasLines ? 'B' : 'A') + ' nie ma'} informacji o liniach C</b> (build bez <code>-g</code>): pętle dopasowuję po kolejności w funkcji, a wstawienie funkcji rozpoznaję po zniknięciu wywołań. Widok obok siebie pokaże tylko asembler.`,
+        html: `<b>${!pa.hasLines && !pb.hasLines ? 'Oba pliki nie mają' : (pa.hasLines ? 'B' : 'A') + ' nie ma'} informacji o liniach C</b> (${[pa, pb].some((p) => !p.hasLines && p.elf && p.elf.debugCompressed) ? `sekcje debug skompresowane formatem, którego nie umiem rozpakować: rozpakuj je <code>objcopy --decompress-debug-sections</code>` : 'build bez <code>-g</code>'}): pętle dopasowuję po kolejności w funkcji, a wstawienie funkcji rozpoznaję po zniknięciu wywołań. Widok obok siebie pokaże tylko asembler.`,
       });
     const fa = pa.opts.comp,
       fb = pb.opts.comp;

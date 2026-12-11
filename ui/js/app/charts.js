@@ -96,12 +96,16 @@
       const pad = (x1 - x0) * 0.08 || x1 * 0.05 || 1;
       x0 = Math.max(0, x0 - pad);
       x1 += pad;
-      const logY = o.logY && Math.max(...ys) / Math.max(1, Math.min(...ys)) > 12;
-      let y0 = Math.min(...ys),
+      // oś Y: cykle (domyślnie) albo inna wielkość z o.yFmt (np. czas w µs, także poniżej 1)
+      const yFmt = o.yFmt || U.fmtCyc,
+        yTip = o.yTip || ((v) => U.fmt(v) + ' cykli');
+      const yMin = Math.min(...ys);
+      const logY = o.logY && Math.max(...ys) / (o.yFmt ? yMin : Math.max(1, yMin)) > 12 && (!o.yFmt || yMin > 0);
+      let y0 = yMin,
         y1 = Math.max(...ys);
       let sy;
       if (logY) {
-        y0 = Math.max(1, y0 / 1.4);
+        y0 = o.yFmt ? y0 / 1.4 : Math.max(1, y0 / 1.4);
         y1 *= 1.25;
         sy = (v) =>
           m.t +
@@ -118,7 +122,7 @@
       let s = `<svg width="${W}" height="${H}" role="img" aria-label="${U.esc(o.aria || 'Wykres punktowy')}">`;
       for (const v of yt) {
         const y = sy(v);
-        s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}"/><text class="tick" x="${m.l - 8}" y="${y + 4}" text-anchor="end">${U.esc(U.fmtCyc(v))}</text>`;
+        s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}"/><text class="tick" x="${m.l - 8}" y="${y + 4}" text-anchor="end">${U.esc(yFmt(v))}</text>`;
       }
       xt.forEach((v, i) => {
         if (W < 520 && i % 2) return;
@@ -148,14 +152,14 @@
         const full =
           'poza skalą: ' +
           out
-            .map((p) => (p.short || p.label) + ' (' + U.fmtCyc(p.y) + ')')
+            .map((p) => (p.short || p.label) + ' (' + yFmt(p.y) + ')')
             .slice(0, 3)
             .join('; ');
         const txt =
           full.length * 6.4 < W - m.l - 40
             ? full
-            : `${out.length} ${out.length === 1 ? 'build' : 'buildy'} poza skalą (najedź)`;
-        s += `<text class="tick" x="${W - m.r}" y="${m.t - 14}" text-anchor="end" data-tip="${U.esc(out.map((p) => p.label + ': ' + U.fmt(p.y) + ' cykli, ' + U.fmtB(p.x)).join('<br>'))}">${U.esc(txt)}</text>`;
+            : `${U.pl(out.length, 'build', 'buildy', 'buildów')} poza skalą (najedź)`;
+        s += `<text class="tick" x="${W - m.r}" y="${m.t - 14}" text-anchor="end" data-tip="${U.esc(out.map((p) => p.label + ': ' + yTip(p.y) + ', ' + U.fmtB(p.x)).join('<br>'))}">${U.esc(txt)}</text>`;
       }
       // etykiety: wybrany punkt, potem front Pareto od lewej; bez nachodzenia na siebie i na inne punkty,
       // a bez miejsca — tylko w podpowiedzi, punkt dostaje obwódkę „etykieta po najechaniu”

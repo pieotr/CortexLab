@@ -96,18 +96,50 @@
   }
 
   // function index lookup (cached per ELF)
+  /**
+   * Function of every halfword of code: arr[key(addr)] = index into elf.funcs or -1; key(addr) = arr.length outside
+   * the code. One table per cluster of functions (flash, RAM, ITCM…), stored one after another in arr: a single table
+   * from the lowest to the highest function would take ~1 GB when code sits both in flash (0x08000000) and in RAM
+   * (0x20000000). The largest cluster is checked first, the others only for addresses outside it.
+   */
   function funcIndex(elf) {
     if (elf._fidx) return elf._fidx;
     const F = elf.funcs;
-    if (!F.length) return (elf._fidx = { base: 0, arr: new Int32Array(0) });
-    const base = F[0].addr & ~1;
-    let end = 0;
-    for (const f of F) end = Math.max(end, f.addr + f.size);
-    const arr = new Int32Array(Math.max(0, (end - base) >>> 1)).fill(-1);
+    const GAP = 0x10000; // a longer gap between two functions starts a new cluster
+    const regs = [];
+    for (const f of F) {
+      const a = f.addr & ~1,
+        e = f.addr + f.size;
+      const r = regs[regs.length - 1];
+      if (r && a <= r.end + GAP) r.end = Math.max(r.end, e);
+      else regs.push({ base: a, end: e });
+    }
+    regs.sort((x, y) => y.end - y.base - (x.end - x.base));
+    let n = 0;
+    for (const r of regs) {
+      r.off = n;
+      r.n = Math.max(0, (r.end - r.base + 1) >>> 1);
+      n += r.n;
+    }
+    const arr = new Int32Array(n).fill(-1);
+    const rb = regs.map((r) => r.base),
+      rn = regs.map((r) => r.n),
+      ro = regs.map((r) => r.off);
+    const b0 = regs.length ? rb[0] : 0,
+      n0 = regs.length ? rn[0] : 0;
+    const key = (a) => {
+      let k = (a - b0) >>> 1;
+      if (k < n0) return k;
+      for (let i = 1; i < rb.length; i++) {
+        k = (a - rb[i]) >>> 1;
+        if (k < rn[i]) return ro[i] + k;
+      }
+      return n;
+    };
     F.forEach((f, i) => {
-      for (let a = f.addr; a < f.addr + f.size; a += 2) arr[(a - base) >>> 1] = i;
+      for (let a = f.addr; a < f.addr + f.size; a += 2) arr[key(a)] = i;
     });
-    return (elf._fidx = { base, arr });
+    return (elf._fidx = { arr, key, regions: regs.length });
   }
 
   /** Sum of two snapshot differences (TM.diffSnap results); a may be null. */
@@ -327,7 +359,9 @@
       for (const src of irqOpts.sources) {
         let num = src.num;
         if (num == null && src.handler) num = hmap.byName[src.handler];
-        if (num == null && src.handler === 'SysTick_Handler') num = 15;
+        // SysTick (wyjątek 15) tylko wtedy, gdy program go definiuje: inaczej trafiłby do domyślnej procedury (HardFault)
+        if (num == null && src.handler === 'SysTick_Handler' && (elf.funcs || []).some((f) => f.name === src.handler))
+          num = 15;
         if (num == null || num < 2) {
           irqWarn.push('Nie znaleziono „' + src.handler + '” w tablicy wektorów');
           continue;
@@ -855,7 +889,7 @@
       }
     };
     // profile-aware timer wrapper
-    const fb = fidx.base,
+    const fkey = fidx.key,
       fa = fidx.arr,
       nTag = fa.length;
     // span tags of instructions, indexed like fa (a Map for code outside the symbol table): an instruction whose tag
@@ -878,7 +912,7 @@
     // calls and returns: call stack of the profile (inclusive time) and the measured call of the window
     const flow = (ins, c, inCall) => {
       if (c.taken && (ins.br === 'bl' || ins.br === 'blxr')) {
-        const tk = (c.nextPC - fb) >>> 1,
+        const tk = fkey(c.nextPC),
           tf = tk < nTag ? fa[tk] : -1;
         if (tf >= 0) {
           calls[tf]++;
@@ -920,7 +954,7 @@
     };
     // instruction inside a benchmark window with detailed statistics
     const accountWin = (ins, pass, c) => {
-      const k = (ins.addr - fb) >>> 1,
+      const k = fkey(ins.addr),
         inCall = cTag !== 0;
       if (k < nTag) {
         if (tagW[k] !== wTag) {
@@ -976,7 +1010,7 @@
           return;
         }
         timer.account(ins, pass, c);
-        const k = (ins.addr - fb) >>> 1;
+        const k = fkey(ins.addr);
         const fi = k < nTag ? fa[k] : -1;
         if (fi >= 0) self[fi] += timer.lastCost;
         flow(ins, c, false);

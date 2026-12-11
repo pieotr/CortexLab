@@ -1,5 +1,7 @@
 import unittest
+from unittest import mock
 
+from cortexlab import procs
 from cortexlab.flags import cpu_flags, filter_project_flags, opt_flags
 
 GCC = {"kind": "gcc"}
@@ -47,6 +49,20 @@ class OptFlags(unittest.TestCase):
     def test_unbalanced_quote_is_a_clear_error(self):
         with self.assertRaisesRegex(RuntimeError, "Niepoprawne dodatkowe flagi"):
             opt_flags({"opt": "O2", "flags": '-DX="a'}, GCC)
+        with self.assertRaisesRegex(RuntimeError, "Niepoprawne dodatkowe flagi"):
+            opt_flags({"opt": "O2", "flags": r'-I"C:\inc'}, GCC)
+
+    def test_windows_paths_in_extra_flags_keep_backslashes(self):
+        flags = opt_flags({"opt": "O2", "flags": r'-I C:\Users\Paweł\inc -DNAME="a b" -include D:\cfg\board.h'}, GCC)
+        self.assertEqual(flags, ["-O2", "-I", r"C:\Users\Paweł\inc", "-DNAME=a b", "-include", r"D:\cfg\board.h"])
+        self.assertEqual(
+            opt_flags({"opt": "O2", "flags": r'-I"C:\Program Files\x\\"'}, GCC), ["-O2", "-IC:\\Program Files\\x\\"]
+        )
+
+    def test_extra_flags_follow_windows_rules_on_windows(self):
+        with mock.patch.object(procs, "IS_WIN", True):
+            self.assertEqual(opt_flags({"opt": "O2", "flags": r"-Iinc\sub -DX=1"}, GCC), ["-O2", r"-Iinc\sub", "-DX=1"])
+        self.assertEqual(opt_flags({"opt": "O2", "flags": r"-DX=\"s\""}, GCC), ["-O2", '-DX="s"'])
 
 
 class ProjectFlags(unittest.TestCase):

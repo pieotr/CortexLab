@@ -53,14 +53,36 @@
       why: 'middleware ST (runtime NPU LL_ATON albo ExtMem Manager)',
     },
     {
-      re: /middlewares?\/|freertos|threadx|azure_rtos|\/lwip|fatfs|usb_device|usb_host|stm32_usb|tinyusb|mbedtls|littlefs|\/rtos\/|cmsis_os|\/zephyr\//,
+      // Zephyr: the kernel and its subsystems, not an application inside the tree (zephyr/samples/…/src/main.c)
+      re: /middlewares?\/|freertos|threadx|azure_rtos|\/lwip|fatfs|usb_device|usb_host|stm32_usb|tinyusb|mbedtls|littlefs|\/rtos\/|cmsis_os|zephyr\/(kernel|arch|drivers|subsys|lib|soc|boards|include|modules)\//,
       cat: 'mw',
       why: 'RTOS albo middleware',
+    },
+    {
+      // pico-sdk runtime: soft float/double, division, 64-bit and memory helpers in place of libgcc and newlib
+      re: /pico-sdk\/(sdk\/[^/]+\/)?src\/rp2_common\/pico_(float|double|divider|int64_ops|mem_ops|bit_ops)\//,
+      cat: 'lib',
+      sub: 'rt',
+      why: 'runtime pico-sdk (zamiast libgcc)',
+    },
+    {
+      // C start-up code of the toolchain (crt0, crti/crtn, crtstuff: __do_global_dtors_aux, frame_dummy)
+      re: /(^|\/)(crtstuff\.c|crt0\.c|crt[01in]\.s|crt(begin|end)\w*\.o|crt[01in]\.o)$/,
+      cat: 'lib',
+      sub: 'rt',
+      why: 'kod startowy biblioteki C (crt0, crtstuff)',
     },
     {
       re: /(^|\/)(syscalls|sysmem)\.c$|\/drivers\/|_hal_driver|stm32\w*_(hal|ll)(_\w+)?\.[ch]$|\/cmsis\/|(^|\/)system_\w+\.c$|(^|\/)startup_[\w.-]+\.[sc]$|(^|\/)(core_cm\w*|cmsis_(gcc|armclang|compiler|version))\.h$|(^|\/)(fsl_|nrfx_|nrf_|em_|sl_)\w*\.c$/,
       cat: 'hal',
       why: 'sterowniki producenta, CMSIS albo pliki startowe',
+    },
+    {
+      // SDKs and frameworks: pico-sdk (also ~/.pico-sdk/sdk/<wersja>), PlatformIO packages (not the toolchain),
+      // the Arduino core
+      re: /pico-sdk\/(sdk\/[^/]+\/)?(src|lib)\/|\.platformio\/packages\/(?!toolchain-)|(^|\/)cores\/arduino\//,
+      cat: 'hal',
+      why: 'SDK producenta albo framework (pico-sdk, PlatformIO, rdzeń Arduino)',
     },
     {
       re: /libgcc|compiler-rt|\/gcc\/config\/|lib1funcs|ieee754-[sd]f\.s$|bpabi/,
@@ -122,6 +144,12 @@
       why: 'nazwa funkcji RTOS albo middleware',
     },
     { re: RT_RE, cat: 'lib', sub: 'rt', why: 'nazwa funkcji runtime kompilatora (libgcc)' },
+    {
+      re: /^(__do_global_(c|d)tors_aux|frame_dummy|(de)?register_tm_clones|_mainCRTStartup|_stack_init)$/,
+      cat: 'lib',
+      sub: 'rt',
+      why: 'kod startowy biblioteki C (crt0, crtstuff)',
+    },
     { re: LIBC_RE, cat: 'lib', sub: 'libc', why: 'nazwa funkcji biblioteki C' },
   ];
 
@@ -361,7 +389,8 @@
   function context(elf) {
     if (elf._an) return elf._an;
     const { mem } = CL.Machine.buildMemory(elf);
-    CL.Machine.loadSegments(elf, mem, false);
+    // also at the run address of sections copied to RAM at start-up: functions in .data (.RamFunc) or ITCM
+    CL.Machine.loadSegments(elf, mem, true);
     return (elf._an = { elf, mem, cache: new Map() });
   }
   function disasmFn(ctx, fn) {
@@ -2556,7 +2585,11 @@
     }
     // ---- pass 3: cycles per instruction
     const ctxT = { inIT: false, taken: false, ea: 0x20000000, divA: 1 << 16, divB: 1 << 8 };
-    const tm = new TM.Timer(core);
+    // one timer per ELF and core, reset for each function: a new timer per function stays reachable from the decoded
+    // instructions (Timer.stat keeps its record in ins._st, ins._stT), ~200 MB on 20 000 functions
+    if (!ctx.tm || ctx.tm.core !== core) ctx.tm = { core, t: new TM.Timer(core) };
+    const tm = ctx.tm.t;
+    tm.reset();
     const run = (b, next, out) => {
       const B = blocks[b];
       let sum = 0;
@@ -3194,9 +3227,7 @@
 
   // ---- DWARF: names of the variables that live in stack slots (DW_AT_location: DW_OP_fbreg/DW_OP_bregN)
   function secBytes(elf, name) {
-    const s = elf.byName && elf.byName[name];
-    if (!s || s.type === 8 || !elf.u8 || s.flags & 0x800) return null; // SHT_NOBITS, SHF_COMPRESSED
-    return elf.u8.subarray(s.offset, s.offset + s.size);
+    return ELF.sectionBytes(elf, name); // unpacked when compressed (SHF_COMPRESSED zlib, .zdebug_*)
   }
   class Rd {
     constructor(b, p) {
@@ -3672,6 +3703,62 @@
     const size = typeof t.at[0x0b] === 'number' ? t.at[0x0b] : t.tag === 0x0f ? t.cu.asz : 0;
     return { size, agg: t.tag === 0x13 || t.tag === 0x17 };
   }
+  /** Index of address intervals [a, b, order, payload]: sorted by start, with the running maximum of the ends. */
+  function ivIndex(list) {
+    list.sort((x, y) => x[0] - y[0]);
+    const mx = new Float64Array(list.length);
+    for (let i = 0, m = -Infinity; i < list.length; i++) mx[i] = m = Math.max(m, list[i][1]);
+    return { list, mx };
+  }
+  /** Payloads of the intervals that contain addr, in their order (binary search, then back while one may reach). */
+  function ivAt(ix, addr) {
+    const L = ix.list;
+    let lo = 0,
+      hi = L.length - 1,
+      j = -1;
+    while (lo <= hi) {
+      const m = (lo + hi) >> 1;
+      if (L[m][0] <= addr) {
+        j = m;
+        lo = m + 1;
+      } else hi = m - 1;
+    }
+    const hits = [];
+    for (; j >= 0 && ix.mx[j] > addr; j--) if (L[j][1] > addr) hits.push(L[j]);
+    return hits.sort((x, y) => x[2] - y[2]).map((x) => x[3]);
+  }
+  /** Compile units whose ranges contain addr, in .debug_info order (the ranges of every unit are read once). */
+  function cusAt(dw, addr) {
+    if (!dw.cuIx) {
+      const L = [];
+      dw.cus.forEach((cu, k) => {
+        if (cu.ut !== 1 && cu.ut !== 3) return;
+        try {
+          cuDies(dw, cu, true);
+          if (cu.top) for (const [a, b] of rangesOf(dw, cu, cu.top)) L.push([a, b, k, cu]);
+        } catch (e) {
+          /* a unit this reader does not follow */
+        }
+      });
+      dw.cuIx = ivIndex(L);
+    }
+    return ivAt(dw.cuIx, addr);
+  }
+  /** First subprogram DIE (in DIE order) of the unit whose ranges contain addr, or undefined. */
+  function subprogramAt(dw, cu, addr) {
+    if (!cu.spIx) {
+      const L = [];
+      try {
+        cuDies(dw, cu).forEach((d, k) => {
+          if (d.tag === 0x2e) for (const [a, b] of rangesOf(dw, cu, d)) L.push([a, b, k, d]);
+        });
+      } catch (e) {
+        L.length = 0;
+      }
+      cu.spIx = ivIndex(L);
+    }
+    return ivAt(cu.spIx, addr)[0];
+  }
   /** Variables and parameters of the function at addr whose location is a stack slot (for any address range). */
   function stackVars(elf, f) {
     if (f._vars !== undefined) return f._vars;
@@ -3679,14 +3766,8 @@
     const dw = dwarf(elf);
     if (!dw) return null;
     try {
-      for (const cu of dw.cus) {
-        if (cu.ut !== 1 && cu.ut !== 3) continue;
-        cuDies(dw, cu, true);
-        const top = cu.top;
-        if (!top || !rangesOf(dw, cu, top).some(([a, b]) => f.addr >= a && f.addr < b)) continue;
-        const sp = cuDies(dw, cu).find(
-          (d) => d.tag === 0x2e && rangesOf(dw, cu, d).some(([a, b]) => f.addr >= a && f.addr < b),
-        );
+      for (const cu of cusAt(dw, f.addr)) {
+        const sp = subprogramAt(dw, cu, f.addr);
         if (!sp) continue;
         const fb = frameBase(sp);
         const vars = [];
@@ -4648,7 +4729,10 @@
     const raw = String(at.cpu || '');
     const cpu = raw.toLowerCase().replace(/\.(no_?fp|fp|dp|sp|no_?dsp|mve)\b.*$/, '');
     const feats = [];
-    if (ARCH_LABEL[at.arch]) feats.push(ARCH_LABEL[at.arch]);
+    // Tag_CPU_arch v7 is shared by Armv7-A, -R and -M: the profile tells them apart
+    const notM = !!at.profile && at.profile !== 'M';
+    if (notM && at.arch === 'v7') feats.push({ A: 'Armv7-A', R: 'Armv7-R' }[at.profile] || 'Armv7 (A albo R)');
+    else if (ARCH_LABEL[at.arch]) feats.push(ARCH_LABEL[at.arch]);
     if (at.fp >= 7) feats.push(at.fpUse === 1 ? 'FPU FPv5, tylko float' : 'FPU FPv5 z double');
     else if (at.fp >= 5) feats.push(at.fpUse === 1 ? 'FPU FPv4-SP' : 'FPU VFPv4');
     else if (at.fp > 0) feats.push('FPU VFP');
@@ -4673,8 +4757,9 @@
       res.model = hit[2];
       res.exact = hit[3];
       res.why = hit[4] || '';
-    } else if (at.profile && at.profile !== 'M') {
-      res.name = raw || 'rdzeń profilu ' + at.profile;
+    } else if (notM) {
+      // GCC records only the architecture ("7-A"): name it like the feature list does
+      res.name = raw && !/^\d/.test(raw) ? raw : (at.arch === 'v7' && feats[0]) || 'rdzeń profilu ' + at.profile;
       res.model = fallback || 'm4';
       res.exact = false;
       res.why =

@@ -204,9 +204,9 @@ test('structs and unions: pointers are byte buffers with a padding mask, values 
   const main = H.mainC({ N: 8, calls: [s] }, [], []).code;
   assert.match(main, /CL_KEEP pkt_t cl_0_p\[1\];/);
   assert.match(main, /CL_KEEP pkt_t cl_0_byval;/);
-  assert.match(main, /static const uint8_t cl_0_byval_pat\[3\] = \{\n\s*1, 2, 3\n\};/);
-  assert.match(main, /cl_fill\(&cl_0_byval, sizeof cl_0_byval, cl_0_byval_pat, 3\);/);
-  assert.match(main, /__builtin_memset\(&cl_m\.a, 0xff, sizeof cl_m\.a\);/);
+  assert.match(main, /static const uint8_t cl_0pat_byval\[3\] = \{\n\s*1, 2, 3\n\};/);
+  assert.match(main, /cl_fill\(&cl_0_byval, sizeof cl_0_byval, cl_0pat_byval, 3\);/);
+  assert.match(main, /__builtin_memset\(\(void \*\)&cl_m\.a, 0xff, sizeof cl_m\.a\);/);
   assert.match(main, /CL_OUTPUT\("edit → p", cl_0_p, sizeof cl_0_p, 7\);/);
 });
 

@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import shutil
-
 from .build import build_bench
 from .jobs import Job
 from .paths import WORK_DIR
-from .procs import sanitize_name
 from .toolchains import get as get_toolchain
 
 # Expected values are computed by the UI with the same formulas (ui/js/app/views2.js).
@@ -53,8 +50,7 @@ CONFIGS = [
 def run_selftest(job: Job, req: dict) -> dict:
     """Compile the test program for every configuration (compiler, newlib-nano, libgcc, LTO, soft-float)."""
     tc = get_toolchain(req.get("toolchain"))
-    root = WORK_DIR / "selftest" / sanitize_name(tc["id"])
-    shutil.rmtree(root, ignore_errors=True)
+    root = WORK_DIR / "jobs" / job.id  # own folder per run: two tests at once must not delete each other's files
     root.mkdir(parents=True, exist_ok=True)
     src = root / "selftest.c"
     src.write_text(SOURCE, encoding="utf-8")

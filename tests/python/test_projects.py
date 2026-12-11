@@ -1,10 +1,12 @@
 import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from cortexlab import projects
+from cortexlab import projects, server
 from cortexlab.paths import APP_DIR
 
 EXAMPLES = APP_DIR / "examples"
@@ -59,6 +61,70 @@ class Scanners(unittest.TestCase):
     def test_unknown_folder(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(RuntimeError):
             projects.scan_project(tmp)
+
+    @unittest.skipIf(sys.platform == "win32", "symbolic links need extra rights on Windows")
+    def test_dangling_compile_commands_link(self):
+        # CMake presets often link compile_commands.json from the build folder; after "rm -rf build" it dangles
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "CMakeLists.txt").write_text("project(x)\n")
+            os.symlink(root / "build" / "compile_commands.json", root / "compile_commands.json")
+            self.assertEqual(projects.find_compile_commands(root), [])
+            self.assertFalse(server.list_dir({"path": tmp})["is_project"])
+            with self.assertRaisesRegex(RuntimeError, "Nie rozpoznałem projektu"):
+                projects.scan_project(tmp)
+
+    def test_compiler_launcher_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "main.c").write_text("int main(void){return 0;}\n")
+            build = root / "build"
+            build.mkdir()
+            gcc = "/opt/arm/bin/arm-none-eabi-gcc"
+            entry = {
+                "directory": str(build),
+                "command": f"/usr/bin/ccache {gcc} -DX=1 -mcpu=cortex-m4 -O0 -o main.o -c {root}/src/main.c",
+                "file": str(root / "src" / "main.c"),
+            }
+            (build / "compile_commands.json").write_text(json.dumps([entry]))
+            info = projects.scan_project(tmp)
+            self.assertEqual(info["compiler"], gcc)
+            self.assertEqual(info["sources"][0]["args"], ["-DX=1", "-mcpu=cortex-m4", "-O0", "-o", "main.o", "-c"])
+            self.assertEqual(info["sources"][0]["rel"], "src/main.c")
+        self.assertEqual(projects.strip_launcher(["sccache", "distcc", "gcc", "-c"]), ["gcc", "-c"])
+        self.assertEqual(projects.strip_launcher([r"C:\tools\ccache.exe", "gcc.exe"]), ["gcc.exe"])
+
+    def test_cubeide_rules_with_windows_drive_letters(self):
+        # the rule's colon is followed by a space; the one in C:/ is not, and must not be taken for it
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp) / "Debug"
+            (build / "Drivers" / "HAL").mkdir(parents=True)
+            src = "C:/Users/jan/STM32Cube/Repository/STM32Cube_FW_G4_V1.6.0/Drivers/STM32G4xx_HAL_Driver/Src"
+            (build / "Drivers" / "HAL" / "subdir.mk").write_text(
+                f"C_SRCS += \\\n{src}/stm32g4xx_hal.c\n\n"
+                f"Drivers/HAL/%.o Drivers/HAL/%.su Drivers/HAL/%.cyclo: {src}/%.c Drivers/HAL/subdir.mk\n"
+                '\tarm-none-eabi-gcc "$<" -mcpu=cortex-m4 -c -O0 -MMD -MP -MF"$(@:%.o=%.d)" -MT"$@" -o "$@"\n'
+            )
+            sources = projects._cubeide_sources(build)
+            self.assertEqual(len(sources), 1)
+            self.assertTrue(sources[0]["file"].endswith("stm32g4xx_hal.c"))
+            self.assertEqual(sources[0]["args"], ["-mcpu=cortex-m4", "-O0"])
+
+    def test_cubeide_relative_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "proj"  # scan_project resolves the root as well
+            build = root / "Debug"
+            (build / "Core" / "Src").mkdir(parents=True)
+            outside = Path(tmp).resolve() / "lib" / "Src"
+            lines = []
+            for d, f in (("../Core/Src", "../Core/Src/main.c"), (str(outside), f"{outside}/dsp.c")):
+                lines.append(f"C_SRCS += {f}\n")
+                lines.append(f"Core/Src/%.o Core/Src/%.su: {d}/%.c Core/Src/subdir.mk\n")
+                lines.append('\tarm-none-eabi-gcc "$<" -c -o "$@"\n')
+            (build / "Core" / "Src" / "subdir.mk").write_text("".join(lines))
+            rel = sorted(s["rel"] for s in projects._cubeide_sources(build, root))
+            self.assertEqual(rel, sorted(["Core/Src/main.c", str((outside / "dsp.c").resolve())]))
 
 
 class MakeParser(unittest.TestCase):

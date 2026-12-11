@@ -30,14 +30,32 @@
       '|',
     );
     if (e._A && e._key === key) return e._A;
-    e._A = EA.analyze(e.elf, {
-      core,
-      iters: S.elfOpt.iters,
-      stats: e.run ? e.run.stats : null,
-      overrides: S.elfOpt.overrides,
-    });
+    // a failed analysis is not repeated on every redraw with the same settings and run: the error is kept for the
+    // file list
+    if (e._fail && e._fail.key === key && e._fail.run === e.run) throw e._fail.err;
+    try {
+      e._A = EA.analyze(e.elf, {
+        core,
+        iters: S.elfOpt.iters,
+        stats: e.run ? e.run.stats : null,
+        overrides: S.elfOpt.overrides,
+      });
+    } catch (err) {
+      console.error(err);
+      e._fail = { key, run: e.run, err };
+      throw err;
+    }
     e._key = key;
+    e._fail = null;
     return e._A;
+  }
+  /** Analysis of e, or null when it fails (the file list then shows the error, the other files stay usable). */
+  function analysisOrNull(e) {
+    try {
+      return analysisOf(e);
+    } catch (err) {
+      return null;
+    }
   }
   const costOf = (Aa, x) => (Aa.dynamic ? x.dyn : x.est);
   /** Iterations of a loop in the static estimate: from the code, for the assumed size N, or unknown (counted once). */
@@ -134,6 +152,7 @@
 
   // =================================================================== widok
   V.elf = (el) => {
+    syncEntries();
     const E = S.elfs;
     const ei = Math.min(S.ea || 0, Math.max(0, E.length - 1));
     S.ea = ei;
@@ -145,6 +164,9 @@
     const resPick = resKeys.length
       ? `<div class="row"><label class="fld" data-tip="Build z ostatniego uruchomienia „Kompiluj i porównaj”: cykle z emulatora, źródła z edytora.">Build z porównania <select id="elfRes"><option value="">— wybierz —</option>${resKeys.map((k) => `<option value="${esc(k)}"${k === cur ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div>`
       : '';
+    // analyses of the files shown below, before the file list: a file whose analysis fails is marked there and
+    // skipped in the table of differences, and the rest of the tab (removing the file too) keeps working
+    if (E.length && !diffOn) for (const e of E.length > 1 ? E : [E[ei]]) analysisOrNull(e);
     el.innerHTML = `<section class="band">
     <div class="head2"><div><h1>Analiza ELF: kod, rozmiar i cykle</h1><p class="lede">Przeciągnij pliki .elf (np. Debug i Release z CubeIDE) razem ze źródłami albo wskaż folder projektu. Rozdzielę funkcje na Twój kod, HAL i biblioteki, pokażę, co zajmuje najwięcej miejsca i cykli, które linie C kosztują najwięcej, i co można poprawić. ${resKeys.length ? 'Build z ostatniego porównania wybierzesz z listy obok' : 'Build z zakładki Porównanie otworzysz tu przyciskiem „ELF”'}: wtedy cykle pochodzą z emulatora, a nie z szacunku.</p></div>${resPick}</div>
     <div class="row elfin"><label class="drop grow" id="drop"><input type="file" id="elfIn" multiple><b>Upuść pliki .elf i źródła .c/.h</b> albo kliknij, żeby wybrać</label>
@@ -169,8 +191,23 @@
   function filesPanel(E, ei) {
     return `<div class="panel"><h2>Pliki</h2><div class="scroll"><table class="tbl"><thead><tr><th>plik</th><th>rdzeń</th><th class="n">.text</th><th class="n">.rodata</th><th class="n">.data</th><th class="n">.bss</th><th class="n">flash</th><th class="n">RAM</th><th>cykle</th><th></th></tr></thead><tbody>${E.map(
       (e, i) =>
-        `<tr class="${i === ei ? 'sel' : ''}" data-row="${i}"><td><i class="sw" style="background:${SER[i % 8]}"></i>${esc(e.name)}</td><td>${coreCell(e)}</td><td class="n">${U.fmt(e.size.cat.text)}</td><td class="n">${U.fmt(e.size.cat.rodata)}</td><td class="n">${U.fmt(e.size.cat.data)}</td><td class="n">${U.fmt(e.size.cat.bss)}</td><td class="n">${U.fmtB(e.size.flash)}</td><td class="n">${U.fmtB(e.size.ram)}</td><td>${e.run ? '<span class="tag" style="--tc:var(--good)">z emulatora</span>' : '<span class="muted">szacunek</span>'}</td><td>${e.harness && !e.run ? `<button class="lnk" data-prof="${i}">profiluj</button> ` : ''}${e.harness ? `<button class="lnk" data-runelf="${i}">do porównania</button> ` : ''}<button class="lnk" data-rm="${i}">usuń</button></td></tr>`,
+        `<tr class="${i === ei ? 'sel' : ''}" data-row="${i}"><td><i class="sw" style="background:${SER[i % 8]}"></i>${esc(e.name)}${fileNotes(e)}</td><td>${coreCell(e)}</td><td class="n">${U.fmt(e.size.cat.text)}</td><td class="n">${U.fmt(e.size.cat.rodata)}</td><td class="n">${U.fmt(e.size.cat.data)}</td><td class="n">${U.fmt(e.size.cat.bss)}</td><td class="n">${U.fmtB(e.size.flash)}</td><td class="n">${U.fmtB(e.size.ram)}</td><td>${e.run ? '<span class="tag" style="--tc:var(--good)">z emulatora</span>' : '<span class="muted">szacunek</span>'}</td><td>${e.harness && !e.run ? `<button class="lnk" data-prof="${i}">profiluj</button> ` : ''}${e.harness ? `<button class="lnk" data-runelf="${i}">do porównania</button> ` : ''}<button class="lnk" data-rm="${i}">usuń</button></td></tr>`,
     ).join('')}</tbody></table></div><div id="elfBars"></div></div>`;
+  }
+
+  /** Tags after the file name: the analysis failed (the file is left out), warnings of the ELF reader. The tooltip
+   *  is HTML, so the texts are escaped twice. */
+  function fileNotes(e) {
+    const w = e.elf.warnings || [];
+    const msg = e._fail ? String(e._fail.err && e._fail.err.message ? e._fail.err.message : e._fail.err) : '';
+    return (
+      (e._fail
+        ? ` <span class="tag" style="--tc:var(--bad)" data-tip="${esc(`Analiza nie powiodła się: ${esc(msg)}. Plik pomijam w tabelach; usuniesz go przyciskiem „usuń”.`)}">błąd analizy</span>`
+        : '') +
+      (w.length
+        ? ` <span class="tag" style="--tc:var(--warn)" data-tip="${esc(w.map((x) => esc(x.charAt(0).toUpperCase() + x.slice(1))).join('.<br>') + '.')}">uwaga</span>`
+        : '')
+    );
   }
 
   function coreCell(e) {
@@ -199,11 +236,12 @@
           });
           S.ea = S.elfs.length - 1;
           S.eaFn = null;
+          for (const w of elf.warnings || []) U.toast(f.name + ': ' + w, 'warn');
         } catch (err) {
           U.toast(f.name + ': ' + err.message, 'err');
         }
       }
-      if (nSrc) U.toast(`Dodano ${nSrc} ${nSrc === 1 ? 'plik źródłowy' : 'plików źródłowych'}`, 'ok');
+      if (nSrc) U.toast(`Dodano ${U.pl(nSrc, 'plik źródłowy', 'pliki źródłowe', 'plików źródłowych')}`, 'ok');
       A.render();
     };
     const drop = U.$('#drop', el);
@@ -297,7 +335,8 @@
   function diffTable(host, E) {
     const names = new Map();
     E.forEach((e, i) => {
-      const Aa = analysisOf(e);
+      const Aa = analysisOrNull(e); // a file whose analysis fails is skipped (marked in the file list)
+      if (!Aa) return;
       for (const f of Aa.fns) {
         const r = names.get(f.name) || { cat: f.cat };
         r[i] = f.size;
@@ -317,7 +356,7 @@
     try {
       Aa = analysisOf(e);
     } catch (err) {
-      host.innerHTML = `<div class="callout bad">Analiza nie powiodła się: ${esc(err.message)}</div>`;
+      host.innerHTML = `<div class="callout bad">Analiza pliku ${esc(e.name)} nie powiodła się: ${esc(err.message || String(err))}. Wybierz inny plik z listy albo usuń ten przyciskiem „usuń”.</div>`;
       return;
     }
     const hide = new Set(S.elfOpt.hide);
@@ -501,10 +540,20 @@
     return `<div class="callout warn"><b>Rdzeń ${esc(det.name)} nie ma jeszcze własnego modelu w CortexLab.</b> ${head} Cykle liczę na najbliższym modelu: <b>${esc(used.name)}</b>${det.why ? ` (${esc(det.why)})` : ''}.${limTxt} Kolejne rdzenie będą dodawane; do tego czasu traktuj cykle jako przybliżenie, a rozmiary i kategorie jako dokładne.</div>`;
   }
 
-  /** How to get line info into the ELF: -g changes neither the machine code nor the size of the firmware image. */
-  function gHelp() {
+  /** Compression of the debug sections that the ELF reader cannot unpack (zstd), '' otherwise. */
+  const packed = (Aa) => (Aa && Aa.elf && Aa.elf.debugCompressed) || '';
+  /** How to get line info into the ELF: -g changes neither the machine code nor the size of the firmware image.
+   *  When the debug sections are there but compressed in a format the reader cannot unpack: how to unpack them. */
+  function gHelp(Aa) {
+    if (packed(Aa))
+      return `Rozpakuj je poleceniem <code>arm-none-eabi-objcopy --decompress-debug-sections plik.elf</code> (albo <code>llvm-objcopy</code>) i wczytaj plik jeszcze raz: kod maszynowy się nie zmieni.`;
     return `Dodaj <code>-g</code>: nie zmienia kodu maszynowego ani rozmiaru firmware (.bin/.hex), dopisuje tylko sekcje <code>.debug_*</code> do pliku .elf. CubeIDE: Properties → C/C++ Build → Settings → MCU/MPU GCC Compiler → Debugging → Debug level <code>-g3</code>. CMake z CubeMX: w <code>gcc-arm-none-eabi.cmake</code> zmień <code>set(CMAKE_C_FLAGS_RELEASE "-Os -g0")</code> na <code>"-Os -g3"</code>.`;
   }
+  /** Why there are no line rows at all, as a sentence. */
+  const noLinesWhy = (Aa) =>
+    packed(Aa)
+      ? `Sekcje debug w tym ELF są skompresowane (${esc(packed(Aa))}), a tego formatu nie umiem rozpakować.`
+      : 'ELF nie ma informacji o liniach C.';
   function noLines(Aa) {
     const mine = Aa.fns.filter((f) => f.cat === 'user');
     const bare = mine.filter((f) => !f.dbg);
@@ -520,7 +569,7 @@
           .map((f) => `<code>${esc(f)}</code>`)
           .join(', ')}${n.files.length > 6 ? ` i ${n.files.length - 6} innych` : ''})`
       : '';
-    return `<div class="callout warn"><b>${n.none ? 'ELF nie ma informacji o liniach C.' : `Twój kod nie ma informacji o liniach C: ${n.bare.length} z ${n.mine.length} funkcji${list}.`}</b> ${n.none ? '' : 'Linie mają tylko biblioteki dołączone z toolchaina. '}Bez nich nie pokażę kodu C, gorących linii ani numerów linii w sugestiach: zostaje asembler, rozmiary i szacunek cykli funkcji. ${gHelp()}</div>`;
+    return `<div class="callout warn"><b>${n.none ? noLinesWhy(Aa) : `Twój kod nie ma informacji o liniach C: ${n.bare.length} z ${n.mine.length} funkcji${list}.`}</b> ${n.none ? '' : 'Linie mają tylko biblioteki dołączone z toolchaina. '}Bez nich nie pokażę kodu C, gorących linii ani numerów linii w sugestiach: zostaje asembler, rozmiary i szacunek cykli funkcji. ${gHelp(Aa)}</div>`;
   }
 
   function hotSpots(host, Aa, hide, pick) {
@@ -543,7 +592,9 @@
           })
           .join('')}</div>`
       : noLines(Aa).none
-        ? '<div class="callout warn">ELF nie ma informacji o liniach C (zbudowany bez <code>-g</code>).</div>'
+        ? packed(Aa)
+          ? `<div class="callout warn">${noLinesWhy(Aa)} ${gHelp(Aa)}</div>`
+          : '<div class="callout warn">ELF nie ma informacji o liniach C (zbudowany bez <code>-g</code>).</div>'
         : `<div class="callout warn">${Aa.dynamic || S.elfOpt.staticAll ? 'Funkcje z tej listy nie mają informacji o liniach C.' : 'Twój kod nie ma informacji o liniach C (zbudowany bez <code>-g</code>). Linie mają tylko biblioteki: zaznacz „także biblioteki…” wyżej, żeby je zobaczyć.'}</div>`;
     const loops = Aa.loops
       .filter((L) => !hide.has(L.fn.cat) && ranked(Aa)(L.fn) && L.ins.length > 1)
@@ -686,7 +737,7 @@
               .join(', ')}</p>`
           : ''
       }
-      ${lineless && mode !== 'asm' ? `<div class="callout warn nolines"><b>Brak kodu C dla <code>${esc(f.name)}</code>:</b> ${noLines(Aa).none ? 'ELF nie ma informacji o liniach' : `${f.objFile ? `plik <code>${esc(f.objFile)}</code> skompilowano` : 'tę funkcję skompilowano'} bez informacji o liniach`} (<code>-g</code>), więc nie wiadomo, z której linii pochodzi każda instrukcja. Poniżej asembler z kosztem instrukcji. ${gHelp()}</div>` : ''}
+      ${lineless && mode !== 'asm' ? `<div class="callout warn nolines"><b>Brak kodu C dla <code>${esc(f.name)}</code>:</b> ${noLines(Aa).none && packed(Aa) ? `sekcje debug są skompresowane (${esc(packed(Aa))}), a tego formatu nie umiem rozpakować` : `${noLines(Aa).none ? 'ELF nie ma informacji o liniach' : `${f.objFile ? `plik <code>${esc(f.objFile)}</code> skompilowano` : 'tę funkcję skompilowano'} bez informacji o liniach`} (<code>-g</code>)`}, więc nie wiadomo, z której linii pochodzi każda instrukcja. Poniżej asembler z kosztem instrukcji. ${gHelp(Aa)}</div>` : ''}
       ${!lineless && !text && main && mode !== 'asm' ? `<div class="callout">Brak źródła <code>${esc(main)}</code>. ${R.helper.online ? 'Helper nie znalazł tego pliku na dysku. ' : ''}Wskaż folder ze źródłami albo upuść plik .c, żeby zobaczyć kod C. Poniżej linie z numerami i asemblerem.</div>` : ''}
       <div class="scroll tall" id="fnBody">${
         mode === 'asm' || lineless
@@ -930,6 +981,7 @@
     const m = M(key);
     if (!m || !m.b.bytes) return -1;
     const name = `${m.v.id} · ${m.c.label}`;
+    syncEntries();
     let i = S.elfs.findIndex((e) => e.fromKey === key && e.stamp === S.results.stamp);
     if (i < 0) {
       const src = new Map();
@@ -954,6 +1006,23 @@
     }
     return i;
   }
+  /** Wpisy z porównania po „Przelicz” (Ustawienia → model rdzenia): ten sam ELF dostaje nowy przebieg emulatora,
+   *  zamiast zostać przy starym (zmiana S.results.stamp bez nowej kompilacji). */
+  function syncEntries() {
+    const r = S.results;
+    if (!r) return;
+    for (const e of S.elfs) {
+      if (!e.fromKey || e.stamp === r.stamp) continue;
+      const b = r.builds.get(e.fromKey);
+      if (!b || b.bytes !== e.bytes || !b.run) continue;
+      const m = M(e.fromKey);
+      e.run = b.run;
+      e.coreId = m ? m.core.id : e.coreId;
+      e.stamp = r.stamp;
+      e._A = null; // analiza z nowymi statystykami przebiegu (także okno benchmarku w elfdiff.js)
+      e._W = null;
+    }
+  }
   // dla porównania dwóch plików (elfdiff.js)
-  CL.ElfView = { analysisOf, srcText, fetchSrc, entryCore, entryFor };
+  CL.ElfView = { analysisOf, srcText, fetchSrc, entryCore, entryFor, syncEntries };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

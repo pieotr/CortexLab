@@ -83,6 +83,103 @@ liczy.
   emulator nie liczy już drugi raz cykli wykonanych przed przerwaniem.
 - `board.py` czyta wyniki płytki w częściach po 32 KB (tyle STM32_Programmer_CLI odczytuje naraz).
 - Ranking w Przeglądzie: przy czasach różniących się ponad ×20 (np. M0 obok M7) paski w skali logarytmicznej.
+- **Zmiana nazwy funkcji w kilku wariantach.** Po zmianie nazwy w kodzie `testy.c` dalej wywoływał starą nazwę
+  (błąd kompilacji „implicit declaration of function”), a wybranie nowej nazwy z listy kasowało ustawienia pomiaru.
+  Przy dwóch wariantach (A i B) wszystkie buildy kończyły się błędem nawet po zmianie nazwy w obu. Teraz CortexLab
+  śledzi nazwy funkcji w każdym wariancie osobno, przy każdej edycji, także gdy nazwę usunięto i wpisano od nowa.
+  Gdy starej nazwy nie ma już w żadnym wariancie, nowa przechodzi na `testy.c` (wywołania, prototypy, wskaźniki,
+  `#define`; komentarze i napisy bez zmian), na harness pisany ręcznie i na ustawienia pomiaru, które zostają.
+  Gdy nazwa zmieniła się tylko w części wariantów, panel „Co mierzymy” mówi, który wariant się nie skompiluje,
+  i ma przycisk „Zmień … w wariancie B”. Wybranie nowej nazwy z listy też zachowuje ustawienia.
+- **Kontrola przed kompilacją.** Kompilacja najpierw sprawdza, czy `testy.c`, harness i mierzona funkcja pasują do
+  każdego wariantu. Gdy któryś wariant by się nie skompilował, okno proponuje poprawkę jednym kliknięciem albo
+  „Kompiluj mimo to”. Panel „Co mierzymy” pokazuje też błędy pozostałych wariantów (z ich nazwą), nie tylko tego
+  w edytorze, i nie mówi „gotowe”, gdy build się nie uda. Nowe błędy: ta sama funkcja zdefiniowana w dwóch plikach
+  jednego wariantu („multiple definition”), funkcja `inline` bez `static` (w C nie ma wtedy zwykłej definicji),
+  funkcja referencyjna o innych parametrach niż mierzona (kompilowała się bez ostrzeżeń i psuła porównanie).
+- **Lista funkcji** nie proponuje funkcji, których nie da się zmierzyć: z gałęzi `#if 0` (albo z warunkiem, który
+  się nie spełnia) i z nagłówka, którego nie dołącza dokładnie jeden plik `.c`. Tak samo wybiera funkcję import.
+- **Ustawienia parametrów.** Bufor wyjściowy, któremu w kodzie dopisano `const`, staje się wejściem z danymi
+  (wcześniej dostawał zera i znikał z panelu). Typ parametru skalarnego zawsze pochodzi z kodu (wcześniej po zmianie
+  `uint8_t` na `int32_t` zostawał stary typ). Przejście do wariantu z mniejszą liczbą parametrów nie kasuje ustawień
+  pozostałych (np. współczynników CSV): wracają, gdy parametr znowu jest w sygnaturze.
+- **Pliki o nazwach generowanych** (`testy.c`, `cl_main.c`, `cl_user.h`, `cl_harness.h`, `cl_startup.c`) były
+  po cichu zastępowane przez pliki harnessu. „+ plik” ich nie przyjmuje, a import dodaje je jako `user_…`
+  z poprawionymi `#include`.
+- **Pusty projekt po przykładzie „irq”** miał włączone przerwania (SysTick 1 kHz bez procedury w kodzie), więc
+  dłuższa funkcja kończyła się HardFault. Przerwania z przykładu wyłączają się też w pustym projekcie, a emulator
+  nie podpina SysTick, gdy program go nie definiuje. „+ wariant” kopiuje też rdzeń przypięty do wariantu.
+- **Generator harnessu** (przegląd całej aplikacji po zgłoszeniu zmiany nazwy):
+  - typy z nagłówków z blokiem `extern "C" { … }` są widoczne (wcześniej bufory dostawały zera, a wyjścia float
+    były porównywane bajt po bajcie);
+  - nazwy zmiennych harnessu z nazw parametrów już się nie powtarzają (`x` / `x_p`, `n_v` / `n`, `state` /
+    `state_init`: wcześniej złe wyjście albo błąd kompilacji);
+  - typ wyniku za makrem atrybutów (`RAMFUNC`, `FAST_CODE`), pustym makrem, `[[…]]` czy `_Noreturn` jest rozpoznawany
+    poprawnie (wcześniej `double` był obcinany do `int32_t`);
+  - stałe i długości liczone jak w C: dzielenie całkowite, liczby ósemkowe, szesnastkowe, binarne i znakowe,
+    przesunięcia i operatory bitowe (`n - n/2`, `010`, `1 << LOG2N`); wartość parametru może być tylko nazwą, którą
+    widzi `cl_main.c` (makro, stała), a nie polem struktury;
+  - definicje K&R, funkcje zwracające wskaźnik na funkcję i `#ifdef` w liście parametrów nie wklejają już ciał funkcji
+    do `cl_user.h`;
+  - `testy.c` dołącza `<math.h>` i `<string.h>` tylko dla testów, które ich używają (globalne `y1`, `index`, własne
+    `log2` się kompilują); własne `typedef` dla `uint32_t` i `q31_t` działają;
+  - struktury z polem `const` i z tablicą elastyczną się kompilują (wypełnianie i zwracany wynik);
+  - funkcje z plików C++ linkują się z harnessem (`extern "C"`), a własny `main()` w kodzie nie daje
+    „multiple definition”;
+  - tabela testów jest w `testy.c`: test wyłączony przez `#if` jest pomijany, a ręczny harness widzi nowe testy;
+  - wypełnienie „impuls” dla typów bez znaku daje zera, a nie środek zakresu.
+- **Wyniki i analiza:**
+  - po zmianie projektu albo liczby benchmarków zakładki z wynikami nie są już puste (wybór benchmarku jest odnajdywany
+    po nazwie albo przycinany); buildy bez pomiaru albo z 0 cyklami dostają wyjaśnienie zamiast pustej zakładki;
+  - wnioski odświeżają się po zmianie tolerancji, buildu odniesienia, zegara i modelu rdzenia; zakładka ELF pokazuje
+    nowy przebieg emulatora po „Przelicz”;
+  - przeciążenie przerwaniami nie jest liczone jako nieudany build, a błąd w emulatorze (np. HardFault) nie jest
+    opisywany jako błąd kompilatora;
+  - Porównanie: przy różnych rdzeniach ranking, „vs baza”, wykresy i nagłówek liczą czas, a nie cykle; -flto
+    i soft-float są zestawiane tylko w parach z tym samym rdzeniem, poziomem optymalizacji i flagami; tak samo panel
+    „Ostatni wynik” w zakładce Kod;
+  - procent przestojów jest taki sam w Porównaniu i Analizie, a przerwania nie są liczone dwa razy;
+  - rady o soft-float, FPU, pobieraniu instrukcji i przerwaniach podają liczby z modelu wybranego rdzenia
+    i uwzględniają konfigurację soft-float; eksperyment G4 (ART, CCM) jest tylko dla M4/M33;
+  - brak fałszywych zwycięzców przy remisie, „×1,0”, zysku −0 % rozmiaru i „∞” przy 0 cyklach; jeden build ma osobny
+    opis wyjść;
+  - porównanie wyjść: −0 i +0 są rozróżniane, Inf nie jest bliskie FLT_MAX, oczekiwana wartość jest dopasowana do typu,
+    a bufory enumów są czytane z właściwym rozmiarem elementu;
+  - poprawna odmiana liczebników (1 build, 2 buildy, 5 buildów; cykl, cykle, cykli).
+- **Pliki ELF:**
+  - uszkodzona sekcja `.ARM.attributes` albo `.debug_line` nie zawiesza już karty;
+  - linie kodu usuniętego przez `--gc-sections` nie nakładają się na prawdziwe funkcje, gdy flash zaczyna się od 0;
+  - funkcje kopiowane do RAM (`.RamFunc`, ITCM) są analizowane z prawdziwego kodu, a nie jako zera, a emulator nie
+    zajmuje już ok. 1 GB pamięci, gdy kod leży i we flashu, i w RAM;
+  - jeden ELF, którego analiza się nie udała, dostaje znacznik „błąd analizy” i nie psuje karty;
+  - plik `.o`, ucięty albo uszkodzony ELF daje jasny komunikat po polsku; ELF po strip wczytuje się z ostrzeżeniem;
+  - funkcje z rozmiarem 0 (np. z asemblera) i funkcje `$Sub$$…`/`$Ven$…` nie znikają już z analizy;
+  - skompresowane sekcje debug (zlib, `.zdebug`) są rozpakowywane; przy zstd jest podpowiedź
+    `objcopy --decompress-debug-sections` zamiast „dodaj -g”;
+  - duże pliki ELF analizują się ponad 2× szybciej;
+  - `.data` z funkcjami w RAM nie jest liczone jako kod, a zapisywalna tablica wektorów we flashu jako RAM;
+  - kod z pico-sdk, PlatformIO i rdzenia Arduino trafia do SDK, a aplikacja w drzewie Zephyra nie jest liczona jako
+    middleware; Armv7-A/R nie jest opisywany jako Armv7-M; ELF z `-gsplit-dwarf` jest rozpoznawany.
+- **Helper:**
+  - własna ścieżka do GCC bez prawa wykonania albo z programem dla innego systemu nie wyłącza już helpera; ścieżka jest
+    sprawdzana przed zapisaniem, a zapisaną można usunąć w Ustawieniach („Dodane ręcznie”);
+  - błąd uruchomienia programu mówi, czego brakuje: programu, folderu roboczego, prawa wykonania albo formatu pliku;
+  - ustawienia są zapisywane atomowo i pod blokadą (równoczesne zmiany nie gubią ścieżek kompilatorów), a uszkodzony
+    plik konfiguracji zostaje zachowany jako `cortexlab_config.json.bad-<czas>`;
+  - pliki o długich nazwach są kompilowane i znajdowane przez `#include`;
+  - wiszące dowiązanie `compile_commands.json` nie psuje przeglądarki folderów ani skanowania projektu; projekty
+    STM32CubeIDE ze ścieżkami z literą dysku i polecenia z ccache/sccache/distcc są rozpoznawane;
+  - dodatkowe flagi na Windows zachowują ukośniki wsteczne w ścieżkach (`-I C:\Users\…\inc`);
+  - przerwane pobieranie GCC jest wykrywane, nieudane rozpakowanie nie zostawia niepełnego kompilatora, a opis
+    problemu z GCC zawiera komunikat kompilatora;
+  - przekroczenie czasu kompilacji zatrzymuje też procesy potomne (cc1, lto1);
+  - pliki robocze są w prywatnym folderze użytkownika (`…/cortexlab-<uid>`, prawa 0700), stare zadania są usuwane,
+    dwa jednoczesne autotesty kompilatora nie kasują sobie plików, a pamięć podręczna CMSIS-DSP uwzględnia wersję
+    źródeł;
+  - kod C++ z funkcjami wirtualnymi, `new`/`delete` i obiektami globalnymi linkuje się (`g++`); dla clang i GCC bez
+    libstdc++ jest jasny komunikat;
+  - serwer odrzuca ujemny albo zbyt duży `Content-Length` i niepoprawny nagłówek Origin zamiast się zawieszać;
+    na Windows lista dysków obejmuje litery A–Z.
 - **GCC ze starszym asemblerem a Helium.** GNU as 2.39–2.42 (np. GCC 13.2 z Ubuntu 24.04, Arm GNU Toolchain
   12.2–13.3) źle koduje dwie instrukcje MVE: VQSHRNB/VQSHRUNB jako zaokrąglające VQRSHRNB/VQRSHRUNB, a VCVTB/VCVTT
   .F16.F32 na rejestrach Q jako słowo niezdefiniowane. Taki program działa źle także na sprzęcie. CortexLab sprawdza

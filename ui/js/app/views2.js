@@ -468,6 +468,7 @@
           ? `
         ${!hasGcc ? `<div class="callout"><b>Nie znaleziono arm-none-eabi-gcc.</b> Wskaż istniejący GCC (np. ze STM32CubeIDE albo CubeCLT) albo pobierz go jednym kliknięciem. Nic nie jest pobierane bez Twojej decyzji.</div>` : ''}
         ${tcs.length ? `<div class="tclist">${tcs.map((t) => `<label class="tc"><input type="radio" name="tc" value="${esc(t.id)}"${t.id === cur ? ' checked' : ''}><b>${esc(t.kind === 'gcc' ? 'GCC ' + t.version : 'clang ' + t.version)}</b><small>${esc(t.source)} · <code>${esc(t.path)}</code></small>${t.problem ? `<small class="err">Niekompletny: ${esc(t.problem)}</small>` : ''}${t.mve_problem ? `<small class="warn">Cortex-M55: ${esc(t.mve_problem)}</small>` : ''}</label>`).join('')}</div>` : ''}
+        ${(st.custom_toolchains || []).length ? `<h3 class="mt">Dodane ręcznie</h3><div class="tclist">${st.custom_toolchains.map((p, i) => `<div class="tc row"><code class="grow">${esc(p)}</code><button class="btn sm" data-tcrm="${i}" aria-label="Usuń ścieżkę ${esc(p)}">Usuń</button></div>`).join('')}</div>` : ''}
         <h3 class="mt">Wskaż GCC</h3>
         <div class="row"><label class="fld grow">Ścieżka do arm-none-eabi-gcc albo folderu bin <input id="tcPath" placeholder="${st.platform === 'win32' ? 'C:\\ST\\STM32CubeIDE_1.16.0\\…\\tools\\bin' : '/opt/st/stm32cubeide/…/tools/bin'}"></label><button class="btn" id="tcBrowse">Przeglądaj…</button><button class="btn" id="tcAdd">Dodaj</button></div>
         <h3 class="mt">Pobierz GCC</h3>
@@ -555,6 +556,22 @@
           U.toast(e.message, 'err');
         }
       };
+      // własna ścieżka (także taka, która już nie działa): usunięcie z listy i z ustawień helpera
+      U.$$('[data-tcrm]', el).forEach(
+        (b) =>
+          (b.onclick = async () => {
+            const p = (st.custom_toolchains || [])[+b.dataset.tcrm];
+            if (p == null || !(await U.dialog('Usunąć ścieżkę?', { text: p, ok: 'Usuń' }))) return;
+            try {
+              await R.api('/api/toolchains/remove', { path: p });
+              await R.probe();
+              A.renderStatus();
+              A.render();
+            } catch (e) {
+              U.toast(e.message, 'err');
+            }
+          }),
+      );
       U.$('#tcBrowse', el).onclick = () =>
         browse(
           U.$('#tcPath', el).value.trim(),

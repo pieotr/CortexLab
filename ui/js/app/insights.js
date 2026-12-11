@@ -14,20 +14,65 @@
     agu: 'LDR/STR czeka na rejestr adresu policzony instrukcję wcześniej. Użyj adresowania z inkrementacją (<code>[r0], #4</code>) albo licz adres wcześniej.',
     fpu: 'Wynik VMLA/VFMA/VADD potrzebny od razu w następnej instrukcji. Rozbij sumę na kilka niezależnych akumulatorów (np. 4) i zsumuj je po pętli.',
     'fpu-busy':
-      'FPU zajęte długą operacją (VDIV i VSQRT trwają 14 cykli). Dzielenie przez tę samą wartość zastąp mnożeniem przez odwrotność policzoną raz.',
+      'FPU zajęte długą operacją (VDIV albo VSQRT). Dzielenie przez tę samą wartość zastąp mnożeniem przez odwrotność policzoną raz.',
     mul: 'Wynik mnożenia (MUL/MLA/SMLAL) potrzebny od razu. Przeplataj niezależne mnożenia.',
     div: 'UDIV/SDIV trwa 2–12 cykli zależnie od danych. Dziel przez stałą (kompilator zamieni to na mnożenie) albo mnóż przez odwrotność.',
     branch:
       'Każdy wzięty skok opróżnia potok. Rozwiń krótkie pętle (<code>#pragma GCC unroll 4</code>), zamień proste warunki na arytmetykę albo instrukcje warunkowe (IT).',
     fetch:
-      'Kod czeka na pamięć flash (wait-states). Włącz akcelerator ART/cache, przenieś gorącą pętlę do RAM (na STM32G4: CCM SRAM, sekcja <code>.ccmram</code>) albo sprawdź, ile kosztuje wyższe taktowanie (Analiza → Co jeśli).',
+      'Kod czeka na pobranie instrukcji z pamięci (wait-states flash albo chybienie cache). Przenieś gorącą pętlę do szybszej pamięci (RAM, TCM) albo włącz cache instrukcji.',
     dfetch: 'Stałe <code>const</code> czytane z flash z wait-states. Skopiuj gorące tablice do RAM.',
     alu: 'Zależność od wyniku ALU (przesunięcie, flagi) w następnej instrukcji.',
     flags: 'Instrukcja czeka na flagi ustawione tuż przed nią.',
     mispredict: 'Błędna predykcja skoku (M7/M55). Uprość warunki w pętli albo zamień je na arytmetykę.',
-    irq: 'Wejście i wyjście z przerwania (na M4: 12 i 10 cykli, z kontekstem FPU więcej). Rzadziej przerywaj albo skróć procedury obsługi.',
+    irq: 'Wejście i wyjście z przerwania. Rzadziej przerywaj albo skróć procedury obsługi.',
     pair: 'Instrukcje nie tworzą par (dual-issue na M7). Przeplataj ALU z odczytami pamięci.',
   };
+  /** Model pamięci STM32G4 (preset z Ustawień: flash 64-bit z ART i jednostką pobierania). */
+  function g4Mem(core) {
+    const g4 = (CL.Timing && CL.Timing.MEM_G4) || {};
+    const mm = (core && core.mem) || {};
+    return mm.model === 'flash' && !!g4.fetchQ && mm.fetchQ === g4.fetchQ && mm.fline === g4.fline;
+  }
+  /** Eksperyment „Co jeśli: zegar i flash” liczy wait-states i ART jak w STM32G4: ma sens dla M4 i M33 (ten sam
+   *  potok, rodziny z flashem tego typu) albo gdy w Ustawieniach wybrano model pamięci G4. */
+  function sweepFor(m) {
+    const c = (m && m.core) || {};
+    return c.id === 'm4' || c.id === 'm33' || g4Mem(c);
+  }
+  /** Porada dla przestoju z liczbami i odnośnikami właściwymi dla rdzenia buildu (bez rdzenia: ogólna). */
+  function adviceFor(k, core) {
+    const c = core || {};
+    const cyk = (n) => U.pl(n, 'cykl', 'cykle', 'cykli');
+    if (k === 'fpu-busy' && c.fpDivOcc > 0) {
+      const d = c.fpDivOcc,
+        q = c.fpSqrtOcc > 0 ? c.fpSqrtOcc : d;
+      const what =
+        d === q
+          ? `VDIV i VSQRT zajmują FPU przez ${cyk(d)}`
+          : `VDIV zajmuje FPU przez ${cyk(d)}, VSQRT przez ${cyk(q)}`;
+      return `FPU zajęte długą operacją (${U.esc(c.short || c.id)}: ${what}${c.hasDP ? ', double dłużej' : ''}). Dzielenie przez tę samą wartość zastąp mnożeniem przez odwrotność policzoną raz.`;
+    }
+    if (k === 'fetch' && c.id) {
+      const mm = c.mem || {};
+      if (mm.model === 'flash') {
+        const opts = [];
+        if (!mm.art) opts.push('włącz akcelerator ART (cache flash)');
+        opts.push(
+          'przenieś gorącą pętlę do RAM' +
+            (c.id === 'm4' || g4Mem(c) ? ' (na STM32G4: CCM SRAM, sekcja <code>.ccmram</code>)' : ''),
+        );
+        if (sweepFor({ core: c })) opts.push('sprawdź, ile kosztuje wyższe taktowanie (Analiza → Co jeśli)');
+        const s = opts.length > 1 ? opts.slice(0, -1).join(', ') + ' albo ' + opts[opts.length - 1] : opts[0];
+        return `Kod czeka na pamięć flash (wait-states). ${s.charAt(0).toUpperCase() + s.slice(1)}.`;
+      }
+      if (mm.model === 'cache')
+        return 'Chybienia cache instrukcji: gorący kod jest pobierany z wolniejszej pamięci. Przenieś gorącą pętlę do ITCM albo zmniejsz kod w pętli (mniej rozwijania, mniej wstawionych funkcji).';
+    }
+    if (k === 'irq' && c.irqEntry > 0 && c.irqExit > 0)
+      return `Wejście i wyjście z przerwania (${U.esc(c.short || c.id)}: ${c.irqEntry} i ${cyk(c.irqExit)}${c.hasFPU ? ', z kontekstem FPU więcej' : ''}). Rzadziej przerywaj albo skróć procedury obsługi.`;
+    return ADVICE[k] || '';
+  }
   const REASON_LABEL = (k) => (CL.Pipeline && CL.Pipeline.REASON_PL[k]) || k;
   const REASON_COLOR = (k) => (CL.Pipeline && CL.Pipeline.REASON_COL[k]) || 'var(--s8)';
 
@@ -127,18 +172,75 @@
     const h = H();
     return h ? h.keysOk().map(h.M) : [];
   }
-  /** Budy z błędem (kompilacja albo emulacja). */
+  /** Buildy z błędem kompilacji albo emulacji. Przeciążenie przerwaniami to wynik eksperymentu, nie błąd buildu. */
   function failed() {
     const r = S().results;
     if (!r) return [];
-    return r.order.map((k) => r.builds.get(k)).filter((b) => b && (b.error || !b.run));
+    const ov = CL.App && CL.App.irqOverload;
+    return r.order.map((k) => r.builds.get(k)).filter((b) => b && (b.error || !b.run) && !(ov && ov(b)));
   }
-  /** Ranking: najszybszy (czas, bo buildy mogą mieć różne rdzenie i zegary), najmniejszy, front Pareto (czas,
-   *  flash). */
+  /** Nazwy benchmarków do wyboru: z udanego buildu, który ma ich najwięcej (lista nie zależy od S.benchIdx). */
+  function benchNames() {
+    const r = S().results;
+    if (!r) return [];
+    let best = [];
+    for (const k of r.order) {
+      const b = r.builds.get(k);
+      const bs = b && !b.error && b.run && b.run.benches;
+      if (bs && bs.length > best.length) best = bs;
+    }
+    return best.map((x) => x.name);
+  }
+  /**
+   * Buildy wykonane bez błędu, ale bez wyniku benchmarku: ran = wszystkie wykonane, noWin = bez okna pomiaru
+   * (brak CL_BENCH_BEGIN/END albo wybranego benchmarku), empty = okno z 0 cykli (kompilator usunął mierzony kod).
+   */
+  function unmeasured() {
+    const r = S().results,
+      h = H();
+    const out = { ran: [], noWin: [], empty: [] };
+    if (!r || !h) return out;
+    for (const k of r.order) {
+      const m = h.M(k);
+      if (!m || !m.ok) continue;
+      out.ran.push(k);
+      if (m.cyc == null) out.noWin.push(k);
+      else if (!(m.cyc > 0)) out.empty.push(k);
+    }
+    return out;
+  }
+  /**
+   * Dlaczego żaden build nie ma wyniku benchmarku (pusty Przegląd i Porównanie): {kind, title, panel}. kind: nowin
+   * (wykonane bez okna pomiaru), empty (okno z 0 cykli), over (przeciążenie przerwaniami), compile, emu (błąd
+   * w emulatorze), mixed; panel = nagłówek listy błędów.
+   */
+  function whyEmpty() {
+    const r = S().results;
+    if (!r) return null;
+    const um = unmeasured();
+    if (um.noWin.length) return { kind: 'nowin', title: 'Buildy działają, ale nie ma pomiaru benchmarku' };
+    if (um.empty.length) return { kind: 'empty', title: 'Pusty pomiar: 0 cykli w oknie benchmarku' };
+    const ovf = CL.App && CL.App.irqOverload;
+    const over = ovf ? r.order.filter((k) => ovf(r.builds.get(k))) : [];
+    const fail = failed();
+    if (!fail.length)
+      return over.length
+        ? { kind: 'over', title: 'Przeciążenie przerwaniami we wszystkich buildach' }
+        : { kind: 'mixed', title: 'Żaden build nie dał wyniku' };
+    const nc = fail.filter((b) => !b.ok).length;
+    const panel = nc === fail.length ? 'Błędy kompilatora' : !nc ? 'Błędy w emulatorze' : 'Błędy kompilacji i emulacji';
+    if (over.length) return { kind: 'mixed', title: 'Żaden build nie dał wyniku', panel };
+    if (nc === fail.length) return { kind: 'compile', title: 'Żaden build się nie skompilował', panel };
+    if (!nc) return { kind: 'emu', title: 'Wszystkie buildy przerwały pracę w emulatorze', panel };
+    return { kind: 'mixed', title: 'Żaden build nie dał wyniku', panel };
+  }
+  /** Ranking: najszybszy (czas, bo buildy mogą mieć różne rdzenie i zegary; przy równym czasie mniejszy flash),
+   *  najmniejszy, front Pareto (czas, flash). Pomiary z 0 cykli nie biorą udziału. */
   function ranking(list) {
-    list = list || builds();
+    list = (list || builds()).filter((m) => time(m) > 0);
     if (!list.length) return null;
-    const byT = list.slice().sort((a, b) => time(a) - time(b));
+    const fl = (m) => (m.flash != null ? m.flash : Infinity);
+    const byT = list.slice().sort((a, b) => time(a) - time(b) || fl(a) - fl(b));
     const sized = list.filter((m) => m.flash != null);
     const bySz = sized.slice().sort((a, b) => a.flash - b.flash);
     const pareto = list.filter(
@@ -166,8 +268,8 @@
     };
   }
 
-  /** Gdzie idą cykle benchmarku: wykonanie (bez przestojów) i przestoje wg przyczyny. */
-  function bottlenecks(b) {
+  /** Gdzie idą cykle benchmarku: wykonanie (bez przestojów) i przestoje wg przyczyny (z poradą dla rdzenia core). */
+  function bottlenecks(b, core) {
     if (!b) return null;
     const rs = Object.entries(b.reasons || {})
       .filter(([, v]) => v > 0)
@@ -185,7 +287,7 @@
         color: REASON_COLOR(k),
         cyc: v,
         pct: (100 * v) / tot,
-        advice: ADVICE[k] || '',
+        advice: adviceFor(k, core),
       })),
       ipc: b.ins / tot,
     };
@@ -595,7 +697,7 @@
    * znaczy, że drugi element pary jest szybszy.
    */
   function pairs(list) {
-    list = list || builds();
+    list = (list || builds()).filter((m) => time(m) > 0); // pusty pomiar (0 cykli) dałby ×∞
     const out = { variants: [], lto: null, soft: null, os: null };
     const vids = [...new Set(list.map((m) => m.v.id))];
     const byCfg = (vid) => new Map(list.filter((m) => m.v.id === vid).map((m) => [cfgSig(m.c), m]));
@@ -647,27 +749,65 @@
 
   // ------------------------------------------------------------------ wnioski
   let cache = { sig: null, val: null };
+  // podsumowanie wyjść (CL.Outputs.summary) zmienia obiekt po zmianie tolerancji, oczekiwanych wartości albo
+  // referencji: numer kolejnego obiektu wchodzi do klucza wniosków
+  let sumObj = null,
+    sumGen = 0;
+  /** Klucz pamięci wniosków: przebieg, wybór, cykle, wyjścia (tolerancje, referencja) i modele użytych rdzeni. */
   function sig() {
     const r = S().results;
     if (!r) return '';
-    return (
-      r.stamp +
-      '|' +
-      S().benchIdx +
-      '|' +
-      S().sel +
-      '|' +
-      (Array.isArray(S().suggestions) ? S().suggestions.length : 0) +
-      '|' +
+    let os = null;
+    try {
+      os = CL.Outputs && CL.Outputs.summary ? CL.Outputs.summary() : null;
+    } catch (e) {
+      os = null;
+    }
+    if (os !== sumObj) {
+      sumObj = os;
+      sumGen++;
+    }
+    const h = H();
+    const cores = new Map();
+    for (const k of r.order) {
+      const m = h && h.M(k);
+      if (m && m.core && !cores.has(m.core.id)) cores.set(m.core.id, JSON.stringify(m.core));
+    }
+    return [
+      r.stamp,
+      S().benchIdx,
+      S().sel,
+      S().ref,
+      sumGen,
+      nSugg(),
       r.order.map((k) => {
         const b = r.builds.get(k);
         const x = b && b.run && b.run.benches[S().benchIdx];
         return x ? x.cycles : 'x';
-      })
-    );
+      }),
+      [...cores.values()].join(','),
+    ].join('|');
   }
-  const pl = (n, a, b, c) =>
-    U.fmt(n) + ' ' + (n === 1 ? a : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? b : c);
+  const pl = U.pl;
+  // konwersje long long ↔ float/double: FPU (FPv4/FPv5) ich nie ma, zawsze liczy je biblioteka
+  const CONV64 = /^__aeabi_(?:u?l2[df]|[df]2u?lz)$|^__float(?:un)?di[sd]f$|^__fix(?:uns)?[sd]fdi$/;
+  /** Co zrobić z programową arytmetyką float/double w buildzie m (sf = softFloat(m)). */
+  function softAdvice(m, sf) {
+    const c = m.c || {},
+      core = m.core || {};
+    if (!sf.hasFPU) return 'Rdzeń nie ma FPU: rozważ arytmetykę stałoprzecinkową (q15/q31, CMSIS-DSP).';
+    if (c.fpu === 'soft')
+      return `To konfiguracja soft-float (<code>-mfloat-abi=soft</code>): całą arytmetykę zmiennoprzecinkową liczy biblioteka, choć rdzeń ma FPU${core.hasDP ? ' (także dla double)' : ''}. Porównaj z tą samą konfiguracją z FPU.`;
+    if (sf.fns.every((f) => CONV64.test(f.name)))
+      return 'To konwersje między liczbami 64-bitowymi (<code>long long</code>, <code>int64_t</code>) a float/double: FPU ich nie wykonuje, zawsze liczy je biblioteka. Unikaj takich konwersji w gorącej pętli.';
+    if (sf.double && !core.hasDP)
+      return 'FPU tego rdzenia liczy tylko float: stałe bez sufiksu <code>f</code> (0.5 zamiast 0.5f), funkcje <code>sqrt</code>/<code>sin</code> zamiast <code>sqrtf</code>/<code>sinf</code> i zmienne double przenoszą obliczenia do biblioteki. Pomaga też <code>-fsingle-precision-constant</code>.';
+    return 'Rdzeń ma FPU, a build woła programowe funkcje zmiennoprzecinkowe: sprawdź opcje <code>-mfloat-abi</code> i <code>-mfpu</code>.';
+  }
+  function nSugg() {
+    const sg = S().suggestions;
+    return sg && sg.list ? sg.list.length : Array.isArray(sg) ? sg.length : 0;
+  }
 
   /**
    * Lista wniosków dla wszystkich buildów, od najważniejszych. Każdy: {level: 2 błąd | 1 ostrzeżenie | 0 informacja |
@@ -680,14 +820,72 @@
     const r = S().results;
     if (!r) return out;
     const list = builds();
+    const h = H();
+    const lab = (k) => {
+      const m = h && h.M(k);
+      return m ? m.label : k;
+    };
     const fail = failed();
-    if (fail.length)
+    if (fail.length) {
+      const nc = fail.filter((b) => !b.ok).length,
+        ne = fail.length - nc;
       out.push({
         id: 'fail',
         level: 2,
-        title: `${pl(fail.length, 'build się nie udał', 'buildy się nie udały', 'buildów się nie udało')}`,
-        text: 'Błąd kompilacji albo emulacji. Log błędu jest w zakładce Porównanie.',
+        title: !ne
+          ? pl(nc, 'build się nie skompilował', 'buildy się nie skompilowały', 'buildów się nie skompilowało')
+          : !nc
+            ? pl(
+                ne,
+                'build przerwał pracę w emulatorze',
+                'buildy przerwały pracę w emulatorze',
+                'buildów przerwało pracę w emulatorze',
+              )
+            : pl(fail.length, 'build się nie udał', 'buildy się nie udały', 'buildów się nie udało'),
+        text: !ne
+          ? 'Błąd kompilacji albo linkowania. Komunikaty kompilatora są w zakładce Porównanie (przycisk „log”).'
+          : !nc
+            ? `Kod się skompilował, ale program zakończył się błędem w emulatorze${fail[0].error ? ` (np. ${U.esc(lab(fail[0].key))}: ${U.esc(fail[0].error)})` : ''}. Szczegóły w zakładce Porównanie.`
+            : `Błąd kompilacji: ${nc}, błąd w emulatorze: ${ne}. Szczegóły i logi w zakładce Porównanie.`,
         tab: 'porownanie',
+      });
+    }
+    // przerwania: przeciążenie to wynik eksperymentu (ostrzeżenie), a takie buildy nie mają pomiaru benchmarku
+    const ovf = CL.App && CL.App.irqOverload;
+    const ov = ovf ? r.order.filter((k) => ovf(r.builds.get(k))) : [];
+    if (ov.length)
+      out.push({
+        id: 'irq',
+        level: 1,
+        title: 'Przerwania przeciążają procesor',
+        text: `${ov.length > 1 ? `${pl(ov.length, 'build', 'buildy', 'buildów')}, np. ` : ''}${U.esc(lab(ov[0]))}: ${U.esc(CL.App.irqOverloadText ? CL.App.irqOverloadText(r.builds.get(ov[0])) : '')}. Program główny nie dostaje czasu procesora, więc ${ov.length > 1 ? 'te buildy nie mają' : 'ten build nie ma'} pomiaru benchmarku.`,
+        tab: 'przerwania',
+        key: ov[0],
+      });
+    // wykonane bez błędu, ale bez pomiaru: brak okna benchmarku albo okno z 0 cykli
+    const um = unmeasured();
+    if (um.noWin.length) {
+      const all = um.noWin.length === um.ran.length;
+      const names = benchNames();
+      const nm = names[S().benchIdx];
+      out.push({
+        id: 'nobench',
+        level: 1,
+        title: all
+          ? 'Buildy działają, ale nie ma pomiaru benchmarku'
+          : `Brak pomiaru benchmarku w ${pl(um.noWin.length, 'buildzie', 'buildach', 'buildach')}`,
+        text: `${all ? '' : `${um.noWin.slice(0, 3).map(lab).map(U.esc).join(', ')}${um.noWin.length > 3 ? ' i inne' : ''}. `}Program skompilował się i wykonał bez błędu, ale nie przeszedł przez okno pomiaru${names.length > 1 && nm ? ` benchmarku „${U.esc(nm)}” (wybierz inny na liście „Benchmark”)` : ''}: w ręcznym harnessie brakuje pary <code>CL_BENCH_BEGIN</code>/<code>CL_BENCH_END</code> albo program kończy pracę przed nią. Wyjścia i testy tych buildów są w zakładkach Wyjścia i Testy.`,
+        tab: 'wyjscia',
+      });
+    }
+    if (um.empty.length)
+      out.push({
+        id: 'empty',
+        level: 1,
+        title: `Pusty pomiar: 0 cykli w ${pl(um.empty.length, 'buildzie', 'buildach', 'buildach')}`,
+        text: `${um.empty.slice(0, 3).map(lab).map(U.esc).join(', ')}${um.empty.length > 3 ? ' i inne' : ''}: w oknie benchmarku nie wykonała się żadna instrukcja, więc ${um.empty.length > 1 ? 'te buildy nie biorą' : 'ten build nie bierze'} udziału w rankingu ani w porównaniach. Zwykle kompilator wyliczył wynik albo usunął wywołanie (np. <code>-flto</code> ze stałymi argumentami, wynik, którego nic nie czyta). Zaznacz „Ukryj wartości argumentów przed kompilatorem” (Kod → Co mierzymy → Zaawansowane) albo obserwuj wynik funkcji.`,
+        tab: 'porownanie',
+        key: um.empty[0],
       });
     if (!list.length) {
       cache = { sig: sg, val: out };
@@ -708,44 +906,50 @@
     try {
       const c = CL.Outputs.summary();
       if (c) {
-        const h = CL.Outputs.headline(c, list.length);
-        if (h.level)
+        const ho = CL.Outputs.headline(c, CL.Outputs.okKeys ? CL.Outputs.okKeys().length : list.length);
+        if (ho.level)
           out.push({
             id: 'outputs',
-            level: h.level,
-            title: 'Wyjścia buildów się różnią',
-            text: U.esc(h.text),
+            level: ho.level,
+            title: ho.title || 'Wyjścia buildów się różnią',
+            text: U.esc(ho.text),
             tab: 'wyjscia',
           });
       }
     } catch (e) {
       /* bez porównania wyjść */
     }
-    // przerwania
-    const ov = list.filter((m) => CL.App.irqOverload && CL.App.irqOverload(m.b));
-    if (ov.length)
-      out.push({
-        id: 'irq',
-        level: 2,
-        title: 'Przerwania przeciążają procesor',
-        text: `${U.esc(ov[0].label)}: ${U.esc(CL.App.irqOverloadText(ov[0].b))}.`,
-        tab: 'przerwania',
-        key: ov[0].key,
-      });
     // ranking
     const rk = ranking(list);
     if (list.length > 1) {
       const f = rk.fastest,
         s = rk.slowest;
       const x = time(s) / time(f);
-      out.push({
-        id: 'best',
-        level: -1,
-        title: `Najszybszy: ${f.label}`,
-        text: `${U.fmt(f.cyc)} cykli = ${U.fmtUs(f.cyc, f.mhz)} przy ${f.mhz} MHz${x > 1.05 ? `, ${U.fmt(x, 1)}× szybciej niż najwolniejszy (${U.esc(s.label)})` : ''}.${rk.smallest && rk.smallest !== f ? ` Najmniejszy: ${U.esc(rk.smallest.label)}, ${U.fmtB(rk.smallest.flash)} flash.` : ''}`,
-        tab: 'porownanie',
-        key: f.key,
-      });
+      const at = `${pl(f.cyc, 'cykl', 'cykle', 'cykli')} = ${U.fmtUs(f.cyc, f.mhz)} przy ${f.mhz} MHz`;
+      const sm =
+        rk.smallest && rk.smallest !== f
+          ? ` Najmniejszy: ${U.esc(rk.smallest.label)}, ${U.fmtB(rk.smallest.flash)} flash.`
+          : '';
+      // różnica do 5 % to remis: nie ma „najszybszego” (przy równym czasie ranking bierze mniejszy flash)
+      out.push(
+        x > 1.05
+          ? {
+              id: 'best',
+              level: -1,
+              title: `Najszybszy: ${f.label}`,
+              text: `${at}, ${U.fmt(x, 1)}× szybciej niż najwolniejszy (${U.esc(s.label)}).${sm}`,
+              tab: 'porownanie',
+              key: f.key,
+            }
+          : {
+              id: 'best',
+              level: -1,
+              title: 'Wszystkie buildy mają prawie ten sam czas',
+              text: `Najszybszy ${U.esc(f.label)}: ${at}; najwolniejszy (${U.esc(s.label)}) ${x > 1.0005 ? `dłużej tylko o ${U.fmt(100 * (x - 1), 1)} %` : 'tyle samo'}.${sm}`,
+              tab: 'porownanie',
+              key: f.key,
+            },
+      );
     }
     // warianty i konfiguracje
     if (list.length > 1) {
@@ -765,13 +969,20 @@
       const cf = [];
       if (pr.lto && Math.abs(pr.lto.geo - 1) >= 0.01)
         cf.push(
-          `<code>-flto</code> ${pr.lto.geo > 1 ? 'przyspiesza' : 'spowalnia'} średnio ×${U.fmt(pr.lto.geo > 1 ? pr.lto.geo : 1 / pr.lto.geo, 2)} (${pr.lto.n} par)`,
+          `<code>-flto</code> ${pr.lto.geo > 1 ? 'przyspiesza' : 'spowalnia'} średnio ×${U.fmt(pr.lto.geo > 1 ? pr.lto.geo : 1 / pr.lto.geo, 2)} (${pl(pr.lto.n, 'para', 'pary', 'par')})`,
         );
       if (pr.os && Math.abs(pr.os.geo - 1) >= 0.01)
         cf.push(
           `<code>-O2</code> zamiast <code>-Os</code>: ${pr.os.geo > 1 ? '×' + U.fmt(pr.os.geo, 2) + ' szybciej' : '×' + U.fmt(1 / pr.os.geo, 2) + ' wolniej'}`,
         );
-      if (pr.soft) cf.push(`FPU zamiast soft-float: ×${U.fmt(pr.soft.geo, 1)} szybciej`);
+      if (pr.soft) {
+        const g = pr.soft.geo;
+        cf.push(
+          Math.abs(g - 1) < 0.01
+            ? `FPU zamiast soft-float: bez różnicy (${pl(pr.soft.n, 'para', 'pary', 'par')}; mierzony kod nie liczy na liczbach zmiennoprzecinkowych)`
+            : `FPU zamiast soft-float: ${g > 1 ? '×' + U.fmt(g, g >= 10 ? 1 : 2) + ' szybciej' : '×' + U.fmt(1 / g, 2) + ' wolniej'}`,
+        );
+      }
       if (cf.length)
         out.push({
           id: 'cfg',
@@ -780,13 +991,22 @@
           text: cf.join('; ') + '. Pary buildów różniące się tylko tą opcją.',
           tab: 'porownanie',
         });
-      if (rk.smallest && rk.smallest !== rk.fastest && rk.smallest.flash < rk.fastest.flash) {
+      // mniejszy o co najmniej 1 % flash: mniejsze różnice to szum (harness i biblioteki są wspólne)
+      const gain =
+        rk.smallest && rk.smallest !== rk.fastest ? (rk.fastest.flash - rk.smallest.flash) / rk.fastest.flash : 0;
+      if (gain >= 0.01) {
         const dx = time(rk.smallest) / time(rk.fastest);
+        const a = U.fmtB(rk.smallest.flash),
+          b = U.fmtB(rk.fastest.flash);
+        const [sa, sb] = a === b ? [U.fmt(rk.smallest.flash) + ' B', U.fmt(rk.fastest.flash) + ' B'] : [a, b];
         out.push({
           id: 'size',
           level: 0,
-          title: `Najmniejszy build jest ×${U.fmt(dx, 2)} wolniejszy od najszybszego`,
-          text: `${U.esc(rk.smallest.label)}: ${U.fmtB(rk.smallest.flash)} flash zamiast ${U.fmtB(rk.fastest.flash)} (−${U.fmt((100 * (rk.fastest.flash - rk.smallest.flash)) / rk.fastest.flash, 0)} %). Kompromis wskazują buildy z frontu Pareto w rankingu.`,
+          title:
+            dx > 1.005
+              ? `Najmniejszy build jest ×${U.fmt(dx, 2)} wolniejszy od najszybszego`
+              : 'Najmniejszy build jest prawie tak szybki jak najszybszy',
+          text: `${U.esc(rk.smallest.label)}: ${sa} flash zamiast ${sb} (−${U.fmt(100 * gain, gain < 0.1 ? 1 : 0)} %). Kompromis wskazują buildy z frontu Pareto w rankingu.`,
           tab: 'porownanie',
         });
       }
@@ -802,13 +1022,11 @@
         text: `${U.esc(sel.label)}: ${sf.fns
           .slice(0, 4)
           .map((f) => `<code>${U.esc(f.name)}</code>`)
-          .join(
-            ', ',
-          )}. ${sf.hasFPU ? (sf.double ? 'FPU tego rdzenia liczy tylko float: stałe bez sufiksu <code>f</code> (0.5 zamiast 0.5f), funkcje <code>sqrt</code>/<code>sin</code> zamiast <code>sqrtf</code>/<code>sinf</code> i zmienne double przenoszą obliczenia do biblioteki. Pomaga też <code>-fsingle-precision-constant</code>.' : 'Rdzeń ma FPU, a build używa soft-float: sprawdź opcje <code>-mfloat-abi</code> i <code>-mfpu</code>.') : 'Rdzeń nie ma FPU: rozważ arytmetykę stałoprzecinkową (q15/q31, CMSIS-DSP).'}`,
+          .join(', ')}. ${softAdvice(sel, sf)}`,
         tab: 'analiza',
         key: sel.key,
       });
-    const bn = bottlenecks(sel.bench);
+    const bn = bottlenecks(sel.bench, sel.core);
     if (bn && bn.list.length) {
       const top = bn.list[0];
       if (top.pct >= 12)
@@ -868,17 +1086,28 @@
     // pewność modelu
     const coresUsed = [...new Set(list.map((m) => m.core.id))];
     const unv = coresUsed.filter((c) => c !== 'm4');
-    if (unv.length)
+    if (unv.length) {
+      const nm = (ids) => ids.map((c) => (CL.Timing.CORES[c] || { short: c }).short).join(', ');
+      // źródło liczb wg CONFIDENCE (M33 przejmuje pomiary z M4, pozostałe z dokumentacji)
+      const like4 = unv.filter((c) => (CONFIDENCE[c] || {}).level === 'jak M4');
+      const docs = unv.filter((c) => !like4.includes(c));
+      const parts = [];
+      if (like4.length)
+        parts.push(`${nm(like4)}: parametry zmierzone na M4, przejęte tam, gdzie Arm opisuje ten sam potok`);
+      if (docs.length)
+        parts.push(
+          `${nm(docs)}: parametry z dokumentacji Arm${docs.includes('m7') ? ' i publikacji z pomiarami' : ''}`,
+        );
       out.push({
         id: 'conf',
         level: 0,
-        title: `Model ${unv.map((c) => CL.Timing.CORES[c].short).join(', ')} nie był sprawdzany na płytce`,
-        text: 'Liczby dla tych rdzeni pochodzą z dokumentacji Arm. Model M4 sprawdzono na NUCLEO-G474RE (Analiza → Pewność modelu).',
+        title: `Model ${nm(unv)} nie był sprawdzany na płytce`,
+        text: `${parts.join('; ')}. Model M4 sprawdzono na NUCLEO-G474RE (Analiza → Pewność modelu).`,
         tab: 'analiza',
       });
+    }
     // sugestie z kodu
-    const sg2 = S().suggestions;
-    const nS = sg2 && sg2.list ? sg2.list.length : Array.isArray(sg2) ? sg2.length : 0;
+    const nS = nSugg();
     if (nS)
       out.push({
         id: 'sugg',
@@ -904,9 +1133,14 @@
   CL.Insights = {
     builds,
     failed,
+    benchNames,
+    unmeasured,
+    whyEmpty,
     ranking,
     pairs,
     bottlenecks,
+    adviceFor,
+    sweepFor,
     mix,
     hot,
     softFloat,

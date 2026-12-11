@@ -7,8 +7,8 @@ import threading
 import time
 import webbrowser
 
-from . import __version__, provision
-from .jobs import Job, start
+from . import __version__, paths, provision
+from .jobs import Job, prune, start
 from .paths import WORK_DIR
 from .server import bind
 from .toolchains import detect
@@ -50,6 +50,9 @@ def _download_gcc() -> int:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     WORK_DIR.mkdir(parents=True, exist_ok=True)
+    if paths.WORK_DIR_WARNING:
+        print(paths.WORK_DIR_WARNING)
+    prune()  # job folders left by earlier runs
     if args.get_gcc:
         return _download_gcc()
     try:

@@ -4,7 +4,8 @@
 
   const SHF_WRITE = 1,
     SHF_ALLOC = 2,
-    SHF_EXEC = 4;
+    SHF_EXEC = 4,
+    SHF_COMPRESSED = 0x800;
   const SHT_SYMTAB = 2,
     SHT_NOBITS = 8;
 
@@ -13,6 +14,7 @@
     while (e < u8.length && u8[e]) e++;
     return new TextDecoder().decode(u8.subarray(off, e));
   }
+  const broken = (what) => new Error('Uszkodzony plik ELF: ' + what);
 
   function parseELF(buf) {
     const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -20,8 +22,13 @@
     if (u8[0] !== 0x7f || u8[1] !== 0x45 || u8[2] !== 0x4c || u8[3] !== 0x46) throw new Error('To nie jest plik ELF');
     if (u8[4] !== 1) throw new Error('Obsługiwany jest tylko ELF32 (ARM Cortex-M)');
     if (u8[5] !== 1) throw new Error('Obsługiwany jest tylko little-endian');
+    if (u8.length < 52) throw broken('nagłówek jest ucięty (plik ma ' + u8.length + ' B)');
     const machine = dv.getUint16(18, true);
     if (machine !== 40) throw new Error('ELF nie jest dla ARM (e_machine=' + machine + ')');
+    const etype = dv.getUint16(16, true);
+    if (etype === 1) throw new Error('To plik obiektowy .o (przed linkowaniem): wczytaj zlinkowany plik .elf');
+    if (etype !== 2)
+      throw new Error('To nie jest zlinkowany program (e_type=' + etype + '): wczytaj plik .elf po linkowaniu');
     const entry = dv.getUint32(24, true),
       phoff = dv.getUint32(28, true),
       shoff = dv.getUint32(32, true),
@@ -31,6 +38,11 @@
       shentsize = dv.getUint16(46, true),
       shnum = dv.getUint16(48, true),
       shstrndx = dv.getUint16(50, true);
+    if (phnum && (phentsize < 32 || phoff + phnum * phentsize > u8.length))
+      throw broken('nagłówki programu wychodzą poza plik (plik ucięty?)');
+    if (shnum && (shentsize < 40 || shoff + shnum * shentsize > u8.length))
+      throw broken('tablica sekcji wychodzi poza plik (plik ucięty?)');
+    const warnings = [];
     const segments = [];
     for (let i = 0; i < phnum; i++) {
       const o = phoff + i * phentsize;
@@ -49,6 +61,7 @@
       const o = shoff + i * shentsize;
       sections.push({
         idx: i,
+        name: '',
         nameOff: dv.getUint32(o, true),
         type: dv.getUint32(o + 4, true),
         flags: dv.getUint32(o + 8, true),
@@ -60,10 +73,15 @@
         entsize: dv.getUint32(o + 36, true),
       });
     }
-    if (shstrndx < sections.length) {
+    // contents that the headers place past the end of the file: a cut file (or not an ELF at all past the header)
+    if (segments.some((p) => p.type === 1 && p.filesz && p.offset + p.filesz > u8.length))
+      throw broken('segment programu wychodzi poza plik (plik ucięty?)');
+    if (shstrndx && shstrndx < sections.length && sections[shstrndx].offset < u8.length) {
       const ss = sections[shstrndx];
-      for (const s of sections) s.name = cstrAt(u8, ss.offset + s.nameOff);
-    }
+      for (const s of sections) s.name = s.nameOff < ss.size ? cstrAt(u8, ss.offset + s.nameOff) : '';
+    } else if (sections.length) warnings.push('brak nazw sekcji (e_shstrndx): informacji debug nie da się odczytać');
+    const outside = sections.find((s) => s.type && s.type !== SHT_NOBITS && s.offset + s.size > u8.length);
+    if (outside) throw broken('sekcja ' + (outside.name || 'nr ' + outside.idx) + ' wychodzi poza plik (plik ucięty?)');
     const byName = {};
     for (const s of sections) byName[s.name] = s;
     // LMA for sections (from segments)
@@ -81,9 +99,15 @@
     const symbols = [],
       mapping = [];
     const symtab = sections.find((s) => s.type === SHT_SYMTAB);
+    if (!symtab)
+      warnings.push(
+        'bez tablicy symboli (.symtab, plik po strip?): funkcji nie da się rozpoznać, zostają tylko rozmiary sekcji',
+      );
     if (symtab) {
       const strtab = sections[symtab.link];
-      const n = symtab.size / 16;
+      if (!symtab.link || !strtab || strtab.type !== 3)
+        throw broken('tablica symboli nie wskazuje tablicy nazw (sh_link=' + symtab.link + ')');
+      const n = Math.floor(symtab.size / 16);
       // STT_FILE names the source of the local symbols that follow it (globals come after all locals)
       let curFile = '';
       for (let i = 1; i < n; i++) {
@@ -100,7 +124,9 @@
           continue;
         }
         if (bind !== 0) curFile = '';
-        if (name.startsWith('$')) {
+        // mapping symbols ($a, $t, $d, optionally .suffix; AAELF 5.5.5); other "$" names are real symbols, e.g. the
+        // armlink patch symbols $Sub$$main and $Super$$main or the veneers $Ven$TT$L$$foo
+        if (type === 0 && /^\$[atdx](\.|$)/.test(name)) {
           mapping.push({ addr: value & ~1, kind: name[1], shndx });
           continue;
         }
@@ -119,9 +145,7 @@
       }
     }
     mapping.sort((a, b) => a.addr - b.addr);
-    const funcs = symbols
-      .filter((s) => s.type === 2 && s.size > 0 && s.shndx > 0 && s.shndx < 0xff00)
-      .sort((a, b) => a.addr - b.addr);
+    const funcs = funcSymbols(symbols, mapping, sections);
     // dedupe aliases (same address)
     const fdedup = [];
     for (const f of funcs) {
@@ -146,6 +170,8 @@
       mapping,
       lines: null,
       lineFiles: [],
+      warnings,
+      debugCompressed: '',
     };
     try {
       parseLines(elf);
@@ -158,13 +184,245 @@
       elf.units = [];
     }
     elf.attrs = parseAttrs(elf);
+    if (elf.debugCompressed)
+      warnings.push(
+        'skompresowane sekcje debug (' +
+          elf.debugCompressed +
+          '), których nie umiem rozpakować: użyj arm-none-eabi-objcopy --decompress-debug-sections',
+      );
     return elf;
   }
 
+  /**
+   * Function symbols with their sizes, sorted by address. A function without st_size (assembly without .size, e.g.
+   * newlib memchr, libgcc __aeabi_uldivmod, pico-sdk) reaches up to the next function, object or global label of
+   * its section, or the section end, without the data ($d) at its end. One inside a sized function is left out.
+   * The symbol itself keeps st_size 0: the function is a copy with sizeGuess set.
+   */
+  function funcSymbols(symbols, mapping, sections) {
+    const isFn = (s) => s.type === 2 && s.shndx > 0 && s.shndx < 0xff00;
+    const sized = symbols.filter((s) => isFn(s) && s.size > 0).sort((a, b) => a.addr - b.addr);
+    const bare = symbols.filter((s) => isFn(s) && !s.size);
+    if (!bare.length) return sized;
+    // last index i with key(arr[i]) <= v, or -1
+    const floor = (arr, v, key) => {
+      let lo = 0,
+        hi = arr.length - 1,
+        best = -1;
+      while (lo <= hi) {
+        const m = (lo + hi) >> 1;
+        if (key(arr[m]) <= v) {
+          best = m;
+          lo = m + 1;
+        } else hi = m - 1;
+      }
+      return best;
+    };
+    const marks = new Map(); // section index → sorted start addresses of functions, objects and global labels
+    for (const s of symbols) {
+      if (!(s.type === 1 || s.type === 2 || (s.type === 0 && s.bind !== 0))) continue;
+      if (!marks.has(s.shndx)) marks.set(s.shndx, []);
+      marks.get(s.shndx).push(s.addr);
+    }
+    for (const m of marks.values()) m.sort((a, b) => a - b);
+    const out = sized.slice();
+    for (const s of bare) {
+      const sec = sections[s.shndx];
+      if (!sec || !(sec.flags & SHF_ALLOC) || s.addr < sec.addr || s.addr >= sec.addr + sec.size) continue;
+      const k = floor(sized, s.addr, (f) => f.addr);
+      if (k >= 0 && s.addr < sized[k].addr + sized[k].size) continue;
+      const m = marks.get(s.shndx) || [];
+      const j = floor(m, s.addr, (a) => a);
+      let end = j + 1 < m.length ? m[j + 1] : sec.addr + sec.size;
+      // data after the code (a literal pool, a table): the last mapping symbol before the end is $d
+      for (let i = floor(mapping, end - 1, (x) => x.addr); i >= 0 && mapping[i].addr > s.addr; i--) {
+        if (mapping[i].shndx !== s.shndx) continue;
+        if (mapping[i].kind === 'd') end = mapping[i].addr;
+        break;
+      }
+      if (end > s.addr) out.push(Object.assign({}, s, { size: end - s.addr, sizeGuess: true }));
+    }
+    return out.sort((a, b) => a.addr - b.addr);
+  }
+
+  // ---------------------------------------------------------------- section contents (compressed debug sections)
+  /**
+   * Bytes of a section by name, unpacked when compressed: SHF_COMPRESSED with an Elf32_Chdr (ELFCOMPRESS_ZLIB) or
+   * the older GNU .zdebug_* ("ZLIB" + 8-byte big-endian size). A compression this reader cannot unpack (zstd) is
+   * noted in elf.debugCompressed and the section reads as missing.
+   */
   function sectionBytes(elf, name) {
-    const s = elf.byName[name];
-    if (!s || s.type === SHT_NOBITS) return null;
-    return elf.u8.subarray(s.offset, s.offset + s.size);
+    if (!elf.u8 || !elf.byName) return null;
+    const cache = elf._sec || (elf._sec = new Map());
+    if (cache.has(name)) return cache.get(name);
+    let s = elf.byName[name],
+      gnu = false;
+    if (!s && name.startsWith('.debug_')) {
+      s = elf.byName['.zdebug_' + name.slice(7)];
+      gnu = !!s;
+    }
+    let b = null;
+    if (s && s.type !== SHT_NOBITS) {
+      b = elf.u8.subarray(s.offset, s.offset + s.size);
+      try {
+        if (s.flags & SHF_COMPRESSED) {
+          const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+          const type = b.length >= 12 ? dv.getUint32(0, true) : 0;
+          if (type !== 1) {
+            elf.debugCompressed = type === 2 ? 'zstd' : 'typ ' + type;
+            b = null;
+          } else b = inflate(b.subarray(12), dv.getUint32(4, true));
+        } else if (gnu && b.length >= 12 && cstrAt(b.subarray(0, 4), 0) === 'ZLIB') {
+          const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+          b = inflate(b.subarray(12), dv.getUint32(4, false) * 2 ** 32 + dv.getUint32(8, false));
+        }
+      } catch (e) {
+        elf.debugCompressed = elf.debugCompressed || 'zlib, uszkodzone';
+        b = null;
+      }
+    }
+    cache.set(name, b);
+    return b;
+  }
+
+  // zlib stream (RFC 1950) with deflate blocks (RFC 1951): lengths and distances of the length/distance codes
+  const LBASE = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+  ];
+  const LEXT = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+  const DBASE = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+  ];
+  const DEXT = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+  const CLORD = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+  /** Decoding table of a canonical Huffman code (RFC 1951, 3.2.2): indexed by the next `max` input bits (LSB
+   *  first), entry = symbol << 4 | code length, -1 for bits that start no code. */
+  function huffTable(lens, n) {
+    let max = 1;
+    const count = new Uint16Array(16),
+      next = new Uint16Array(16);
+    for (let i = 0; i < n; i++) {
+      count[lens[i]]++;
+      if (lens[i] > max) max = lens[i];
+    }
+    count[0] = 0;
+    for (let b = 1, code = 0; b < 16; b++) next[b] = code = (code + count[b - 1]) << 1;
+    const t = new Int32Array(1 << max).fill(-1);
+    for (let s = 0; s < n; s++) {
+      const L = lens[s];
+      if (!L) continue;
+      let c = next[L]++,
+        r = 0;
+      if (c >= 1 << L) throw new Error('nadmiarowy kod Huffmana');
+      for (let k = 0; k < L; k++, c >>= 1) r = (r << 1) | (c & 1);
+      for (let j = r; j < t.length; j += 1 << L) t[j] = (s << 4) | L;
+    }
+    return { t, max };
+  }
+  let FIXED = null;
+  /** Unpacks a zlib stream into exactly `size` bytes; throws on a malformed stream. */
+  function inflate(src, size) {
+    if (size > 1 << 30) throw new Error('za duża sekcja');
+    if ((src[0] & 15) !== 8 || ((src[0] << 8) | src[1]) % 31 || src[1] & 0x20) throw new Error('to nie jest zlib');
+    const out = new Uint8Array(size),
+      n = src.length;
+    let o = 0,
+      p = 2,
+      bb = 0,
+      bc = 0;
+    const need = (k) => {
+      while (bc < k) {
+        if (p >= n + 4) throw new Error('strumień ucięty');
+        bb |= (p < n ? src[p] : 0) << bc;
+        p++;
+        bc += 8;
+      }
+    };
+    const bits = (k) => {
+      need(k);
+      const v = bb & ((1 << k) - 1);
+      bb >>>= k;
+      bc -= k;
+      return v;
+    };
+    const sym = (h) => {
+      need(h.max);
+      const e = h.t[bb & ((1 << h.max) - 1)];
+      if (e < 0) throw new Error('zły kod');
+      bb >>>= e & 15;
+      bc -= e & 15;
+      return e >> 4;
+    };
+    let last = 0;
+    while (!last) {
+      last = bits(1);
+      const type = bits(2);
+      if (type === 0) {
+        // stored: whole bytes from the next byte boundary
+        p -= bc >> 3;
+        bb = bc = 0;
+        if (p + 4 > n) throw new Error('strumień ucięty');
+        const len = src[p] | (src[p + 1] << 8);
+        if ((len ^ (src[p + 2] | (src[p + 3] << 8))) !== 0xffff) throw new Error('zły blok');
+        p += 4;
+        if (p + len > n || o + len > size) throw new Error('zły blok');
+        out.set(src.subarray(p, p + len), o);
+        p += len;
+        o += len;
+        continue;
+      }
+      let lit, dist;
+      if (type === 1) {
+        if (!FIXED) {
+          const l = new Uint8Array(288);
+          l.fill(8, 0, 144);
+          l.fill(9, 144, 256);
+          l.fill(7, 256, 280);
+          l.fill(8, 280, 288);
+          FIXED = [huffTable(l, 288), huffTable(new Uint8Array(30).fill(5), 30)];
+        }
+        [lit, dist] = FIXED;
+      } else if (type === 2) {
+        const nl = bits(5) + 257,
+          nd = bits(5) + 1,
+          nc = bits(4) + 4;
+        const cl = new Uint8Array(19);
+        for (let i = 0; i < nc; i++) cl[CLORD[i]] = bits(3);
+        const ch = huffTable(cl, 19);
+        const lens = new Uint8Array(nl + nd);
+        for (let i = 0; i < nl + nd; ) {
+          const c = sym(ch);
+          if (c < 16) lens[i++] = c;
+          else {
+            const [v, r] = c === 16 ? [i ? lens[i - 1] : -1, 3 + bits(2)] : [0, c === 17 ? 3 + bits(3) : 11 + bits(7)];
+            if (v < 0 || i + r > nl + nd) throw new Error('złe długości kodów');
+            lens.fill(v, i, i + r);
+            i += r;
+          }
+        }
+        lit = huffTable(lens.subarray(0, nl), nl);
+        dist = huffTable(lens.subarray(nl), nd);
+      } else throw new Error('zły typ bloku');
+      for (;;) {
+        const c = sym(lit);
+        if (c < 256) {
+          if (o >= size) throw new Error('za dużo danych');
+          out[o++] = c;
+          continue;
+        }
+        if (c === 256) break;
+        if (c > 285) throw new Error('zły kod długości');
+        const len = LBASE[c - 257] + bits(LEXT[c - 257]);
+        const dc = sym(dist);
+        if (dc > 29) throw new Error('zły kod odległości');
+        const d = DBASE[dc] + bits(DEXT[dc]);
+        if (d > o || o + len > size) throw new Error('zła odległość');
+        for (let k = 0; k < len; k++, o++) out[o] = out[o - d];
+      }
+    }
+    if (o !== size) throw new Error('rozmiar się nie zgadza');
+    return out;
   }
 
   // ---------------------------------------------------------------- ARM build attributes (cpu name, fp)
@@ -177,8 +435,10 @@
       if (b[0] !== 0x41) return out;
       let p = 1;
       const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-      while (p < b.length) {
+      while (p + 4 <= b.length) {
         const len = dv.getUint32(p, true);
+        // a length that does not move on (0, padding after the last subsection) or runs past the section ends the list
+        if (len < 5 || p + len > b.length) break;
         const end = p + len;
         p += 4;
         const vendor = cstrAt(b, p);
@@ -187,10 +447,11 @@
           p = end;
           continue;
         }
-        while (p < end) {
+        while (p + 5 <= end) {
           const tag = b[p++];
           const slen = dv.getUint32(p, true);
-          const send = p - 1 + slen;
+          if (slen < 5) break;
+          const send = Math.min(end, p - 1 + slen);
           p += 4;
           if (tag !== 1) {
             p = send;
@@ -295,6 +556,19 @@
       p += new TextEncoder().encode(s).length + 1;
       return s;
     };
+    // Code removed by the linker (--gc-sections) keeps its line sequences: GNU ld moves them to address 0, lld to 0
+    // or to a tombstone (0xffffffff, 0xfffffffe). Where flash starts at 0 they would cover real code, so a sequence
+    // is dropped when it starts at a tombstone, outside every executable section, or at 0 with no function there
+    // (an image at 0 begins with the vector table; code at 0, e.g. in ITCM, has a function symbol at 0).
+    const exec = elf.sections
+      .filter((s) => s.flags & SHF_EXEC && s.flags & SHF_ALLOC && s.size)
+      .map((s) => [s.addr, s.addr + s.size]);
+    const fnAt0 = !elf.symbols.length || elf.symbols.some((s) => s.type === 2 && s.addr === 0);
+    const removed = (lo, hi) =>
+      lo >= 0xfffffff0 ||
+      hi > 0xffffffff ||
+      (exec.length > 0 && !exec.some(([a, b]) => lo >= a && lo < b)) ||
+      (lo === 0 && !fnAt0);
     const addFile = (name) => {
       let i = fileIndex.get(name);
       if (i === undefined) {
@@ -309,7 +583,7 @@
       const ulen = dv.getUint32(p, true);
       p += 4;
       if (ulen === 0xffffffff) throw new Error('DWARF64 nieobsługiwany');
-      const unitEnd = p + ulen;
+      const unitEnd = Math.min(dl.length, p + ulen); // a damaged length must not run the loop below past the section
       const ver = dv.getUint16(p, true);
       p += 2;
       if (ver >= 5) {
@@ -323,6 +597,10 @@
       const defStmt = dl[p++];
       const lineBase = (dl[p++] << 24) >> 24;
       const lineRange = dl[p++];
+      if (!lineRange) {
+        p = unitEnd; // damaged header (line_range 0): skip this unit
+        continue;
+      }
       const opBase = dl[p++];
       const stdLen = [];
       for (let i = 1; i < opBase; i++) stdLen[i] = dl[p++];
@@ -347,6 +625,8 @@
           const fmt = [];
           for (let i = 0; i < fc; i++) fmt.push([uleb(), uleb()]);
           const cnt = uleb();
+          // every entry takes at least one byte: a larger count is a damaged header, not a reason to loop for ages
+          if (cnt > dl.length - p || (!fc && cnt)) throw new Error('Uszkodzony nagłówek .debug_line');
           const out = [];
           for (let i = 0; i < cnt; i++) {
             const e = {};
@@ -427,7 +707,9 @@
         file = 1,
         line = 1,
         isStmt = defStmt;
+      let seqLo = -1; // address of the first row of the current sequence
       const emit = () => {
+        if (seqLo < 0) seqLo = addr;
         rows.push([addr >>> 0, fidx[file] !== undefined ? fidx[file] : -1, line, unitOff]);
       };
       let seqStart = rows.length; // first row of the current sequence
@@ -451,8 +733,10 @@
               // DW_LNE_end_sequence): the address belongs to the code that follows, e.g. a library function
               // without line info, so drop it.
               while (rows.length > seqStart && rows[rows.length - 1][0] === addr >>> 0) rows.pop();
-              rows.push([addr >>> 0, -2, 0, unitOff]);
+              if (removed(seqLo < 0 ? addr : seqLo, addr)) rows.length = seqStart;
+              else rows.push([addr >>> 0, -2, 0, unitOff]);
               seqStart = rows.length;
+              seqLo = -1;
               addr = 0;
               file = 1;
               line = 1;
@@ -593,7 +877,9 @@
       const at = { p: q };
       const code = uleb(di, at);
       const ab = abbrevs(abOff).get(code);
-      if (ab && (ab.tag === 0x11 || ab.tag === 0x41)) {
+      // compile unit, type unit, or the skeleton of a split unit (-gsplit-dwarf, DWARF 5): the skeleton has the line
+      // program, the build directory and the .dwo file; the producer and the rest stay in the .dwo
+      if (ab && (ab.tag === 0x11 || ab.tag === 0x41 || ab.tag === 0x4a)) {
         const v = {};
         const readForm = (form, ic) => {
           switch (form) {
@@ -721,6 +1007,7 @@
           producer: s(v[0x25]),
           lang: typeof v[0x13] === 'number' ? v[0x13] : 0,
           stmtList: typeof v[0x10] === 'number' ? v[0x10] : -1,
+          dwo: s(v[0x76] !== undefined ? v[0x76] : v[0x2130]), // DW_AT_dwo_name, DW_AT_GNU_dwo_name
         });
       }
       p = end;
@@ -792,13 +1079,20 @@
     const out = [];
     let cur = 't',
       curStart = start;
-    // find mapping state at start
-    for (const m of M) {
-      if (m.addr <= start) cur = m.kind;
-      else break;
+    // mapping state at start: the last mapping symbol at or before it (binary search, M is sorted by address)
+    let lo = 0,
+      hi = M.length - 1,
+      k = -1;
+    while (lo <= hi) {
+      const m = (lo + hi) >> 1;
+      if (M[m].addr <= start) {
+        k = m;
+        lo = m + 1;
+      } else hi = m - 1;
     }
-    for (const m of M) {
-      if (m.addr <= start || m.addr >= end) continue;
+    if (k >= 0) cur = M[k].kind;
+    for (let i = k + 1; i < M.length && M[i].addr < end; i++) {
+      const m = M[i];
       if (m.kind !== cur) {
         if (cur === 't') out.push([curStart, m.addr]);
         cur = m.kind;
@@ -814,13 +1108,17 @@
   function sizeStats(elf) {
     const cat = { text: 0, rodata: 0, data: 0, bss: 0, other: 0 };
     const secs = [];
+    // Category by placement: a section copied from flash to RAM at start-up (VMA ≠ LMA) is .data, in flash and in
+    // RAM, also when it holds code (.RamFunc). A writable section that is not copied in an image that copies its
+    // data (a vector table of non-const pointers) stays in flash.
+    const copies = elf.sections.some((s) => s.flags & SHF_ALLOC && s.type !== SHT_NOBITS && s.size && s.lma !== s.addr);
     for (const s of elf.sections) {
       if (!(s.flags & SHF_ALLOC) || s.size === 0) continue;
       let c;
       const n = s.name;
       if (s.type === SHT_NOBITS) c = 'bss';
+      else if (s.lma !== s.addr || (s.flags & SHF_WRITE && !copies)) c = 'data';
       else if (s.flags & SHF_EXEC) c = 'text';
-      else if (s.flags & SHF_WRITE) c = 'data';
       else if (/rodata|ARM\.ex|init_array|fini_array|preinit/.test(n)) c = 'rodata';
       else c = /isr|vector/.test(n) ? 'text' : 'rodata';
       if (/heap|stack/i.test(n) && s.type === SHT_NOBITS) c = 'other';
@@ -856,6 +1154,8 @@
     codeRanges,
     sizeStats,
     baseName,
+    sectionBytes,
+    inflate,
     SHF_ALLOC,
     SHF_EXEC,
     SHF_WRITE,

@@ -169,9 +169,30 @@ def lib_flags(tc: dict, cfg: dict) -> list[str]:
     return flags
 
 
+_sources_hash: list[str] = []
+
+
+def sources_hash() -> str:
+    """Hash of the vendored CMSIS-DSP and CMSIS-Core sources (computed once, ~20 ms).
+
+    Part of the cache key, so objects compiled from an older CMSIS-DSP are never linked after an update.
+    """
+    with _index_lock:
+        if not _sources_hash:
+            digest = hashlib.sha1(VERSION_TEXT.encode())
+            folders = [CMSIS_DSP_DIR / d for d in ("Source", "Include", "PrivateInclude")] + [CMSIS_CORE_INC]
+            for folder in folders:
+                for path in sorted(folder.rglob("*")) if folder.is_dir() else []:
+                    if path.is_file() and path.suffix in (".c", ".h"):
+                        digest.update(path.relative_to(folder).as_posix().encode() + b"\0" + path.read_bytes())
+            _sources_hash.append(digest.hexdigest()[:12])
+        return _sources_hash[0]
+
+
 def cache_key(tc: dict, flags: list[str]) -> str:
-    """Cache directory of the library objects: one per compiler and flag set."""
-    return hashlib.sha1("|".join([tc["path"], tc.get("version", "")] + flags).encode()).hexdigest()[:16]
+    """Cache directory of the library objects: one per CMSIS sources, compiler and flag set."""
+    parts = [sources_hash(), tc["path"], tc.get("version", "")] + flags
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
 
 
 def objects(tc: dict, cfg: dict, user_objs: list[str], user_texts: list[str], log: list[str]) -> list[str]:

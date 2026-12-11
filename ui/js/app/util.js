@@ -34,6 +34,14 @@
     return us >= 1000 ? U.fmt(us / 1000, 2) + ' ms' : U.fmt(us, us < 10 ? 2 : 1) + ' µs';
   };
   U.pct = (a, b) => (b ? U.fmt((100 * a) / b, 1) + '%' : '–');
+  /** Odmiana po liczebniku: 1 → one, 2–4 (bez 12–14, 112–114…) → few, reszta → many. Samo słowo, bez liczby. */
+  U.plw = (n, one, few, many) => {
+    const a = Math.abs(n);
+    if (a === 1) return one;
+    return Number.isInteger(a) && a % 10 >= 2 && a % 10 <= 4 && (a % 100 < 12 || a % 100 > 14) ? few : many;
+  };
+  /** Liczba z odmienionym słowem: U.pl(1, 'build', 'buildy', 'buildów') → „1 build”, 5 → „5 buildów”, 22 → „22 buildy”. */
+  U.pl = (n, one, few, many) => U.fmt(n) + ' ' + U.plw(n, one, few, many);
   U.hash = (s) => {
     let h = 2166136261 >>> 0;
     for (let i = 0; i < s.length; i++) {

@@ -12,6 +12,7 @@ import http.server
 import json
 import os
 import socketserver
+import string
 import sys
 import traceback
 import urllib.parse
@@ -23,7 +24,7 @@ from .cores import CORES
 from .jobs import JOBS, start
 from .paths import IS_WIN, RUNTIME_DIR, UI_DIR, WORK_DIR
 from .selftest import run_selftest
-from .toolchains import detect
+from .toolchains import check_custom_path, detect, same_custom_path
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -40,6 +41,8 @@ MIME = {
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 MAX_READ_BYTES = 2_000_000
 MAX_LISTED = 500
+#: Largest accepted request body (sources of every variant of a comparison fit many times over).
+MAX_BODY_BYTES = 64 << 20
 
 
 def _inside(base: Path, path: Path) -> bool:
@@ -49,11 +52,13 @@ def _inside(base: Path, path: Path) -> bool:
 def status(refresh: bool = False) -> dict:
     toolchains = detect(force=refresh)
     prov = JOBS.get(provision.CURRENT["job"] or "")
+    cfg = settings.load()
     return {
         "ok": True,
         "version": __version__,
         "toolchains": toolchains,
-        "default_toolchain": settings.load().get("default_toolchain"),
+        "default_toolchain": cfg.get("default_toolchain"),
+        "custom_toolchains": cfg["custom_toolchains"],
         "platform": sys.platform,
         "host": provision.arm_host()[0],
         "cores": CORES,
@@ -65,10 +70,22 @@ def status(refresh: bool = False) -> dict:
     }
 
 
+def windows_drives(exists=os.path.isdir) -> list[str]:
+    """Drive letters A: to Z: that exist (network and removable drives often have letters past J:)."""
+    found = []
+    for letter in string.ascii_uppercase:
+        try:
+            if exists(f"{letter}:/"):
+                found.append(f"{letter}:/")
+        except OSError:
+            continue
+    return found
+
+
 def list_dir(body: dict) -> dict:
     """Folder browser for the project/toolchain pickers (hidden entries are skipped)."""
     if IS_WIN and not body.get("path"):
-        return {"path": "", "dirs": [f"{d}:/" for d in "CDEFGHIJ" if Path(f"{d}:/").exists()], "files": []}
+        return {"path": "", "dirs": windows_drives(), "files": []}
     path = Path(body.get("path") or Path.home()).expanduser().resolve()
     dirs, files = [], []
     for entry in sorted(path.iterdir(), key=lambda e: e.name.lower()):
@@ -92,18 +109,39 @@ def read_file(body: dict) -> dict:
 
 
 def add_toolchain(body: dict) -> dict:
-    path = body.get("path", "").strip().strip('"')
-    cfg = settings.load()
-    if path and path not in cfg["custom_toolchains"]:
-        cfg["custom_toolchains"].append(path)
-        settings.save(cfg)
+    """Save a custom GCC path; it is checked first, so a path that does not work is never stored."""
+    path = check_custom_path(str(body.get("path") or "").strip().strip('"'))
+    with settings.edit() as cfg:
+        if not any(same_custom_path(entry, path) for entry in cfg["custom_toolchains"]):
+            cfg["custom_toolchains"].append(path)
     return {"toolchains": detect(force=True)}
 
 
+def remove_toolchain(body: dict) -> dict:
+    """Forget a custom GCC path: ``{"path"}`` as stored, as typed or as the ``path`` of a detected toolchain.
+
+    Also works for a stored path that no longer runs (it is not in the toolchain list, but in ``/api/status`` →
+    ``custom_toolchains``). A default toolchain that disappears with it stops being the default.
+    """
+    path = str(body.get("path") or "").strip().strip('"')
+    if not path:
+        raise RuntimeError("Podaj ścieżkę kompilatora do usunięcia.")
+    before = {t["id"] for t in detect()}
+    with settings.edit() as cfg:
+        removed = [e for e in cfg["custom_toolchains"] if same_custom_path(e, path)]
+        if not removed:
+            raise RuntimeError(f"Ścieżki {path} nie ma na liście własnych kompilatorów.")
+        cfg["custom_toolchains"] = [e for e in cfg["custom_toolchains"] if e not in removed]
+    toolchains = detect(force=True)
+    if settings.load().get("default_toolchain") in before - {t["id"] for t in toolchains}:
+        with settings.edit() as cfg:
+            cfg["default_toolchain"] = None
+    return {"removed": removed, "toolchains": toolchains}
+
+
 def set_default_toolchain(body: dict) -> dict:
-    cfg = settings.load()
-    cfg["default_toolchain"] = body.get("id")
-    settings.save(cfg)
+    with settings.edit() as cfg:
+        cfg["default_toolchain"] = body.get("id")
     return {"ok": True}
 
 
@@ -124,6 +162,7 @@ POST_ROUTES = {
     "/api/toolchains/download": start_download,
     "/api/toolchains/selftest": lambda body: start("selftest", run_selftest, body).to_json(),
     "/api/toolchains/add": add_toolchain,
+    "/api/toolchains/remove": remove_toolchain,
     "/api/toolchains/default": set_default_toolchain,
     "/api/fs/list": list_dir,
     "/api/fs/read": read_file,
@@ -167,12 +206,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not origin:
             return True
-        parsed = urllib.parse.urlparse(origin)
-        return parsed.hostname in LOCAL_HOSTS and parsed.port == self.server.server_address[1]
+        try:
+            parsed = urllib.parse.urlparse(origin)
+            return parsed.hostname in LOCAL_HOSTS and parsed.port == self.server.server_address[1]
+        except ValueError:  # e.g. a port outside 0-65535
+            return False
 
-    def _body(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
-        return json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+    def _body_length(self) -> int | None:
+        """``Content-Length`` of a POST, or ``None`` after an error response (the body is not read)."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self._json({"error": "niepoprawny nagłówek Content-Length"}, 400)
+            return None
+        if length > MAX_BODY_BYTES:
+            self.close_connection = True
+            self._json({"error": f"żądanie za duże (limit {MAX_BODY_BYTES >> 20} MB)"}, 413)
+            return None
+        return length
+
+    def _body(self, length: int) -> dict:
+        body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        if not isinstance(body, dict):
+            raise RuntimeError("treść żądania musi być obiektem JSON")
+        return body
 
     # ---- GET: status, jobs, files, static UI
     def do_GET(self):
@@ -207,10 +267,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---- POST: API calls from the UI
     def do_POST(self):
         if not self._host_ok() or not self._origin_ok():
+            self.close_connection = True  # the body is not read
             return self._text(403, "forbidden")
+        length = self._body_length()
+        if length is None:
+            return None
         path = urllib.parse.urlparse(self.path).path
         try:
-            body = self._body()
+            body = self._body(length)
             route = POST_ROUTES.get(path)
             if route:
                 return self._json(route(body))

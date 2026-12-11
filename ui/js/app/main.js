@@ -71,6 +71,7 @@
     S.af = 0;
     S.fileMode = 'code';
     S.suggestions = null;
+    S.benchIdx = 0; // inny projekt: wybór benchmarku z poprzedniego nie ma znaczenia
     if (ex.preset) {
       S.configs = EX.presetConfigs(ex.preset);
       S.cores = [...new Set(S.configs.map((c) => c.core))];
@@ -98,26 +99,25 @@
     S.af = 0;
     S.fileMode = 'code';
     S.suggestions = null;
+    // przerwania włączone przez przykład (np. „irq”) nie przechodzą na pusty projekt
+    if (S.irq && S.irq.fromExample) {
+      S.irq.on = false;
+      S.irq.fromExample = false;
+    }
     autoBench();
   }
   /** Funkcja do pomiaru zgadnięta z pierwszego pliku z funkcją (nie static, nie main). */
   function autoBench() {
-    for (const v of S.variants)
-      for (const f of v.files) {
-        if (!/\.(c|cc|cpp)$/i.test(f.name)) continue;
-        let s;
-        try {
-          s = CL.C.scanTop(f.code);
-        } catch (e) {
-          continue;
-        }
-        const fn = s.funcs.find((x) => !x.isStatic && x.name !== 'main');
-        if (fn) {
-          // nowa funkcja: ustawienia od zera (format 2), typy parametrów z plików wariantu
-          S.bench = Object.assign(H.newSpec(fn, v.files), { N: (S.bench && S.bench.N) || 256 });
-          return true;
-        }
+    // ta sama lista co w „Co mierzymy” (bez main, static, gałęzi #if, które się nie kompilują); najpierw pliki .c
+    for (const v of S.variants) {
+      const list = H.funcList(v.files);
+      const f = list.find((x) => /\.(c|cc|cpp)$/i.test(x.file)) || list[0];
+      if (f) {
+        // nowa funkcja: ustawienia od zera (format 2), typy parametrów z plików wariantu
+        S.bench = Object.assign(H.newSpec(f.fn, v.files), { N: (S.bench && S.bench.N) || 256 });
+        return true;
       }
+    }
     return false;
   }
   /** Kod, testy i harness są dokładnie takie jak w wybranym przykładzie (nic do stracenia przy zmianie). */
@@ -174,6 +174,7 @@
       S.af = 0;
       S.fileMode = 'code';
       S.suggestions = null;
+      S.benchIdx = 0;
       S.coreModels = {};
       if (v === MODEL_VER && coreModels)
         for (const id in coreModels)
@@ -317,12 +318,54 @@
       U.toast('Zaznacz przynajmniej jedną konfigurację', 'err');
       return;
     }
+    // zmiany nazw funkcji z ostatnich sekund (panel odświeża się z opóźnieniem): przed kompilacją, nie po niej
+    if (CL.App.syncRenames) CL.App.syncRenames(true);
+    // testy.c, harness albo mierzona funkcja niespójne między wariantami (np. nazwa zmieniona tylko w części z nich):
+    // te buildy by się nie skompilowały, więc najpierw pytanie, z poprawką jednym kliknięciem
+    const xs = (CL.App.crossIssues ? CL.App.crossIssues() : []).filter((x) => x.level === 'err');
+    if (xs.length) {
+      const fx = xs.find((x) => x.xfix);
+      const all = xs.some((x) => x.all);
+      const ch = await U.choose(
+        all ? 'Kod się nie skompiluje' : 'Nie wszystkie warianty się skompilują',
+        xs.map((x) => x.msg + (x.hint ? ' ' + x.hint : '')).join(' '),
+        [
+          ...(fx ? [{ id: 'fix', label: fx.xfix.label, pri: true }] : []),
+          ...(all ? [] : [{ id: 'go', label: 'Kompiluj mimo to', pri: !fx }]),
+        ],
+      );
+      if (ch === 'fix') {
+        CL.App.applyXFix(fx.xfix);
+        render();
+        return runAll(opts);
+      }
+      if (ch !== 'go') {
+        if (S.tab !== 'kod') setTab('kod');
+        else render();
+        return;
+      }
+    }
     // błędy w „Co mierzymy” (wartość spoza typu, zła długość, CSV…): najpierw poprawka, potem kompilacja
     if (!S.manualMain) {
       const bl = H.blockers(S.bench, S.variants, S.tests);
       if (bl.length) {
-        U.toast(`Popraw „Co mierzymy”: ${bl[0].msg}${bl.length > 1 ? ` (i ${bl.length - 1} więcej)` : ''}`, 'err');
+        // błąd tylko w części wariantów: nazwa wariantu w komunikacie i ten wariant w edytorze
+        const b0 = bl[0];
+        const part = b0.variants && b0.variants.length < S.variants.length;
+        U.toast(
+          `Popraw „Co mierzymy”${part ? ` (wariant ${b0.variants.join(', ')})` : ''}: ${b0.msg}${bl.length > 1 ? ` (i ${bl.length - 1} więcej)` : ''}`,
+          'err',
+        );
+        if (part) {
+          const i = S.variants.findIndex((v) => v.id === b0.variants[0]);
+          if (i >= 0 && i !== S.av) {
+            S.av = i;
+            S.af = 0;
+            S.fileMode = 'code';
+          }
+        }
         if (S.tab !== 'kod') setTab('kod');
+        else render();
         return;
       }
     }
@@ -376,20 +419,44 @@
     const r = S.results,
       total = r.order.length;
     const over = r.order.filter((k) => irqOverload(r.builds.get(k)));
-    const failed = r.order.filter((k) => r.builds.get(k).error && !over.includes(k)).length;
+    const bad = r.order.filter((k) => r.builds.get(k).error && !over.includes(k));
+    const failed = bad.length;
+    // błąd kompilacji (!ok) i błąd w emulatorze (skompilowany program przerwał pracę, np. HardFault) to różne problemy
+    const nComp = bad.filter((k) => !r.builds.get(k).ok).length,
+      nEmu = failed - nComp;
+    const emuErr = nEmu ? r.builds.get(bad.find((k) => r.builds.get(k).ok)).error : '';
     const overMsg = over.length
       ? `Przeciążenie przerwaniami w ${over.length === 1 ? 'buildzie' : `${over.length} buildach`} ${over.map(buildLabel).join(', ')} — program główny nie kończy pracy (przyczyna w zakładce Przerwania).`
       : '';
+    // wykonane bez błędu, ale bez pomiaru: brak okna CL_BENCH_BEGIN/END albo okno z 0 cykli
+    const noMeas = r.order.filter((k) => {
+      const b = r.builds.get(k);
+      const x = b.run && !b.error ? b.run.benches[S.benchIdx] : null;
+      return b.run && !b.error && !(x && x.cycles > 0);
+    }).length;
+    const measMsg = noMeas ? ` Bez pomiaru benchmarku: ${noMeas} (szczegóły w zakładce Przegląd).` : '';
+    const builds = (n) => U.pl(n, 'build', 'buildy', 'buildów');
     const toOverview = S.tab !== 'przeglad' ? { label: 'Wnioski →', run: () => setTab('przeglad') } : null;
-    if (!failed && !over.length) U.toast(`Gotowe: ${total} buildów`, 'ok', toOverview);
-    else if (!failed) U.toast(`Gotowe: ${total} buildów. ${overMsg}`, 'warn');
-    else
+    if (!failed && !over.length && !noMeas) U.toast(`Gotowe: ${builds(total)}`, 'ok', toOverview);
+    else if (!failed) U.toast(`Gotowe: ${builds(total)}.${overMsg ? ' ' + overMsg : ''}${measMsg}`, 'warn', toOverview);
+    else if (failed === total)
       U.toast(
-        failed === total
-          ? `Żaden z ${total} buildów się nie udał. Błędy kompilatora są pod przyciskiem „Kompiluj i porównaj”.`
-          : `Gotowe: ${total - failed} z ${total} buildów. ${failed} z błędem (szczegóły pod przyciskiem „Kompiluj i porównaj”).${overMsg ? ' ' + overMsg : ''}`,
+        !nEmu
+          ? `Żaden z ${total} buildów się nie skompilował. Błędy kompilatora są pod przyciskiem „Kompiluj i porównaj”.`
+          : !nComp
+            ? `Żaden z ${total} buildów nie dał wyniku: program przerwał pracę w emulatorze (${emuErr}). Szczegóły w zakładce Porównanie.`
+            : `Żaden z ${total} buildów się nie udał: błąd kompilacji ${nComp} (pod przyciskiem „Kompiluj i porównaj”), błąd w emulatorze ${nEmu} (zakładka Porównanie).`,
         'err',
       );
+    else {
+      const parts = [];
+      if (nComp) parts.push(`${nComp} z błędem kompilacji (szczegóły pod przyciskiem „Kompiluj i porównaj”)`);
+      if (nEmu) parts.push(`${nEmu} z błędem w emulatorze (zakładka Porównanie)`);
+      U.toast(
+        `Gotowe: ${total - failed} z ${total} buildów. ${parts.join(', ')}.${overMsg ? ' ' + overMsg : ''}${measMsg}`,
+        'err',
+      );
+    }
   }
   /** Etykieta buildu jak w tabelach: „A · M0 -O2”. */
   function buildLabel(k) {
@@ -451,6 +518,16 @@
       renderRunbar();
       await U.sleep(0);
     }
+    // nazwa benchmarku wybranego w poprzednich wynikach (do odnalezienia go w nowych)
+    let prevBench = null;
+    if (S.results)
+      for (const e of S.results.builds.values()) {
+        const x = e.run && !e.error && e.run.benches[S.benchIdx];
+        if (x) {
+          prevBench = x.name;
+          break;
+        }
+      }
     const vorder = vs.map((v) => v.id);
     order.sort(
       (a, b) =>
@@ -479,15 +556,25 @@
       extra || {},
     );
     const okKeys = order.filter((k) => builds.get(k).run && !builds.get(k).error);
+    // wybrany benchmark: ten sam po nazwie, inaczej indeks w zakresie nowych wyników (stary mógł nie istnieć,
+    // a wtedy żaden build nie miałby pomiaru i wszystkie zakładki byłyby puste)
+    let names = [];
+    for (const k of okKeys) if (builds.get(k).run.benches.length > names.length) names = builds.get(k).run.benches;
+    names = names.map((x) => x.name);
+    const byName = prevBench != null ? names.indexOf(prevBench) : -1;
+    S.benchIdx = byName >= 0 ? byName : Math.min(Math.max(0, S.benchIdx | 0), Math.max(0, names.length - 1));
+    // domyślny wybór: najkrótszy czas (różne rdzenie mają różne zegary), pusty pomiar na końcu
     const cyc = (k) => {
-      const r = builds.get(k).run;
-      const b = r && r.benches[S.benchIdx];
-      return b ? b.cycles : Infinity;
+      const e = builds.get(k);
+      const b = e.run && e.run.benches[S.benchIdx];
+      return b && b.cycles > 0
+        ? b.cycles / coreFor(e.core || (cfgs.find((c) => c.id === e.config) || {}).core).clockMHz
+        : Infinity;
     };
     S.sel = okKeys.slice().sort((a, b) => cyc(a) - cyc(b))[0] || order[0];
     S.ref = okKeys.find((k) => k.endsWith('|O0')) || okKeys[0] || order[0];
     S.base = okKeys.find((k) => k.startsWith(vs[0].id + '|O2')) || S.ref;
-    S.pipe = { key: S.sel, bench: 0, start: 0, trace: null, func: null };
+    S.pipe = { key: S.sel, bench: S.benchIdx, start: 0, trace: null, func: null };
     S.suggestions = null;
   }
   CL.App.analyzeBuilds = analyzeBuilds;
@@ -552,6 +639,8 @@
         );
       await U.sleep(0);
     }
+    // nowy przebieg emulatora: pamięci wniosków, wyjść i wpisów zakładki ELF są związane ze stamp
+    S.results.stamp = Math.max(Date.now(), S.results.stamp + 1);
     S.pipe.trace = null;
     U.toast('Przeliczono z nowym modelem rdzenia', 'ok');
   }
@@ -583,8 +672,9 @@
     });
   }
   function runHint() {
-    const n = S.configs.filter((c) => c.on).length * S.variants.length;
-    return `<span class="muted">${S.variants.length} ${S.variants.length === 1 ? 'wariant' : 'warianty'} × ${S.configs.filter((c) => c.on).length} konfiguracji = ${n} buildów</span>`;
+    const nc = S.configs.filter((c) => c.on).length,
+      nv = S.variants.length;
+    return `<span class="muted">${U.pl(nv, 'wariant', 'warianty', 'wariantów')} × ${U.pl(nc, 'konfiguracja', 'konfiguracje', 'konfiguracji')} = ${U.pl(nc * nv, 'build', 'buildy', 'buildów')}</span>`;
   }
   CL.App.renderRunbar = renderRunbar;
 

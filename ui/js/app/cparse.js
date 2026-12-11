@@ -287,6 +287,9 @@
     '_Thread_local',
     '__thread',
     '__extension__',
+    '_Noreturn',
+    'noreturn',
+    '__forceinline',
     'CL_KEEP',
     'CL_NOINLINE',
     '__STATIC_INLINE',
@@ -356,8 +359,10 @@
       if (t.v === '*') {
         d.ptr++;
         k++;
-      } else if (TQUAL.has(t.v) || STORAGE.has(t.v)) k++;
-      else if (attrLike(T, k)) k = matchClose(T, k + 1) + 1;
+      } else if (TQUAL.has(t.v) || STORAGE.has(t.v)) {
+        if (t.v === 'const' && d.ptr) d.cptr = true; // float *const p
+        k++;
+      } else if (attrLike(T, k)) k = matchClose(T, k + 1) + 1;
       else if (t.v === '(') {
         // (*name)(...) albo (*name)[...]
         const c = matchClose(T, k);
@@ -417,6 +422,10 @@
     while (k < b) {
       const t = T[k];
       if (t.t === 'pp') k++;
+      else if (t.t === 'str' && r.storage[r.storage.length - 1] === 'extern')
+        k++; // extern "C"
+      else if (t.v === '[' && T[k + 1] && T[k + 1].v === '[')
+        k = matchClose(T, k) + 1; // [[gnu::…]]
       else if (STORAGE.has(t.v)) {
         r.storage.push(t.v);
         k++;
@@ -500,6 +509,110 @@
   }
 
   // ---- top level: functions and globals
+  // słowa w typie wyniku, które nie są typem: klasa pamięci, inline, atrybuty (bez nich zostaje sam typ)
+  const RET_DROP = new Set([...STORAGE].concat(['__inline__', 'CL_NOINLINE', 'CL_KEEP']));
+  /** Return type tokens [a, b) without storage words, attributes ([[…]], __attribute__((…))) and extern "C". */
+  function retOf(T, a, b) {
+    const out = [];
+    for (let k = a; k < b; k++) {
+      const t = T[k];
+      if (t.t === 'pp' || t.t === 'str') continue;
+      if (t.v === '[' && T[k + 1] && T[k + 1].v === '[') k = matchClose(T, k);
+      else if (attrLike(T, k) || ((t.v === 'alignas' || t.v === '_Alignas') && T[k + 1] && T[k + 1].v === '('))
+        k = matchClose(T, k + 1);
+      else if (t.t === 'id' && RET_DROP.has(t.v) && t.v !== 'typedef') continue;
+      else out.push(t.v);
+    }
+    return out;
+  }
+  const joinToks = (v) =>
+    v
+      .join(' ')
+      .replace(/\s*\*\s*/g, '*')
+      .trim();
+  /**
+   * Parameters of a function from the text between its parentheses. Preprocessor lines inside the list
+   * (#ifdef WITH_GAIN … #endif) are left out of the parameters; each parameter keeps the directives just
+   * before it in `pp`, so that a caller who knows the macros can tell which parameters are compiled.
+   */
+  function parseParams(ptxt) {
+    if (!/^[ \t]*#/m.test(ptxt)) return splitTop(ptxt).map(parseParam).filter(Boolean);
+    let clean = '';
+    const marks = [];
+    const lines = ptxt.replace(/\\\r?\n/g, ' ').split('\n');
+    lines.forEach((l, li) => {
+      if (/^[ \t]*#/.test(l)) marks.push({ at: clean.length, text: l.trim() });
+      else clean += l + (li < lines.length - 1 ? '\n' : '');
+    });
+    const out = [];
+    let at = 0,
+      prev = -1; // początek tekstu poprzedniego parametru
+    for (const piece of splitTop(clean)) {
+      // dyrektywa należy do parametru, przed którego tekstem stoi (ta za tekstem, przed przecinkiem: do następnego)
+      const s = at + piece.length - piece.trimStart().length;
+      at += piece.length + 1; // przecinek
+      const p = parseParam(piece);
+      if (!p) continue;
+      const pp = marks.filter((m) => m.at > prev && m.at <= s).map((m) => m.text);
+      prev = s;
+      if (pp.length) p.pp = pp;
+      out.push(p);
+    }
+    return out;
+  }
+  // typy, które w wywołaniu bez prototypu (definicja K&R) przechodzą jako int albo double
+  const KNR_PROMOTE = { f32: 'double', i8: 'int', u8: 'int', i16: 'int', u16: 'int' };
+  /**
+   * Old-style (K&R) definition starting at token a, whose first parameter declaration ends at `;` (token b):
+   * "int sum(a, n) const int *a; int n; { … }". Returns {name, nameAt, ret, params, sigEnd (offset after the
+   * last declaration), open (token of "{")} or null. Parameters get the types a call without a prototype
+   * passes (float → double, char/short → int), so the prototype made from them matches the definition.
+   */
+  function knrDef(T, a, b, src) {
+    let n = -1;
+    for (let k = a, d = 0; k < b; k++) {
+      const v = T[k].t === 'op' ? T[k].v : '';
+      if (d === 0 && T[k].t === 'id' && !KW.has(T[k].v) && T[k + 1] && T[k + 1].v === '(') {
+        n = k;
+        break;
+      }
+      if (v === '(' || v === '[') d++;
+      else if (v === ')' || v === ']') d--;
+    }
+    if (n < 0) return null;
+    const c = matchClose(T, n + 1);
+    if (c + 1 >= b || T[c + 1].t !== 'id') return null;
+    const ids = [];
+    for (let k = n + 2; k < c; k++) {
+      const want = (k - n - 2) % 2 === 0;
+      if (want ? T[k].t !== 'id' || KW.has(T[k].v) || TYPES.has(T[k].v) : T[k].v !== ',') return null;
+      if (want) ids.push(T[k].v);
+    }
+    if (!ids.length) return null;
+    // deklaracje parametrów aż do "{"
+    const decls = [[c + 1, b]];
+    let j = b;
+    while (T[j + 1] && T[j + 1].v !== '{') {
+      let e = j + 1;
+      while (e < T.length && T[e].v !== ';' && T[e].v !== '{' && T[e].v !== '}' && T[e].t !== 'pp') e++;
+      if (!T[e] || T[e].v !== ';' || decls.length > ids.length + 2) return null;
+      decls.push([j + 1, e]);
+      j = e;
+    }
+    if (!T[j + 1]) return null;
+    const types = new Map();
+    for (const [da, db] of decls) {
+      const r = parseDecl(T, da, db, src);
+      const spec = r.specEnd > da ? src.slice(T[da].s, T[r.specEnd - 1].e) : 'int';
+      for (const dd of r.decls) if (dd.name) types.set(dd.name, spec + ' ' + src.slice(dd.s, dd.e));
+    }
+    const params = ids.map((id) => {
+      const p = parseParam(types.get(id) || 'int ' + id);
+      const pr = !p.ptr && KNR_PROMOTE[elemType(p.base)];
+      return pr ? parseParam(pr + ' ' + id) : p;
+    });
+    return { name: T[n].v, nameAt: n, ret: joinToks(retOf(T, a, n)), params, sigEnd: T[j].e, open: j + 1 };
+  }
   function scanTop(src) {
     const T = lex(src);
     const funcs = [],
@@ -507,20 +620,55 @@
       typedefs = [],
       items = []; // elementy najwyższego poziomu po kolei: pp, func, decl (zakresy tokenów [a, b))
     let i = 0,
-      stmtStart = 0;
+      stmtStart = 0,
+      pd = 0, // głębokość nawiasów () w bieżącej deklaracji
+      externC = 0; // otwarte bloki extern "C" { … } (przezroczyste: ich zawartość jest najwyższym poziomem)
+    const addFunc = (f) => {
+      items.push({ kind: 'func', a: stmtStart, b: f.close + 1, fi: funcs.length });
+      funcs.push(f);
+      i = f.close + 1;
+      stmtStart = i;
+      pd = 0;
+    };
     while (i < T.length) {
       const t = T[i];
       if (t.t === 'pp') {
+        if (pd > 0) {
+          i++; // #ifdef w liście parametrów: część deklaracji
+          continue;
+        }
         items.push({ kind: 'pp', a: i, b: i + 1, s: t.s, e: t.e, text: t.v, line: t.line });
         i++;
         stmtStart = i;
         continue;
       }
+      if (t.t === 'op' && (t.v === '(' || t.v === ')')) {
+        pd = Math.max(0, pd + (t.v === '(' ? 1 : -1));
+        i++;
+        continue;
+      }
+      if (t.t === 'op' && t.v === '}' && externC > 0 && pd === 0) {
+        externC--; // koniec extern "C" { … }
+        i++;
+        stmtStart = i;
+        continue;
+      }
       if (t.t === 'op' && t.v === '{') {
+        if (pd > 0) {
+          i = matchClose(T, i) + 1;
+          continue;
+        }
+        // extern "C" { … }: zawartość jak bez bloku (nagłówki z #ifdef __cplusplus)
+        if (i >= 2 && T[i - 1].t === 'str' && T[i - 2].v === 'extern' && stmtStart === i - 2) {
+          externC++;
+          i++;
+          stmtStart = i;
+          continue;
+        }
         // struct/enum/function body at depth 0
         // function definition?  ... id ( ... ) {
         const k = i - 1;
-        if (k >= 0 && T[k].v === ')') {
+        if (k >= stmtStart && T[k].v === ')') {
           let d = 0,
             p = k;
           for (; p >= stmtStart; p--) {
@@ -530,38 +678,108 @@
               if (d === 0) break;
             }
           }
-          const nameTok = T[p - 1];
+          let nameAt = p - 1,
+            po = p, // nawiasy parametrów
+            pc = k,
+            retToks = null;
+          // funkcja zwracająca wskaźnik na funkcję: int (*getop(int k))(int, int) { … }
+          if (T[nameAt] && T[nameAt].v === ')' && p - 1 > stmtStart) {
+            let q = p - 1;
+            for (let dd = 0; q >= stmtStart; q--) {
+              if (T[q].v === ')') dd++;
+              else if (T[q].v === '(') {
+                dd--;
+                if (dd === 0) break;
+              }
+            }
+            let nm = -1;
+            for (let j = q + 1, dd = 0; j < p - 1; j++) {
+              if (dd === 0 && T[j].t === 'id' && T[j + 1] && T[j + 1].v === '(') {
+                nm = j;
+                break;
+              }
+              if (T[j].v === '(' || T[j].v === '[') dd++;
+              else if (T[j].v === ')' || T[j].v === ']') dd--;
+            }
+            if (q >= stmtStart && nm > 0) {
+              nameAt = nm;
+              po = nm + 1;
+              pc = matchClose(T, po);
+              retToks = retOf(T, stmtStart, q).concat(
+                ['('],
+                T.slice(q + 1, nm).map((x) => x.v),
+                T.slice(pc + 1, p - 1).map((x) => x.v),
+                [')'],
+                T.slice(p, k + 1).map((x) => x.v),
+              );
+            }
+          }
+          const nameTok = T[nameAt];
           if (nameTok && nameTok.t === 'id' && !KW.has(nameTok.v)) {
             const close = matchClose(T, i);
-            const retToks = T.slice(stmtStart, p - 1).filter((x) => x.t !== 'pp');
-            const ret = retToks
-              .map((x) => x.v)
-              .join(' ')
-              .replace(/\s*\*\s*/g, '*');
-            const ptxt = stripComments(src.slice(T[p].e, T[k].s));
-            const params = splitTop(ptxt).map(parseParam).filter(Boolean);
-            items.push({ kind: 'func', a: stmtStart, b: close + 1, fi: funcs.length });
-            funcs.push({
+            const raw = T.slice(stmtStart, nameAt).filter((x) => x.t !== 'pp');
+            const ptxt = stripComments(src.slice(T[po].e, T[pc].s));
+            const start = raw.length ? raw[0].s : nameTok.s;
+            addFunc({
               name: nameTok.v,
-              ret: ret.replace(/\b(static|inline|__inline|CL_NOINLINE|CL_KEEP|extern)\b/g, '').trim() || 'int',
-              isStatic: /\bstatic\b/.test(ret),
-              params,
-              s: retToks.length ? retToks[0].s : nameTok.s,
-              sigEnd: T[k].e,
+              ret: joinToks(retToks || retOf(T, stmtStart, nameAt)) || 'int',
+              isStatic: raw.some((x) => x.v === 'static'),
+              params: parseParams(ptxt),
+              s: start,
+              sigEnd: T[pc].e,
               bodyS: T[i].s,
               bodyE: T[close].e,
               open: i,
               close,
               line: nameTok.line,
-              sigText: src.slice(retToks.length ? retToks[0].s : nameTok.s, T[k].e),
+              sigText: src.slice(start, T[k].e),
+              externC: externC > 0 || raw.some((x, j) => x.v === 'extern' && raw[j + 1] && raw[j + 1].t === 'str'),
             });
-            i = close + 1;
-            stmtStart = i;
             continue;
           }
         }
-        i = matchClose(T, i) + 1;
+        // blok, który nie należy do deklaracji (struct/union/enum, inicjalizator): definicja, której parser nie
+        // rozpoznał; to, co za nim, jest już następną deklaracją
+        const close = matchClose(T, i);
+        let partOfDecl = false;
+        for (let j = stmtStart, d = 0; j < i; j++) {
+          const v = T[j].v;
+          if (v === '(' || v === '[') d++;
+          else if (v === ')' || v === ']') d--;
+          else if (d === 0 && (v === '=' || v === 'struct' || v === 'union' || v === 'enum' || v === 'class'))
+            partOfDecl = true;
+        }
+        i = close + 1;
+        if (!partOfDecl) {
+          if (T[i] && T[i].v === ';') i++;
+          stmtStart = i;
+        }
         continue;
+      }
+      if (t.t === 'op' && t.v === ';' && pd === 0) {
+        const kr = knrDef(T, stmtStart, i, src);
+        if (kr) {
+          const close = matchClose(T, kr.open);
+          const nameTok = T[kr.nameAt];
+          const start = T[stmtStart].s;
+          addFunc({
+            name: kr.name,
+            ret: kr.ret || 'int',
+            isStatic: T.slice(stmtStart, kr.nameAt).some((x) => x.v === 'static'),
+            params: kr.params,
+            s: start,
+            sigEnd: kr.sigEnd,
+            bodyS: T[kr.open].s,
+            bodyE: T[close].e,
+            open: kr.open,
+            close,
+            line: nameTok.line,
+            sigText: `${kr.ret || 'int'} ${kr.name}(${kr.params.map((p) => p.text).join(', ') || 'void'})`,
+            knr: true,
+            externC: externC > 0,
+          });
+          continue;
+        }
       }
       if (t.t === 'op' && t.v === ';') {
         const toks = T.slice(stmtStart, i);
@@ -570,6 +788,7 @@
         else if (toks.length) parseGlobal(src, toks, globals);
         i++;
         stmtStart = i;
+        pd = 0;
         continue;
       }
       i++;

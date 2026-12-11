@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cortexlab import toolchains
 
@@ -31,7 +32,17 @@ class IncompleteToolchains(unittest.TestCase):
 
     def test_gcc_without_newlib_headers(self):
         gcc = fake_tool(self.dir, "gcc", 'echo "fatal error: stdint.h: No such file or directory" >&2; exit 1')
-        self.assertIn("libnewlib-arm-none-eabi", toolchains._gcc_problem(gcc))
+        problem = toolchains._gcc_problem(gcc)
+        self.assertIn("libnewlib-arm-none-eabi", problem)
+        self.assertIn("stdint.h: No such file", problem)
+
+    def test_other_gcc_failures_show_the_compiler_message(self):
+        gcc = fake_tool(
+            self.dir, "gcc", "echo \"arm-none-eabi-gcc: fatal error: cannot execute 'cc1': execvp\" >&2; exit 1"
+        )
+        problem = toolchains._gcc_problem(gcc)
+        self.assertIn("cannot execute 'cc1'", problem)
+        self.assertNotIn("libnewlib", problem)
 
     def test_gcc_with_picolibc(self):
         # -E writes the preprocessed probe; picolibc defines __PICOLIBC__ in its headers
@@ -102,6 +113,58 @@ class HeliumAssembler(unittest.TestCase):
     def test_assembler_without_helium(self):
         gcc = fake_tool(self.dir, "gcc-old", 'echo "unknown cpu cortex-m55" >&2; exit 1')
         self.assertIsNone(toolchains._gcc_mve_problem(gcc))
+
+
+@unittest.skipIf(sys.platform == "win32", "fake compilers are shell scripts")
+class CustomPaths(unittest.TestCase):
+    """A custom path that cannot run must not break detection (it used to make /api/status fail)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.good = self.dir / "good" / "bin"
+        self.good.mkdir(parents=True)
+        fake_tool(self.good, "arm-none-eabi-gcc", 'echo "arm-none-eabi-gcc (fake) 14.2.1"')
+        self.no_exec = self.dir / "noexec" / "arm-none-eabi-gcc"
+        self.no_exec.parent.mkdir()
+        self.no_exec.write_text("#!/bin/sh\necho x\n")
+        self.no_exec.chmod(0o644)
+        self.wrong_format = self.dir / "other" / "arm-none-eabi-gcc"
+        self.wrong_format.parent.mkdir()
+        self.wrong_format.write_bytes(b"\x00\x01 no magic number any loader knows")
+        self.wrong_format.chmod(0o755)
+        self.saved_cache = dict(toolchains._cache)
+
+    def tearDown(self):
+        toolchains._cache.update(self.saved_cache)
+        self.tmp.cleanup()
+
+    def test_broken_entries_are_skipped(self):
+        custom = [str(self.no_exec), str(self.wrong_format), str(self.dir / "missing"), str(self.good.parent)]
+        with (
+            mock.patch.object(toolchains.settings, "load", return_value={"custom_toolchains": custom}),
+            mock.patch.object(toolchains, "_candidate_gcc_paths", return_value=[]),
+            mock.patch.object(toolchains.shutil, "which", return_value=None),
+        ):
+            found = toolchains.detect(force=True)
+        self.assertEqual([t["path"] for t in found], [str(self.good / "arm-none-eabi-gcc")])
+
+    def test_path_is_checked_before_it_is_saved(self):
+        with self.assertRaisesRegex(RuntimeError, "nie ma pliku"):
+            toolchains.check_custom_path(str(self.dir / "missing"))
+        with self.assertRaisesRegex(RuntimeError, "Nie można uruchomić.*brak prawa do wykonania"):
+            toolchains.check_custom_path(str(self.no_exec))
+        with self.assertRaisesRegex(RuntimeError, "Nie można uruchomić.*nie jest program dla tego systemu"):
+            toolchains.check_custom_path(str(self.wrong_format.parent))
+        self.assertEqual(toolchains.check_custom_path(str(self.good)), str(self.good))
+        with mock.patch.dict(os.environ, {"HOME": str(self.dir)}):
+            self.assertEqual(toolchains.check_custom_path("~/good"), str(self.dir / "good"))
+
+    def test_same_path_in_another_spelling(self):
+        gcc = str(self.good / "arm-none-eabi-gcc")
+        self.assertTrue(toolchains.same_custom_path(str(self.good.parent), gcc))
+        self.assertTrue(toolchains.same_custom_path(str(self.good), gcc))
+        self.assertFalse(toolchains.same_custom_path(str(self.no_exec), gcc))
 
 
 class DefaultChoice(unittest.TestCase):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures as cf
 import hashlib
 import re
+import shutil
 from pathlib import Path
 
 from . import cmsis
@@ -12,11 +13,62 @@ from .cores import CORES
 from .flags import cpu_flags, filter_project_flags, opt_flags
 from .jobs import POOL, Job
 from .paths import CLANG_RUNTIME_DIR, RUNTIME_DIR, WORK_DIR
-from .procs import quote_cmd, run, sanitize_name
+from .procs import quote_cmd, run, sanitize_name, sanitize_names
 from .toolchains import get as get_toolchain
+from .toolchains import tool_path
 
 _CLANG_RUNTIME_SOURCES = ("cl_libc_min.c", "cl_softfloat_min.c")
-_SOURCE_SUFFIXES = (".c", ".cpp", ".cc", ".s", ".S")
+_CXX_SUFFIXES = (".cpp", ".cc", ".cxx")
+_SOURCE_SUFFIXES = (".c", *_CXX_SUFFIXES, ".s", ".S")
+_HEADER_SUFFIXES = (".h", ".hpp", ".hh", ".inc")
+#: File names typed in the UI are kept as they are up to this length, so #include "name.h" finds them.
+_SRC_NAME_LIMIT = 120
+_CLANG_CXX_NOTE = (
+    "clang w CortexLab nie ma biblioteki C++ (libstdc++, libsupc++): operator new/delete, wirtualne destruktory, "
+    "wyjątki, RTTI i nagłówki biblioteki standardowej C++ nie zadziałają. Kod C++ buduj z GCC."
+)
+_GCC_NO_CXX_NOTE = (
+    "Ten GCC nie ma biblioteki C++ dla arm-none-eabi (libstdc++). W Debianie i Ubuntu doinstaluj pakiet "
+    "libstdc++-arm-none-eabi-newlib albo użyj GCC ze STM32CubeIDE, STM32CubeCLT, Arm GNU Toolchain lub "
+    "przycisku „Pobierz GCC”."
+)
+_UNDEFINED_RE = re.compile(r"undefined reference to [`'\"]([^`'\"\n]+)[`'\"]|undefined symbol: ([^\n]+)")
+
+
+def is_cxx(path) -> bool:
+    return Path(path).suffix in _CXX_SUFFIXES
+
+
+def cxx_flags(flags: list[str]) -> list[str]:
+    """``-fno-exceptions -fno-rtti`` for C++ typed in the UI, unless its flags choose otherwise.
+
+    Firmware for Cortex-M is normally built this way; exceptions and RTTI would add tens of kB of libstdc++.
+    """
+    extra = []
+    if not {"-fexceptions", "-fno-exceptions"} & set(flags):
+        extra.append("-fno-exceptions")
+    if not {"-frtti", "-fno-rtti"} & set(flags):
+        extra.append("-fno-rtti")
+    return extra
+
+
+def cxx_link(tc: dict) -> tuple[str, list[str]]:
+    """GCC driver and extra libraries for linking C++ objects.
+
+    The gcc driver does not link the C++ runtime (vtables of ``__cxxabiv1``, ``operator new``), so the matching
+    ``g++`` is used; without one, ``-lstdc++ -lsupc++`` are added.
+    """
+    if "g++" in Path(tc["path"]).name:
+        return tc["path"], []
+    gxx = tool_path(tc, "g++")
+    if gxx != tc["path"] and (Path(gxx).is_file() or (not Path(gxx).is_absolute() and shutil.which(gxx))):
+        return gxx, []
+    return tc["path"], ["-lstdc++", "-lsupc++"]
+
+
+def undefined_symbols(linker_output: str) -> list[str]:
+    """Symbols the linker could not find (GNU ld and lld), C++ names as the linker demangled them."""
+    return sorted({(a or b).strip() for a, b in _UNDEFINED_RE.findall(linker_output)})
 
 
 def clang_runtime_objs(tc: dict, cfg: dict) -> list[str]:
@@ -122,12 +174,16 @@ def build_bench(
         obj = outdir / f"{i:02d}_{sanitize_name(path.stem)}.o"
         flags = _project_source_flags(tc, cfg, src["flags"]) if src.get("flags") else list(common)
         flags += src.get("defines", [])
+        if is_cxx(path) and not src.get("flags"):  # project sources keep the project's choice
+            flags += cxx_flags(flags)
         if src.get("nolto"):
             flags = [f for f in flags if not f.startswith("-flto")]
         cmd = [tc["path"], *flags, "-c", str(path), "-o", str(obj)]
         code, out, _ = run(cmd, cwd=src.get("cwd"))
         return code, out, str(obj), quote_cmd(cmd), path.name
 
+    cxx = any(is_cxx(src["path"]) for src in all_sources)
+    clang_cxx = cxx and tc["kind"] == "clang"
     objs: list[str] = []
     with cf.ThreadPoolExecutor(max_workers=4) as pool:
         for code, out, obj, cmd, name in pool.map(lambda a: compile_one(*a), enumerate(all_sources)):
@@ -135,6 +191,8 @@ def build_bench(
             if out.strip():
                 log.append(f"[{name}] {out.strip()}")
             if code != 0:
+                if clang_cxx and is_cxx(name) and "file not found" in out:
+                    log.append(_CLANG_CXX_NOTE)
                 return {"ok": False, "stage": "compile", "log": "\n".join(log), "cmds": cmds}
             objs.append(obj)
 
@@ -155,13 +213,20 @@ def build_bench(
         link += ["-nostartfiles", "--specs=nano.specs", "--specs=nosys.specs"]
         if uses_float_printf(user_texts):
             link += ["-u", "_printf_float"]  # newlib-nano bez tego pomija %f/%e/%g
-        cmd = [tc["path"], *link, *objs, *extra_objs, "-lm", "-o", str(elf)]
+        driver, cxx_libs = cxx_link(tc) if cxx else (tc["path"], [])
+        if cxx:  # destructors of global objects refer to __dso_handle, which -nostartfiles leaves out (crtbegin.o)
+            link += ["-Wl,--defsym=__dso_handle=0"]
+        cmd = [driver, *link, *objs, *extra_objs, *cxx_libs, "-lm", "-o", str(elf)]
     code, out, _ = run(cmd)
     cmds.append(quote_cmd(cmd))
     if out.strip():
         log.append("[link] " + out.strip())
     if code != 0:
-        undefined = sorted(set(re.findall(r"undefined (?:reference to|symbol:?) [`'\"]?([A-Za-z_][\w.$]*)", out)))
+        if clang_cxx:
+            log.append(_CLANG_CXX_NOTE)
+        elif cxx and re.search(r"cannot find -l(stdc|supc)\+\+", out):
+            log.append(_GCC_NO_CXX_NOTE)
+        undefined = undefined_symbols(out)
         return {"ok": False, "stage": "link", "log": "\n".join(log), "cmds": cmds, "undefined": undefined}
     return {"ok": True, "elf": str(elf), "log": "\n".join(log), "cmds": cmds}
 
@@ -210,17 +275,24 @@ def fragment_build(job: Job, req: dict) -> dict:
 
     prepared: dict[str, tuple[Path, Path, list[dict]]] = {}
     shared = list((req.get("shared") or {}).items())
+    renamed: dict[str, str] = {}
     for variant in variants:  # write the sources once, before the parallel builds
         vdir = root / sanitize_name(variant["id"])
         src_dir = vdir / "src"
         src_dir.mkdir(parents=True, exist_ok=True)
         sources = []
-        for fname, code in list(variant["files"].items()) + shared:
-            path = src_dir / sanitize_name(fname)
+        files = dict(list(variant["files"].items()) + shared)  # a shared file replaces a variant file of that name
+        names = sanitize_names(files, limit=_SRC_NAME_LIMIT)
+        for fname, code in files.items():
+            path = src_dir / names[fname]
             path.write_text(code, encoding="utf-8")
             if path.suffix in _SOURCE_SUFFIXES:
                 sources.append({"path": str(path)})
+            elif path.suffix in _HEADER_SUFFIXES and path.name != fname:
+                renamed[fname] = path.name
         prepared[variant["id"]] = (vdir, src_dir, sources)
+    for fname, saved in renamed.items():
+        job.add_log(f"UWAGA: plik „{fname}” zapisano jako „{saved}”; #include z pierwotną nazwą go nie znajdzie.")
 
     def one(variant: dict, cfg: dict) -> dict:
         vdir, src_dir, sources = prepared[variant["id"]]

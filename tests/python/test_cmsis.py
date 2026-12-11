@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from cortexlab import cmsis
 
@@ -41,6 +42,17 @@ class LibraryFlags(unittest.TestCase):
         # objects compiled without -g (older cache) are not reused
         self.assertNotEqual(key, cmsis.cache_key(GCC, [f for f in flags if f != "-g"]))
         self.assertNotEqual(key, cmsis.cache_key(GCC, cmsis.lib_flags(GCC, dict(M4_O2, opt="O3"))))
+
+    def test_cache_key_follows_the_library_sources(self):
+        flags = cmsis.lib_flags(GCC, M4_O2)
+        with mock.patch.object(cmsis, "sources_hash", return_value="a"):
+            key_a = cmsis.cache_key(GCC, flags)
+        with mock.patch.object(cmsis, "sources_hash", return_value="b"):
+            key_b = cmsis.cache_key(GCC, flags)
+        self.assertNotEqual(key_a, key_b)
+        if cmsis.available():
+            self.assertRegex(cmsis.sources_hash(), r"^[0-9a-f]{12}$")
+            self.assertEqual(cmsis.sources_hash(), cmsis.sources_hash())
 
     def test_clang_runtime_headers(self):
         tc = {"kind": "clang", "path": "/opt/llvm/bin/clang", "version": "21.1.0"}

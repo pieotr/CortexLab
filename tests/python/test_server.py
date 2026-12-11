@@ -1,9 +1,13 @@
 import http.client
 import json
+import socket
+import tempfile
 import threading
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from cortexlab import server
+from cortexlab import server, settings
 
 
 class Server(unittest.TestCase):
@@ -54,6 +58,76 @@ class Server(unittest.TestCase):
         status, data = self.request("POST", "/api/fs/list", {}, headers)
         self.assertEqual(status, 200)
         self.assertIn("dirs", json.loads(data))
+
+    def raw(self, head: bytes, body: bytes = b"") -> str:
+        """Status line of a hand-written request (the response must come at once, not after a timeout)."""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(head + b"\r\n" + body)
+            return sock.recv(4096).split(b"\r\n")[0].decode()
+
+    def post_head(self, extra: bytes) -> bytes:
+        return b"POST /api/fs/list HTTP/1.1\r\nHost: 127.0.0.1\r\nX-CortexLab: 1\r\n" + extra
+
+    def test_bad_content_length(self):
+        self.assertIn(" 400 ", self.raw(self.post_head(b"Content-Length: -1\r\n"), b"{}"))
+        self.assertIn(" 400 ", self.raw(self.post_head(b"Content-Length: dwa\r\n"), b"{}"))
+        self.assertIn(" 413 ", self.raw(self.post_head(b"Content-Length: 999999999999\r\n"), b"{}"))
+
+    def test_origin_with_invalid_port_is_rejected(self):
+        head = self.post_head(b"Origin: http://localhost:99999\r\nContent-Length: 2\r\n")
+        self.assertIn(" 403 ", self.raw(head, b"{}"))
+
+    def test_body_must_be_an_object(self):
+        status, data = self.request("POST", "/api/fs/list", [], {"X-CortexLab": "1"})
+        self.assertEqual(status, 400)
+        self.assertIn("obiektem JSON", json.loads(data)["error"])
+
+
+class CustomToolchains(unittest.TestCase):
+    """``/api/toolchains/add`` checks the path before saving it; ``/api/toolchains/remove`` forgets one."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.file = Path(self.tmp.name) / "cortexlab_config.json"
+        patcher = mock.patch.object(settings, "CONFIG_FILE", self.file)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        detect = mock.patch.object(server, "detect", return_value=[])
+        detect.start()
+        self.addCleanup(detect.stop)
+
+    def test_path_that_does_not_work_is_not_saved(self):
+        with self.assertRaisesRegex(RuntimeError, "nie ma pliku"):
+            server.add_toolchain({"path": str(Path(self.tmp.name) / "brak")})
+        self.assertFalse(self.file.exists())
+
+    def test_remove(self):
+        broken = str(Path(self.tmp.name) / "stary" / "bin")
+        settings.save({"custom_toolchains": [broken, "/opt/inny"], "default_toolchain": "gcc:x"})
+        result = server.remove_toolchain({"path": broken})
+        self.assertEqual(result["removed"], [broken])
+        self.assertEqual(settings.load()["custom_toolchains"], ["/opt/inny"])
+        self.assertEqual(settings.load()["default_toolchain"], "gcc:x", "the default was not this toolchain")
+        with self.assertRaisesRegex(RuntimeError, "nie ma na liście"):
+            server.remove_toolchain({"path": broken})
+
+    def test_removing_the_default_clears_it(self):
+        gcc = str(Path(self.tmp.name) / "bin" / "arm-none-eabi-gcc")
+        settings.save({"custom_toolchains": [gcc], "default_toolchain": "gcc:abc"})
+        listed = [{"id": "gcc:abc", "kind": "gcc", "path": gcc, "source": "własna ścieżka"}]
+        with mock.patch.object(server, "detect", side_effect=[listed, []]):
+            server.remove_toolchain({"path": gcc})
+        self.assertIsNone(settings.load()["default_toolchain"])
+
+    def test_status_lists_saved_paths(self):
+        settings.save({"custom_toolchains": ["/opt/x"], "default_toolchain": None})
+        self.assertEqual(server.status()["custom_toolchains"], ["/opt/x"])
+
+
+class Drives(unittest.TestCase):
+    def test_all_letters_are_listed(self):
+        self.assertEqual(server.windows_drives(lambda p: p in ("A:/", "C:/", "Z:/")), ["A:/", "C:/", "Z:/"])
 
 
 if __name__ == "__main__":

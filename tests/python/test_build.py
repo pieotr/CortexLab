@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cortexlab import build, toolchains
 from cortexlab.paths import APP_DIR
@@ -96,3 +97,117 @@ class Stubs(unittest.TestCase):
         src = build.make_stubs(["foo.part.0", "ok_name"])
         self.assertNotIn("foo.part", src)
         self.assertIn("ok_name", src)
+
+
+CXX_SOURCE = r"""
+#include "cl_harness.h"
+struct Filter { virtual int step(int x) = 0; virtual ~Filter() {} };
+struct Gain : Filter { int g; Gain(int g) : g(g) {} int step(int x) override { return g * x; } };
+struct Global { int v; Global() : v(7) {} ~Global() { v = 0; } };
+Global global;  /* destructor registered with __cxa_atexit (needs __dso_handle) */
+extern "C" int main(void)
+{
+  Filter *f = new Gain(3);
+  CL_BENCH_BEGIN(0, "cpp");
+  volatile int r = f->step(5) + global.v;
+  CL_BENCH_END(0);
+  delete f;
+  return r;
+}
+"""
+
+
+class Cxx(unittest.TestCase):
+    def test_flags_follow_the_user(self):
+        self.assertEqual(build.cxx_flags(["-O2"]), ["-fno-exceptions", "-fno-rtti"])
+        self.assertEqual(build.cxx_flags(["-O2", "-fexceptions", "-frtti"]), [])
+        self.assertEqual(build.cxx_flags(["-fno-rtti"]), ["-fno-exceptions"])
+
+    def test_link_driver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gcc = Path(tmp) / "arm-none-eabi-gcc"
+            gcc.write_text("")
+            tc = {"kind": "gcc", "path": str(gcc)}
+            self.assertEqual(build.cxx_link(tc), (str(gcc), ["-lstdc++", "-lsupc++"]))
+            (Path(tmp) / "arm-none-eabi-g++").write_text("")
+            self.assertEqual(build.cxx_link(tc), (str(Path(tmp) / "arm-none-eabi-g++"), []))
+        self.assertEqual(build.cxx_link({"kind": "gcc", "path": "/x/arm-none-eabi-g++"}), ("/x/arm-none-eabi-g++", []))
+
+    def test_undefined_symbols_keep_whole_cxx_names(self):
+        out = (
+            "ld: f.o:(.rodata._ZTI6Filter+0x0): undefined reference to `vtable for __cxxabiv1::__class_type_info'\n"
+            "ld: f.o: in function `main': f.cpp:9: undefined reference to `operator new(unsigned int)'\n"
+            "ld: undefined reference to `HAL_Delay'\n"
+            "ld.lld: error: undefined symbol: huart2\n>>> referenced by main.c\n"
+        )
+        self.assertEqual(
+            build.undefined_symbols(out),
+            ["HAL_Delay", "huart2", "operator new(unsigned int)", "vtable for __cxxabiv1::__class_type_info"],
+        )
+        self.assertNotIn("operator", build.make_stubs(build.undefined_symbols(out)))
+
+    def build_cxx(self, tc: dict) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "filtr.cpp"
+            src.write_text(CXX_SOURCE)
+            cfg = {"id": "cpp", "core": "m4", "opt": "O2", "fpu": "hard"}
+            return build.build_bench(tc, cfg, [{"path": str(src)}], Path(tmp) / "out")
+
+    @unittest.skipUnless(any(t["kind"] == "gcc" for t in AVAILABLE), "no GCC installed")
+    def test_classes_with_virtual_functions_and_new_link_with_gcc(self):
+        tc = next(t for t in AVAILABLE if t["kind"] == "gcc")
+        _, out, _ = build.run([tc["path"], "-print-prog-name=cc1plus"])
+        if not Path(out.strip()).is_absolute():
+            self.skipTest("this GCC has no C++ compiler")
+        res = self.build_cxx(tc)
+        # either it links, or the log says which package is missing (never just "undefined vtable for …")
+        if not res["ok"]:
+            self.assertIn("libstdc++-arm-none-eabi-newlib", res["log"])
+            return
+        self.assertIn("-fno-exceptions", next(c for c in res["cmds"] if "filtr.cpp" in c))
+        self.assertIn("-Wl,--defsym=__dso_handle=0", res["cmds"][-1])
+
+    @unittest.skipUnless(any(t["kind"] == "clang" and not t["problem"] for t in AVAILABLE), "no clang with lld")
+    def test_clang_explains_the_missing_cxx_runtime(self):
+        res = self.build_cxx(next(t for t in AVAILABLE if t["kind"] == "clang" and not t["problem"]))
+        self.assertFalse(res["ok"])
+        self.assertIn("Kod C++ buduj z GCC", res["log"])
+
+
+class SourceNames(unittest.TestCase):
+    """File names typed in the UI: long names keep the extension, two names for one file are an error."""
+
+    def fragment(self, files: dict) -> tuple[list, list, Path]:
+        seen, logs = [], []
+
+        def fake_build(tc, cfg, sources, out_dir, include_dirs=()):
+            seen.append(sources)
+            return {"ok": False, "stage": "compile", "log": ""}
+
+        job = mock.Mock(id="names", done=0)
+        job.add_log.side_effect = logs.append
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with (
+            mock.patch.object(build, "get_toolchain", return_value={"kind": "gcc", "banner": "gcc", "source": "x"}),
+            mock.patch.object(build, "build_bench", side_effect=fake_build),
+            mock.patch.object(build, "WORK_DIR", Path(tmp.name)),
+        ):
+            build.fragment_build(job, {"variants": [{"id": "A", "files": files}], "configs": [{"id": "c"}]})
+        return seen[0], logs, Path(tmp.name) / "jobs" / "names" / "A" / "src"
+
+    def test_long_names_are_compiled_and_included(self):
+        long_c = "filtr_fir_q15_dolnoprzepustowy_zoptymalizowany_dla_cortex_m4.c"
+        long_h = long_c[:-2] + ".h"
+        sources, logs, src_dir = self.fragment({"main.c": "", long_c: "", long_h: ""})
+        self.assertEqual(sorted(Path(s["path"]).name for s in sources), sorted(["main.c", long_c]))
+        self.assertTrue((src_dir / long_h).exists())
+        self.assertFalse([line for line in logs if "#include" in line], "nothing was renamed")
+
+    def test_renamed_header_is_reported(self):
+        _, logs, _ = self.fragment({"main.c": "", "filtr łódź.h": ""})
+        self.assertTrue(any("filtr łódź.h" in line and "#include" in line for line in logs), logs)
+
+    def test_names_for_the_same_file_are_an_error(self):
+        with self.assertRaisesRegex(RuntimeError, "tego samego pliku"):
+            self.fragment({"a b.c": "", "a_b.c": ""})

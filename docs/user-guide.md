@@ -12,8 +12,9 @@ w przeglądarce** (emulator, modele czasowe, widoki). Ten dokument opisuje prac�
 | dowolny | `python -m cortexlab [--port 8765] [--no-browser]` |
 
 Helper nasłuchuje wyłącznie na `127.0.0.1`. Jeśli port 8765 jest zajęty, wybiera następny wolny. Pliki tymczasowe
-(obiekty, ELF-y, pamięć podręczna CMSIS-DSP) trafiają do katalogu systemowego `…/cortexlab`; inną lokalizację ustawia
-zmienna środowiskowa `CORTEXLAB_WORK`.
+(obiekty, ELF-y, pamięć podręczna CMSIS-DSP) trafiają do prywatnego folderu użytkownika w katalogu tymczasowym
+systemu (`…/cortexlab-<uid>` z prawami 0700 na Linuksie i macOS, `%TEMP%\cortexlab` na Windows); inną lokalizację
+ustawia zmienna środowiskowa `CORTEXLAB_WORK`. Stare zadania są usuwane po godzinie.
 
 ### Kompilator
 
@@ -41,7 +42,8 @@ pokazują wtedy kompilator z opisem braku i nie wybierają go domyślnie:
 W zakładce **Ustawienia**:
 
 - **Wskaż GCC**: ścieżka do pliku `arm-none-eabi-gcc` albo do folderu `bin` (przycisk „Przeglądaj…” otwiera
-  przeglądarkę folderów).
+  przeglądarkę folderów). Ścieżka jest sprawdzana przed zapisaniem (czy jest tam działający GCC). Dodane ręcznie
+  ścieżki są na liście „Dodane ręcznie”, skąd można je usunąć, także gdy kompilator już nie działa.
 - **Pobierz GCC**: po kliknięciu i potwierdzeniu pobiera xPack GNU Arm Embedded GCC (ok. 150–300 MB), sprawdza sumę
   SHA-256, rozpakowuje do `toolchains/` i ustawia jako domyślny. Gdy GitHub jest niedostępny, próbuje oficjalnych
   paczek Arm. Pobieranie można przerwać.
@@ -91,7 +93,11 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
   `Release/` i `build/`) albo przeciągnięcie plików na edytor. Przy kilku wariantach wybierasz, czy pliki trafiają do
   wszystkich (wspólne nagłówki i dane), czy tylko do aktywnego (inna wersja algorytmu). Plik o tej samej nazwie
   i innym kodzie jest zastępowany po potwierdzeniu. Gdy mierzonej funkcji nie ma w kodzie, aplikacja wybiera pierwszą
-  funkcję z importowanych plików i zgaduje jej argumenty.
+  funkcję z importowanych plików i zgaduje jej argumenty. Pliki o nazwach plików generowanych (`testy.c`, `cl_main.c`,
+  `cl_user.h`, `cl_harness.h`, `cl_startup.c`) są dodawane jako `user_…`, z poprawionymi `#include`. Wklejony cały
+  program z własnym `main()` też działa: jego `main` jest kompilowany pod inną nazwą, a mierzy harness. Kod C++
+  (`.cpp`) jest linkowany przez `g++` (domyślnie `-fno-exceptions -fno-rtti`); mierzona funkcja dostaje `extern "C"`.
+  clang nie ma biblioteki C++, więc dla `.cpp` potrzebny jest GCC.
 - **Warianty**: „+ wariant” kopiuje kod do zmian. Każdy wariant można przypiąć do własnego rdzenia (np. A na M4F,
   B na M0); bez przypięcia wariant jest budowany dla wszystkich zaznaczonych rdzeni.
 - **Rdzenie i konfiguracje**: zaznacz rdzenie i konfiguracje kompilatora albo wybierz preset (Standard, Szybkie,
@@ -115,6 +121,15 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
 
 - **Funkcja**: lista funkcji z kodu w edytorze (bez `static` i bez `main`). Odświeża się przy każdym otwarciu listy
   i chwilę po zmianie kodu, bez kompilacji. Pod listą widać sygnaturę wybranej funkcji.
+  Lista pomija funkcje, których nie da się zmierzyć: z gałęzi `#if 0` i z nagłówka, którego nie dołącza dokładnie
+  jeden plik `.c`.
+  Zmiana nazwy funkcji w kodzie nie kasuje ustawień. CortexLab śledzi nazwy funkcji w każdym wariancie osobno:
+  gdy starej nazwy nie ma już w żadnym wariancie, nowa przechodzi sama na `testy.c`, harness pisany ręcznie
+  i ustawienia pomiaru. Gdy nazwa zmieniła się tylko w części wariantów, panel pokazuje, który wariant się nie
+  skompiluje, i ma przycisk „Zmień … w wariancie B”. Wybranie nowej nazwy z listy też zachowuje ustawienia.
+  Przed kompilacją CortexLab sprawdza, czy `testy.c`, harness i mierzona funkcja pasują do każdego wariantu,
+  i proponuje poprawkę, zanim buildy się nie udadzą. Okno logu buildu (`pełny log`) też ma przycisk poprawki
+  wywołań w `testy.c`.
 - **Rozmiar danych N**: długość buforów i wartość parametrów rozmiaru (`n`, `len`, `count`, `blockSize`…); parametry
   liczby współczynników (`taps`, `numTaps`, `h_len`…) dostają 32, a bufor wejściowy filtra `n + taps - 1`.
 - **Zestawy danych** (domyślnie 3): funkcja jest wywoływana z kilkoma zestawami danych. Zestaw 1 to Twoje ustawienia
@@ -164,6 +179,10 @@ TEST(sumowanie) {
 Dostępne makra: `EXPECT_EQ`, `EXPECT_NE`, `EXPECT_TRUE`, `EXPECT_FALSE`, `EXPECT_NEAR`, `EXPECT_NEAR_D`,
 `EXPECT_ARRAY_NEAR`, `EXPECT_ARRAY_EQ`. `SIM_EXTERNAL_WRITE("zmienna", wartość)` zapisuje zmienną globalną „z zewnątrz”
 (jak ISR, DMA albo debugger), czego kompilator nie widzi; pozwala wykryć pułapkę `-flto` opisaną w lekcjach.
+
+Tabela testów powstaje w `testy.c` (test wyłączony przez `#if 0` jest pomijany), więc harness pisany ręcznie, który
+wywołuje `cl_run_tests(cl_test_list, cl_test_count)`, widzi też testy dopisane później. `<math.h>` i `<string.h>` są
+dołączane do `testy.c` tylko wtedy, gdy testy ich używają.
 
 Ten sam harness (`runtime/cl_harness.h`) skompilowany bez `CL_SIM` działa na płytce: benchmark mierzy czas licznikiem
 `DWT->CYCCNT` (M3, M4, M7, M33, M55), a liczba nieudanych testów trafia do `cl_tests_failed`.

@@ -1,4 +1,9 @@
+import os
+import sys
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from cortexlab import procs
@@ -13,6 +18,22 @@ class SplitCmd(unittest.TestCase):
         self.assertEqual(
             procs.split_cmd(line), [r"C:\ST\bin\arm-none-eabi-gcc.exe", r"-IC:\proj\Core\Inc", "-c", "main.c"]
         )
+
+    def test_windows_backslashes_before_a_quote(self):
+        # Microsoft C runtime: 2n backslashes + quote -> n backslashes and the quote ends the quoted part,
+        # 2n+1 backslashes + quote -> n backslashes and a literal quote
+        win = lambda line: procs.split_cmd(line, windows=True)  # noqa: E731
+        self.assertEqual(win(r'-I"C:\Program Files\x\\" -c'), [r"-IC:\Program Files\x" + "\\", "-c"])
+        self.assertEqual(win(r"-DS=\"txt\""), ['-DS="txt"'])
+        self.assertEqual(win(r"a\\\"b"), ['a\\"b'])
+        self.assertEqual(win(r"C:\a\\b c"), [r"C:\a\\b", "c"])  # backslashes not before a quote stay as they are
+        self.assertEqual(win('gcc "" x'), ["gcc", "", "x"])
+
+    def test_strict_reports_an_unclosed_quote(self):
+        for windows in (False, True):
+            with self.assertRaises(ValueError):
+                procs.split_cmd('-DX="a', windows=windows, strict=True)
+            self.assertTrue(procs.split_cmd('-DX="a', windows=windows))
 
 
 class SanitizeName(unittest.TestCase):
@@ -29,6 +50,19 @@ class SanitizeName(unittest.TestCase):
         self.assertNotEqual(procs.sanitize_name(a), procs.sanitize_name(b))
         self.assertLessEqual(len(procs.sanitize_name(a)), 60)
 
+    def test_long_names_keep_their_extension(self):
+        for ext in (".c", ".h", ".cpp"):
+            name = "filtr_fir_q15_dolnoprzepustowy_zoptymalizowany_dla_cortex_m4" + ext
+            safe = procs.sanitize_name(name)
+            self.assertTrue(safe.endswith(ext), safe)
+            self.assertLessEqual(len(safe), 60)
+        self.assertEqual(procs.sanitize_name("a" * 100 + ".c", limit=120), "a" * 100 + ".c")
+
+    def test_names_that_meet_in_one_file_are_an_error(self):
+        self.assertEqual(procs.sanitize_names(["a b.c", "x.h"]), {"a b.c": "a_b.c", "x.h": "x.h"})
+        with self.assertRaisesRegex(RuntimeError, "tego samego pliku"):
+            procs.sanitize_names(["a b.c", "a_b.c"])
+
 
 class Run(unittest.TestCase):
     def test_missing_program(self):
@@ -36,10 +70,72 @@ class Run(unittest.TestCase):
         self.assertEqual(code, 127)
         self.assertIn("Nie znaleziono", out)
 
+    def test_missing_working_folder_is_not_reported_as_a_missing_program(self):
+        code, out, _ = procs.run([sys.executable, "--version"], cwd="/definitely/not/a/folder")
+        self.assertEqual(code, 127)
+        self.assertIn("Folder roboczy", out)
+        self.assertNotIn("Nie znaleziono programu", out)
+
+    @unittest.skipIf(sys.platform == "win32", "execute permission is a POSIX notion")
+    def test_files_that_cannot_run_do_not_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = Path(tmp) / "no-exec-bit"
+            plain.write_text("#!/bin/sh\necho hi\n")
+            plain.chmod(0o644)
+            code, out, _ = procs.run([str(plain)])
+            self.assertEqual(code, 126)
+            self.assertIn("brak prawa do wykonania", out)
+            garbage = Path(tmp) / "not-a-program"
+            garbage.write_bytes(b"\x00\x01 no magic number any loader knows")
+            garbage.chmod(0o755)
+            code, out, _ = procs.run([str(garbage)])
+            self.assertEqual(code, 126)
+            self.assertIn("nie jest program dla tego systemu", out)
+
     def test_timeout(self):
-        with mock.patch("subprocess.run", side_effect=procs.subprocess.TimeoutExpired("x", 1)):
-            code, _, _ = procs.run(["x"], timeout=1)
+        t0 = time.time()
+        code, out, secs = procs.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
         self.assertEqual(code, 124)
+        self.assertIn("Przekroczono czas", out)
+        self.assertEqual(secs, 0.5)
+        self.assertLess(time.time() - t0, 10)
+
+    @unittest.skipIf(sys.platform == "win32", "uses a shell script")
+    def test_timeout_kills_the_children_too(self):
+        # like the gcc driver waiting for cc1/lto1: killing only the driver would leave the child running
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            script = Path(tmp) / "driver.sh"
+            script.write_text(f'#!/bin/sh\nsleep 30 &\necho $! > "{pid_file}"\nwait\n')
+            script.chmod(0o755)
+            code, _, _ = procs.run([str(script)], timeout=1)
+            self.assertEqual(code, 124)
+            child = int(pid_file.read_text())
+        deadline = time.time() + 5
+        while time.time() < deadline and _alive(child):
+            time.sleep(0.05)
+        self.assertFalse(_alive(child), "the child of the timed-out process is still running")
+
+    def test_windows_kills_the_process_tree(self):
+        proc = mock.Mock(pid=4321)
+        with mock.patch.object(procs, "IS_WIN", True), mock.patch.object(procs.subprocess, "run") as run:
+            procs._kill_tree(proc)
+        self.assertEqual(run.call_args[0][0], ["taskkill", "/T", "/F", "/PID", "4321"])
+        proc.kill.assert_called_once()
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    stat = Path(f"/proc/{pid}/stat")
+    try:
+        return stat.read_text().split(")")[-1].split()[0] != "Z"  # a zombie is not running any more
+    except OSError:
+        return True
 
 
 if __name__ == "__main__":

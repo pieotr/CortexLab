@@ -45,10 +45,18 @@
     ulp: 'odległość w krokach float między liczbami, osobno dla każdego elementu (przy wartościach bliskich zera rośnie)',
   };
 
-  /** Odległość w ULP: kroki float32 między bitami, dla f64 względem odstępu przy większej wartości. */
+  /** Te same bity: dla float -0 i +0 to różne wartości (NaN z NaN jest zgodny), dla liczb całkowitych zwykła równość. */
+  const sameVal = (a, b, type) =>
+    isF(type)
+      ? Object.is(a, b) || (Number.isNaN(a) && Number.isNaN(b))
+      : a === b || (Number.isNaN(a) && Number.isNaN(b));
+
+  /** Odległość w ULP: kroki float32 między bitami, dla f64 względem odstępu przy większej wartości. Nieskończoność
+   *  wobec liczby skończonej (przepełnienie, np. +Inf zamiast FLT_MAX) jest nieskończenie daleko. */
   function ulpDist(a, b, type) {
     if (Number.isNaN(a) || Number.isNaN(b)) return Number.isNaN(a) && Number.isNaN(b) ? 0 : Infinity;
     if (a === b) return 0;
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
     if (type === 'f32') {
       const t = CL.Thumb.f32bits;
       const ia = t(a) | 0,
@@ -57,10 +65,7 @@
         ob = ib < 0 ? -2147483648 - ib : ib;
       return Math.abs(oa - ob);
     }
-    if (type === 'f64') {
-      if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
-      return Math.abs(a - b) / R.ulpAt64(Math.max(Math.abs(a), Math.abs(b))) || 0;
-    }
+    if (type === 'f64') return Math.abs(a - b) / R.ulpAt64(Math.max(Math.abs(a), Math.abs(b))) || 0;
     return Math.abs(a - b);
   }
 
@@ -83,7 +88,7 @@
       const a = o.values[i],
         b = r.values[i];
       if (Number.isFinite(b) && Math.abs(b) > refMax) refMax = Math.abs(b);
-      if (a === b || (Number.isNaN(a) && Number.isNaN(b))) continue;
+      if (sameVal(a, b, o.type)) continue; // -0 i +0 to nie „identyczne bit w bit”
       diff++;
       if (first < 0) first = i;
       if (Number.isNaN(a) !== Number.isNaN(b)) nanMis++;
@@ -248,6 +253,43 @@
     return { ref: ref.key, rows, cells, variants, count, empty: !rows.length, checks: extraChecks(builds, specs) };
   }
 
+  /** Oczekiwana wartość w zakresie typu wyjścia, jak przypisanie w C: -1 dla u32 to 0xFFFFFFFF, 300 dla u8 to 44. */
+  function toType(v, type) {
+    if (!Number.isInteger(v)) return v;
+    switch (type) {
+      case 'u8':
+        return v & 0xff;
+      case 'i8':
+        return (v << 24) >> 24;
+      case 'u16':
+        return v & 0xffff;
+      case 'i16':
+        return (v << 16) >> 16;
+      case 'u32':
+        return v >>> 0;
+      case 'i32':
+        return v | 0;
+      default:
+        return v === 0 ? 0 : v; // -0 z „-0” w polu liczby całkowitej to 0
+    }
+  }
+  /**
+   * Bufor n enumów wysłany jako bajty: elementy po 1, 2 albo 4 bajty (GCC arm-none-eabi: -fshort-enums, clang: int),
+   * złożone little-endian w liczby ze znakiem. null, gdy liczba bajtów nie pasuje do n elementów.
+   */
+  function widenEnum(o, n) {
+    if (o.type !== 'u8' || !(n >= 1)) return o;
+    const w = o.values.length / n;
+    if (![1, 2, 4].includes(w)) return null;
+    const vals = [];
+    for (let i = 0; i < n; i++) {
+      let x = 0;
+      for (let j = w - 1; j >= 0; j--) x = x * 256 + (o.values[i * w + j] & 0xff);
+      vals.push(toType(x, w === 1 ? 'i8' : w === 2 ? 'i16' : 'i32'));
+    }
+    return Object.assign({}, o, { type: w === 1 ? 'i8' : w === 2 ? 'i16' : 'i32', values: vals });
+  }
+
   /**
    * Sprawdzenia w obrębie jednego buildu: oczekiwane wartości (zestaw 1) i zgodność z funkcją referencyjną w C
    * (te same dane, każdy zestaw). rows: [{kind: 'expect'|'refc', base, set, label}], cells: key → Map(wiersz → wynik).
@@ -278,13 +320,24 @@
       for (const [base, s] of specs || []) {
         if (!s.expect) continue;
         const i = rowOf('expect', base, 0);
-        const o = outs.find((x) => x.name === base);
+        let o = outs.find((x) => x.name === base);
         if (!o) {
           row.set(i, { cls: 'shape', why: 'build nie wysłał tego wyjścia' });
           continue;
         }
-        const vals =
-          s.expect.length === 1 && o.values.length > 1 ? new Array(o.values.length).fill(s.expect[0]) : s.expect;
+        // bufor enumów przychodzi jako bajty (rozmiar enuma zna tylko kompilator), oczekiwane wartości są na element
+        if (s.enumElems) {
+          o = s.enumElems > 0 ? widenEnum(o, s.enumElems) : null;
+          if (!o) {
+            row.set(i, {
+              cls: 'skip',
+              why: 'nie da się ustalić rozmiaru elementu enuma (zależy od kompilatora), więc oczekiwana wartość nie jest sprawdzana',
+            });
+            continue;
+          }
+        }
+        const exp = s.expect.map((v) => toType(v, o.type));
+        const vals = exp.length === 1 && o.values.length > 1 ? new Array(o.values.length).fill(exp[0]) : exp;
         row.set(i, classify({ o, r: { name: base, type: o.type, values: vals } }, s.tol));
       }
       for (const o of outs) {
@@ -317,6 +370,8 @@
     classify,
     consistency,
     extraChecks,
+    toType,
+    widenEnum,
   });
   if (!CL.Views || !CL.ViewsHelpers) return; // testy: tylko porównanie
 
@@ -336,13 +391,35 @@
   /** Tolerancje i oczekiwane wartości wyjść z bieżącej konfiguracji „Co mierzymy”. */
   function specs() {
     let consts = {};
+    const v = S.variants[0];
     try {
-      const v = S.variants[0];
       if (v) consts = H.constsOf(H.typeEnv(v.files));
     } catch (e) {
       /* bez stałych */
     }
-    return H.outputSpecs(S.bench, consts);
+    const sp = H.outputSpecs(S.bench, consts);
+    if ([...sp.values()].some((s) => s.bytes && s.expect)) enumSizes(sp, v);
+    return sp;
+  }
+  /** Bufory enumów z oczekiwaną wartością: liczba elementów w zestawie 1 (enumElems), żeby bajty złożyć w elementy. */
+  function enumSizes(sp, v) {
+    try {
+      const rs = H.resolveSpec(S.bench, v ? v.files : [], S.tests, '');
+      const consts = rs._consts || {};
+      for (const call of rs.calls || [])
+        for (const o of H.observed(call)) {
+          const s = sp.get(o.name),
+            a = o.arg >= 0 ? call.args[o.arg] : null;
+          if (!s || !s.bytes || !s.expect || !a || a.kind !== 'buf' || a._rec) continue;
+          if (!((a._consts && a._consts.length) || /^enum\b/.test(String(a._ctype || '').trim()))) continue;
+          const sc0 = {};
+          for (const x of call.args) if (x.kind === 'val') sc0[x.name] = H.scalarVal(x, 0, rs.N, consts, 0, '').n;
+          const n = H.evalLen(a.len, sc0, rs.N, consts) * (a._innerN || 1);
+          s.enumElems = n >= 1 ? n : -1; // -1: enum o nieznanej liczbie elementów (sprawdzenie pominięte)
+        }
+    } catch (e) {
+      /* bez rozmiarów: bajty porównywane jak dotąd */
+    }
   }
   /** Spójność wyjść bieżących wyników względem S.ref (null bez wyników). */
   function summary() {
@@ -378,6 +455,8 @@
     if (!lv) return { level: 0 };
     return {
       level: lv,
+      title:
+        what.kind === 'expect' ? 'Wynik różni się od oczekiwanej wartości' : 'Wynik różni się od funkcji referencyjnej',
       text:
         what.kind === 'expect'
           ? `${what.func} → ${what.label}: wynik różni się od oczekiwanej wartości`
@@ -391,6 +470,7 @@
     if (c.empty)
       return {
         text: 'Program nie zwraca żadnych wyjść do porównania',
+        title: 'Brak wyjść do porównania',
         level: 1,
         short: 'brak',
         note: 'nic nie jest obserwowane',
@@ -405,7 +485,7 @@
         short: `${err.length}/${n}`,
         note: 'buildów z innym wynikiem',
       };
-    if (xb.level === 2) return { text: xb.text, level: 2, short: 'błąd', note: xb.note };
+    if (xb.level === 2) return { text: xb.text, title: xb.title, level: 2, short: 'błąd', note: xb.note };
     if (warn.length)
       return {
         text: `${warn.length} z ${n} buildów: float różni się bardziej, niż pozwala tolerancja`,
@@ -413,10 +493,18 @@
         short: `${warn.length}/${n}`,
         note: 'float poza tolerancją',
       };
-    if (xb.level === 1) return { text: xb.text, level: 1, short: 'sprawdź', note: xb.note };
+    if (xb.level === 1) return { text: xb.text, title: xb.title, level: 1, short: 'sprawdź', note: xb.note };
+    // jeden build: nie ma drugiego, z którym można porównać wyjścia
+    if (n <= 1)
+      return {
+        text: 'Jeden build: wyjść nie ma z czym porównać (dodaj konfigurację albo wariant)',
+        level: 0,
+        short: '1 build',
+        note: 'nie ma z czym porównać',
+      };
     if (!c.count.round)
       return {
-        text: `Wszystkie ${n} buildy dają identyczne wyjścia, bit w bit`,
+        text: `Wyjścia identyczne we wszystkich ${n} buildach, bit w bit`,
         level: 0,
         short: 'identyczne',
         note: 'bit w bit',
@@ -704,15 +792,14 @@
       if (tol.kind === 'ulp') return ulpDist(b[i], a[i], type);
       return Number.isNaN(d) ? Infinity : d;
     };
-    const over = (e) => (tol.kind === 'exact' ? e > 0 : !(e <= tol.value));
+    const over = (i, e) => (tol.kind === 'exact' ? !sameVal(a[i], b[i], type) : !(e <= tol.value));
     if (n === 1) {
       const d = b[0] - a[0];
       return `<div class="kpis sm"><div class="kpi"><span>Referencja · ${esc(ref.label)}</span><b>${esc(show(a[0]))}</b></div>${isRef ? '' : `<div class="kpi"><span>${esc(m.label)}</span><b>${esc(show(b[0]))}</b></div><div class="kpi"><span>Różnica</span><b>${d === 0 ? '0' : Number.isFinite(d) ? esc(fl ? d.toExponential(3) : U.fmt(d)) : '—'}</b><small>${esc(MEASURE[tol.kind])} = ${esc(num(errOf(0)))} · kryterium ${esc(tolText(tol))}</small></div>`}</div><p class="note">Wynik skalarny to jeden element${tol.kind === 'rel' ? '; błąd względny = |Δ| / |referencja|' : ''}.</p>`;
     }
     const vi = CL.ViewsHelpers.vIndex ? CL.ViewsHelpers.vIndex(m.v.id) : 0;
     const diffIdx = [];
-    for (let i = 0; i < n && diffIdx.length < 2000; i++)
-      if (a[i] !== b[i] && !(Number.isNaN(a[i]) && Number.isNaN(b[i]))) diffIdx.push(i);
+    for (let i = 0; i < n && diffIdx.length < 2000; i++) if (!sameVal(a[i], b[i], type)) diffIdx.push(i);
     const lim = 200;
     const rows = [];
     // różne elementy od największego błędu (w mierze kryterium): od razu widać, co decyduje o werdykcie
@@ -729,7 +816,7 @@
       const d = b[i] - a[i];
       const e = errOf(i);
       rows.push(
-        `<tr${!isRef && a[i] !== b[i] ? ` class="diffrow${over(e) ? ' over' : ''}"` : ''}><td class="n">${i}</td><td class="n">${esc(show(a[i]))}</td>${isRef ? '' : `<td class="n">${esc(show(b[i]))}</td><td class="n">${a[i] === b[i] || !Number.isFinite(d) ? (a[i] === b[i] ? '0' : '—') : esc(fl ? d.toExponential(2) : U.fmt(d))}</td><td class="n">${esc(num(e))}</td>`}</tr>`,
+        `<tr${!isRef && !sameVal(a[i], b[i], type) ? ` class="diffrow${over(i, e) ? ' over' : ''}"` : ''}><td class="n">${i}</td><td class="n">${esc(show(a[i]))}</td>${isRef ? '' : `<td class="n">${esc(show(b[i]))}</td><td class="n">${a[i] === b[i] || !Number.isFinite(d) ? (a[i] === b[i] ? '0' : '—') : esc(fl ? d.toExponential(2) : U.fmt(d))}</td><td class="n">${esc(num(e))}</td>`}</tr>`,
       );
     }
     return `<div class="grid2"><div><h3>Wartości</h3><div class="fig sm" id="oChart"></div>${
@@ -741,7 +828,7 @@
           ])
     }</div>
       ${isRef ? '' : `<div><h3>Różnica: build − referencja</h3><div class="fig sm" id="oDelta"></div></div>`}</div>
-      <h3 class="mt">${isRef ? `Pierwsze ${Math.min(n, lim)} z ${U.fmt(n)} elementów` : diffIdx.length ? `${diffIdx.length >= 2000 ? 'Ponad 2000' : U.fmt(diffIdx.length)} z ${U.fmt(n)} elementów różnych, od największego błędu${diffIdx.length > lim ? ` (pokazuję ${lim})` : ''}` : `Wszystkie ${U.fmt(n)} elementów identyczne (pierwsze ${Math.min(n, lim)})`}</h3>
+      <h3 class="mt">${isRef ? `Pierwsze ${Math.min(n, lim)} z ${U.fmt(n)} elementów` : diffIdx.length ? `${diffIdx.length >= 2000 ? 'Ponad 2000' : U.fmt(diffIdx.length)} z ${U.fmt(n)} elementów różnych, od największego błędu${diffIdx.length > lim ? ` (pokazuję ${lim})` : ''}` : `Wszystkie elementy identyczne (${U.pl(n, 'element', 'elementy', 'elementów')}${n > lim ? `, pokazuję pierwsze ${lim}` : ''})`}</h3>
       <div class="scroll tall"><table class="tbl"><thead><tr><th class="n" data-tip="Numer elementu wyjścia: 0 = pierwszy element bufora, wynik skalarny ma tylko element 0. To nie jest numer pomiaru ani zestawu danych.">element</th><th class="n">referencja</th>${isRef ? '' : `<th class="n">ten build</th><th class="n">Δ</th><th class="n" data-tip="${esc('Błąd elementu w tej samej mierze co próg kryterium: ' + TOL_HELP[tol.kind])}">błąd: ${esc(MEASURE[tol.kind])}</th>`}</tr></thead><tbody>${rows.join('')}</tbody></table></div>
       ${!isRef ? `<p class="note">Kryterium tego wyjścia: <b>${esc(tolText(tol))}</b>. Kolumna „błąd” liczy dokładnie tę miarę dla każdego elementu, więc pierwszy wiersz decyduje o werdykcie (wiersze ponad progiem są wyróżnione).${tol.kind === 'rel' ? ' Względna tolerancja odnosi się do największej wartości wyjścia, więc elementy bliskie zera nie dają sztucznie wielkich błędów.' : ''}</p>` : ''}`;
   }

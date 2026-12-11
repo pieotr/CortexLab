@@ -50,7 +50,8 @@
       ok: !!(run && !b.error),
       cyc: bench ? bench.cycles : null,
       ins: bench ? bench.ins : null,
-      stall: bench ? bench.stall + bench.branch : null,
+      // przestoje jak w Analizie (I.bottlenecks): suma przyczyn, razem z wejściem i wyjściem z przerwań
+      stall: bench ? stallOf(bench) : null,
       flash: b.size ? b.size.flash : null,
       ram: b.size ? b.size.ram : null,
       tPass: t.filter((x) => x.pass).length,
@@ -58,18 +59,24 @@
       label: `${v.id} · ${c.label}`,
     };
   }
+  /** Cykle przestojów pomiaru: suma przyczyn (bez nich: przestoje + kary za skoki). */
+  function stallOf(bench) {
+    const rs = bench.reasons ? Object.values(bench.reasons).filter((v) => v > 0) : null;
+    return rs ? rs.reduce((a, v) => a + v, 0) : bench.stall + bench.branch;
+  }
+  /** Buildy z pomiarem benchmarku. Okno z 0 cykli (kompilator usunął mierzony kod) to pusty pomiar: poza rankingiem
+   *  i ilorazami, Przegląd ostrzega o nim osobno. */
   function keysOk() {
     return S.results
       ? S.results.order.filter((k) => {
           const m = M(k);
-          return m && m.ok && m.cyc != null;
+          return m && m.ok && m.cyc > 0;
         })
       : [];
   }
+  /** Benchmarki do wyboru ze wszystkich wykonanych buildów (lista nie znika po wyborze, którego nie mają). */
   function benchNames() {
-    const k = keysOk()[0];
-    const m = k && M(k);
-    return m ? m.run.benches.map((b) => b.name) : [];
+    return CL.Insights ? CL.Insights.benchNames() : [];
   }
   function noResults(el, what) {
     el.innerHTML = `<div class="band"><div class="emptybig"><h2>${esc(what)}</h2><p>Najpierw uruchom porównanie w zakładce <button class="lnk" data-go="kod">Kod</button> (Ctrl+Enter).</p></div></div>`;
@@ -255,7 +262,9 @@
     U.$('#addVar', el).onclick = () => {
       const src = S.variants[S.av];
       const id = nextVarId();
-      S.variants.push({ id, name: 'Kopia ' + src.id, files: JSON.parse(JSON.stringify(src.files)) });
+      const copy = { id, name: 'Kopia ' + src.id, files: JSON.parse(JSON.stringify(src.files)) };
+      if (src.core) copy.core = src.core;
+      S.variants.push(copy);
       S.av = S.variants.length - 1;
       save();
       A.render();
@@ -296,6 +305,10 @@
       if (!n) return;
       if (!/^[\w.-]+\.(c|h)$/.test(n)) {
         U.toast('Nazwa musi kończyć się na .c albo .h', 'err');
+        return;
+      }
+      if (H.RESERVED_RE.test(n)) {
+        U.toast(`${n} to nazwa pliku, który CortexLab generuje sam: wybierz inną`, 'err');
         return;
       }
       S.variants.forEach((v) => {
@@ -437,8 +450,188 @@
   const openFields = new Set();
   let cfgT = null;
 
+  // ------------------------------------------------------------ zmiany nazw funkcji (wszystkie warianty)
+  // Każdy wariant jest śledzony osobno (H.trackFuncs), niezależnie od panelu i od tego, co wybrano z listy. Nazwa
+  // zmieniona we wszystkich wariantach, które ją miały, przechodzi na testy.c, harness ręczny i ustawienia pomiaru.
+  // Zmieniona tylko w części wariantów czeka: panel i kompilacja proponują dokończenie (H.crossCheck).
+  const trk = new WeakMap(); // wariant → stan śledzenia
+  const renOf = new WeakMap(); // S.variants → Map(stara nazwa → nowa), zmiany z tej sesji, do podpowiedzi
+  let renPartial = [];
+  const renamedMap = () => {
+    if (!renOf.has(S.variants)) renOf.set(S.variants, new Map());
+    return renOf.get(S.variants);
+  };
+  /** Edytor pokazuje plik, który właśnie się zmienił: nowa treść bez przebudowy widoku. */
+  function editorFollow() {
+    const ed = CL.App.editor;
+    if (!ed) return;
+    const vv = S.variants[S.av];
+    const want =
+      S.fileMode === 'tests'
+        ? S.tests
+        : S.fileMode === 'harness'
+          ? S.manualMain
+          : vv && (vv.files[S.af] || vv.files[0]) && (vv.files[S.af] || vv.files[0]).code;
+    if (want != null && ed.value !== want) ed.value = want;
+  }
+  /** Nazwa from → to w całym projekcie poza kodem wariantów: testy.c, harness ręczny, ustawienia pomiaru. */
+  function takeRename(from, to) {
+    let nT = 0,
+      nM = 0,
+      measured = false,
+      ref = false,
+      clash = false;
+    if (S.tests && !H.fnIndex([{ name: 'testy.c', code: S.tests }]).has(from)) {
+      const r = H.renameIdent(S.tests, from, to);
+      if (r.n && !r.clash) {
+        S.tests = r.code;
+        nT = r.n;
+      } else if (r.n) clash = true;
+    }
+    if (S.manualMain) {
+      const r = H.renameIdent(S.manualMain, from, to);
+      if (r.n && !r.clash) {
+        S.manualMain = r.code;
+        nM = r.n;
+      }
+    }
+    for (const c of S.bench.calls || []) {
+      if (c.func === from) {
+        c.func = to;
+        measured = true;
+      }
+      if (String(c.ref || '').trim() === from) {
+        c.ref = to;
+        ref = true;
+      }
+    }
+    const m = renamedMap();
+    for (const [k, v] of m) if (v === from) m.set(k, to);
+    m.set(from, to);
+    m.delete(to);
+    if (nT || nM) editorFollow();
+    if (!nT && !nM && !measured && !ref && !clash) return null;
+    save();
+    return (
+      (measured ? `Mierzona funkcja: ${from} → ${to}, ustawienia pomiaru zostały.` : `Funkcja ${from} → ${to}.`) +
+      (nT ? ` W testy.c zmienione użycia: ${nT}.` : '') +
+      (nM ? ` W harnessie: ${nM}.` : '') +
+      (ref ? ' Funkcja referencyjna też.' : '') +
+      (clash ? ` testy.c używa nazwy ${to} do czegoś innego: popraw go ręcznie.` : '')
+    );
+  }
+  /**
+   * Śledzenie nazw we wszystkich wariantach; apply: zmiany kompletne przechodzą na resztę projektu (bez apply tylko
+   * stan, np. gdy ktoś właśnie pisze w testy.c). Zwraca stan z H.renameState.
+   */
+  function syncRenames(apply) {
+    const vs = S.variants || [];
+    const trs = vs.map((v) => {
+      const t = H.trackFuncs(trk.get(v) || null, v.files);
+      trk.set(v, t);
+      return t;
+    });
+    const st = H.renameState(vs, trs);
+    renPartial = st.partial;
+    if (apply !== false) {
+      const msgs = [];
+      for (const r of st.done) {
+        const m = takeRename(r.from, r.to);
+        H.acceptRename(trs, r.from);
+        if (m) msgs.push(m);
+      }
+      if (msgs.length) U.toast(msgs.join(' '), 'ok');
+    }
+    return st;
+  }
+  /** Problemy między plikami (testy.c, warianty, mierzona funkcja), które zatrzymałyby kompilację części buildów. */
+  function crossIssues() {
+    try {
+      return H.crossCheck(S.bench, S.variants, S.tests, {
+        manualMain: S.manualMain,
+        renamed: renamedMap(),
+        partial: renPartial,
+      });
+    } catch (e) {
+      console.error(e);
+      return [];
+    }
+  }
+  /** Poprawka z H.crossCheck: nazwa w wariantach (definicja i użycia), w testy.c albo mierzona funkcja. */
+  function applyXFix(fx) {
+    if (!fx) return;
+    if (fx.key === 'rename') {
+      let n = 0;
+      for (const v of S.variants)
+        if (fx.vids.includes(v.id))
+          for (const f of v.files) {
+            const r = H.renameIdent(f.code, fx.from, fx.to);
+            if (r.n) {
+              f.code = r.code;
+              n += r.n;
+            }
+          }
+      editorFollow();
+      syncRenames(true);
+      // śledzenie nie rozpoznało zmiany (kilka zmian naraz): starej nazwy nie ma już nigdzie, więc dokończ wprost
+      if (!S.variants.some((v) => H.fnIndex(v.files).has(fx.from))) {
+        const m = takeRename(fx.from, fx.to);
+        H.acceptRename(
+          S.variants.map((v) => trk.get(v)),
+          fx.from,
+        );
+        if (m) U.toast(m, 'ok');
+      }
+      if (n)
+        U.toast(
+          `${fx.from} → ${fx.to} w ${fx.vids.length > 1 ? 'wariantach' : 'wariancie'} ${fx.vids.join(', ')}: zmienione miejsca: ${n}.`,
+          'ok',
+        );
+    } else if (fx.key === 'tests') {
+      const r = H.renameIdent(S.tests, fx.from, fx.to);
+      S.tests = r.code;
+      editorFollow();
+      U.toast(`testy.c: ${fx.from} → ${fx.to}, zmienione użycia: ${r.n}.`, 'ok');
+    } else if (fx.key === 'func') {
+      const c = (S.bench.calls || [])[0];
+      if (c && c.func === fx.from) c.func = fx.to;
+    }
+    save();
+  }
+  /** Ta sama funkcja pod inną nazwą (zmiana widziana w tej sesji albo jedyny odpowiednik w pozostałych wariantach). */
+  function sameFunc(from, to) {
+    if (!from || from === to) return false;
+    if (renPartial.some((p) => p.from === from && p.to === to) || renamedMap().get(from) === to) return true;
+    const c = H.counterpart(S.variants, from) || H.counterpart(S.variants, to);
+    return !!c && (c.to === to || c.to === from);
+  }
+  CL.App.syncRenames = syncRenames;
+  CL.App.crossIssues = crossIssues;
+  CL.App.applyXFix = applyXFix;
+
+  /** Mierzona funkcja pod nową nazwą: ustawienia zostają, wywołania w testy.c dostają nową nazwę. */
+  function applyRename(r) {
+    S.bench.calls[0] = r.call;
+    if (r.n) {
+      S.tests = r.tests;
+      editorFollow();
+    }
+    save();
+    U.toast(
+      `Mierzona funkcja: ${r.from} → ${r.to}, ustawienia pomiaru zostały.${r.n ? ` W testy.c zmienione wywołania: ${r.n}.` : ''}`,
+      'ok',
+    );
+  }
   function cfgState(vv) {
     const B = S.bench;
+    // zmiany nazw w kodzie wariantów; testy.c otwarty w edytorze zostaje nietknięty, dopóki ktoś w nim pisze
+    syncRenames(S.fileMode !== 'tests');
+    // nazwa zmieniona, zanim było co śledzić (projekt otwarty po zmianie): starej nie ma w żadnym wariancie, jest
+    // jedna nowa o tej samej sygnaturze
+    if (B.calls && B.calls[0] && S.fileMode !== 'tests') {
+      const r = H.renameCall(B, S.variants, S.tests, null);
+      if (r) applyRename(r);
+    }
     // typy parametrów z aktualnego kodu (typedef, enum, struktury); wybory użytkownika zostają
     if (B.calls && B.calls[0]) B.calls[0] = H.syncCall(B.calls[0], vv.files);
     const call = (B.calls || [])[0] || null;
@@ -448,17 +641,26 @@
     } catch (e) {
       console.error(e);
     }
-    if (call)
-      for (const v of S.variants)
-        if (v !== vv && !H.funcList(v.files).some((f) => f.name === call.func))
-          issues.push({
-            ci: 0,
-            ai: null,
-            field: 'func',
-            level: 'warn',
-            msg: `W wariancie ${v.id} nie ma funkcji ${call.func}: tam nic nie zostanie zmierzone.`,
-            hint: '',
-          });
+    // mierzonej funkcji nie ma tylko w tym wariancie (jest w innym): to nie „wybierz z listy”, tylko niedokończona
+    // zmiana nazwy albo wariant bez tej funkcji, o czym mówi H.crossCheck poniżej
+    if (call && S.variants.some((v) => v !== vv && H.fnIndex(v.files).has(call.func)))
+      issues = issues.filter((x) => !(x.field === 'func' && x.ai == null && x.level === 'err' && x.ci === 0));
+    // testy.c, harness i mierzona funkcja względem wszystkich wariantów (np. nazwa zmieniona tylko w części)
+    issues.push(...crossIssues());
+    // błędy z innych wariantów, które zatrzymają kompilację (panel pokazuje jeden wariant, kompilacja sprawdza każdy)
+    if (call && !S.manualMain && S.variants.length > 1)
+      try {
+        const here = new Set(issues.map((x) => x.msg));
+        for (const b of H.blockers(B, S.variants, S.tests))
+          if (!b.variants.includes(vv.id) && !here.has(b.msg))
+            issues.push(
+              Object.assign({}, b, {
+                msg: `${b.msg} (${b.variants.length > 1 ? 'warianty' : 'wariant'} ${b.variants.join(', ')})`,
+              }),
+            );
+      } catch (e) {
+        console.error(e);
+      }
     let consts = {};
     try {
       consts = H.constsOf(H.typeEnv(vv.files));
@@ -479,7 +681,7 @@
     return list
       .map(
         (x) =>
-          `<div class="cfg-msg ${x.level}"${x.level === 'err' ? ' role="alert"' : ''}><b aria-hidden="true">${x.level === 'err' ? '✗' : '!'}</b> ${esc(x.msg)}${x.hint ? ` <span class="hint">${esc(x.hint)}</span>` : ''}${x.fix ? ` <button class="lnk" data-fix="${ai == null ? 'call' : ai}" data-fk="${esc(x.fix.key)}" data-fv="${esc(JSON.stringify(x.fix.value === undefined ? null : x.fix.value))}">${esc(x.fix.label)}</button>` : ''}</div>`,
+          `<div class="cfg-msg ${x.level}"${x.level === 'err' ? ' role="alert"' : ''}><b aria-hidden="true">${x.level === 'err' ? '✗' : '!'}</b> ${esc(x.msg)}${x.hint ? ` <span class="hint">${esc(x.hint)}</span>` : ''}${x.fix ? ` <button class="lnk" data-fix="${ai == null ? 'call' : ai}" data-fk="${esc(x.fix.key)}" data-fv="${esc(JSON.stringify(x.fix.value === undefined ? null : x.fix.value))}">${esc(x.fix.label)}</button>` : ''}${x.xfix ? ` <button class="lnk" data-xfix="${esc(JSON.stringify(x.xfix))}">${esc(x.xfix.label)}</button>` : ''}</div>`,
       )
       .join('');
   }
@@ -488,8 +690,12 @@
       (f) =>
         `<option value="${esc(f.name)}"${call && call.func === f.name ? ' selected' : ''}>${esc(f.name)}${f.file ? ` · ${esc(f.file)}` : ''}</option>`,
     );
-    if (call && !funcs.some((f) => f.name === call.func))
-      o.unshift(`<option value="${esc(call.func)}" selected>${esc(call.func)} (nie ma w kodzie)</option>`);
+    if (call && !funcs.some((f) => f.name === call.func)) {
+      const elsewhere = S.variants.some((v) => H.fnIndex(v.files).has(call.func));
+      o.unshift(
+        `<option value="${esc(call.func)}" selected>${esc(call.func)} (${elsewhere ? 'nie ma w tym wariancie' : 'nie ma w kodzie'})</option>`,
+      );
+    }
     if (!funcs.length && !call) o.push('<option value="" selected disabled>brak funkcji w kodzie</option>');
     else if (!call) o.unshift('<option value="" selected disabled>wybierz funkcję</option>');
     return o.join('');
@@ -700,6 +906,8 @@
     cfgT = setTimeout(() => {
       const p = U.$('#cfgPanel');
       if (!p) return;
+      // w międzyczasie mógł się zmienić wariant (klik w kartę): panel zawsze dla tego, który widać
+      vv = S.variants[S.av] || vv;
       const ae = document.activeElement;
       let key = null;
       if (ae && p.contains(ae))
@@ -782,7 +990,28 @@
     fs.onchange = () => {
       const f = H.funcList(vv.files).find((x) => x.name === fs.value);
       if (!f) return;
-      S.bench.calls = [H.guessSpec(f.fn, vv.files)];
+      syncRenames(S.fileMode !== 'tests');
+      const cur = (S.bench.calls || [])[0];
+      const g = H.guessSpec(f.fn, vv.files);
+      // ta sama funkcja pod nową nazwą (zmienioną tu albo w innym wariancie): ustawienia zostają; testy.c dostaje
+      // nową nazwę, kiedy starej nie ma już w żadnym wariancie (do tego czasu panel proponuje dokończenie zmiany)
+      if (cur && cur.func !== f.name && sameFunc(cur.func, f.name) && H.sigOf(g) === H.sigOf(cur)) {
+        const from = cur.func;
+        const c = JSON.parse(JSON.stringify(cur));
+        c.func = f.name;
+        S.bench.calls[0] = c;
+        const left = S.variants.filter((v) => H.fnIndex(v.files).has(from)).map((v) => v.id);
+        const m = left.length ? null : takeRename(from, f.name);
+        U.toast(
+          m ||
+            `Mierzona funkcja: ${from} → ${f.name}, ustawienia pomiaru zostały.${left.length ? ` W ${left.length > 1 ? 'wariantach' : 'wariancie'} ${left.join(', ')} jest jeszcze ${from}.` : ''}`,
+          'ok',
+        );
+      } else {
+        const r = H.renameCall(S.bench, S.variants, S.tests, f.name);
+        if (r) applyRename(r);
+        else S.bench.calls = [g];
+      }
       done();
     };
     U.$$('[data-a][data-k]', p).forEach(
@@ -791,6 +1020,20 @@
           if (!call) return;
           setField(call, el.dataset.a, el.dataset.k, el.type === 'checkbox' ? el.checked : el.value);
           done();
+        }),
+    );
+    U.$$('[data-xfix]', p).forEach(
+      (b) =>
+        (b.onclick = () => {
+          let fx = null;
+          try {
+            fx = JSON.parse(b.dataset.xfix);
+          } catch (e) {
+            return;
+          }
+          applyXFix(fx);
+          // kod wariantów mógł się zmienić: cały widok (edytor, lista plików, panel)
+          A.render();
         }),
     );
     U.$$('[data-fix]', p).forEach(
@@ -950,18 +1193,32 @@
   function miniResults() {
     const ks = keysOk();
     if (!ks.length) return '';
-    const best = ks.slice().sort((a, b) => M(a).cyc - M(b).cyc);
+    // kolejność z czasu jak w Przeglądzie i Porównaniu (różne rdzenie i zegary: mniej cykli to nie zawsze szybciej)
+    const I = CL.Insights;
+    const rk = I && I.ranking(ks.map(M));
+    if (!rk) return '';
+    const best = rk.byTime.map((m) => m.key);
+    const mixed = rk.mixedCores;
+    const val = (m) => (mixed ? I.time(m) : m.cyc);
     const top = best.slice(0, 6),
-      max = Math.max(...top.map((k) => M(k).cyc));
-    const slow = M(best[best.length - 1]);
+      max = Math.max(...top.map((k) => val(M(k))));
+    const b0 = M(best[0]);
+    const slow = rk.slowest;
+    const ratio = val(slow) / val(b0);
+    const vs =
+      best.length < 2
+        ? 'Jeden build: nie ma z czym porównać.'
+        : ratio > 1.05
+          ? `${U.fmt(ratio, 1)}× szybciej niż najwolniejszy (${esc(slow.label)})`
+          : 'Wszystkie buildy prawie tak samo szybkie (różnica do 5%).';
     return `<div class="panel mini"><h3>Ostatni wynik ${S.results.demo ? '<span class="tag">demo</span>' : ''}</h3>
-    <p class="big">${esc(M(best[0]).label)}<br><b>${U.fmt(M(best[0]).cyc)}</b> cykli <span class="muted">· ${U.fmtUs(M(best[0]).cyc, M(best[0]).mhz)} @ ${M(best[0]).mhz} MHz</span></p>
-    <p class="muted">${U.fmt(slow.cyc / M(best[0]).cyc, 1)}× szybciej niż najwolniejszy (${esc(slow.label)})</p>
+    <p class="big">${esc(b0.label)}<br><b>${U.fmt(b0.cyc)}</b> ${U.plw(b0.cyc, 'cykl', 'cykle', 'cykli')} <span class="muted">· ${U.fmtUs(b0.cyc, b0.mhz)} @ ${b0.mhz} MHz</span></p>
+    <p class="muted">${vs}</p>
     ${outLine()}
     <div class="bars mini">${top
       .map((k) => {
         const m = M(k);
-        return `<div class="br" data-pick="${esc(k)}"><div class="bl">${esc(m.label)}</div><div class="bt"><i style="width:${((100 * m.cyc) / max).toFixed(1)}%;background:${SER[vIndex(m.v.id) % 8]}"></i></div><div class="bv">${U.fmtCyc(m.cyc)}</div></div>`;
+        return `<div class="br" data-pick="${esc(k)}"><div class="bl">${esc(m.label)}</div><div class="bt"><i style="width:${((100 * val(m)) / max).toFixed(1)}%;background:${SER[vIndex(m.v.id) % 8]}"></i></div><div class="bv">${mixed ? U.fmtUs(m.cyc, m.mhz) : U.fmtCyc(m.cyc)}</div></div>`;
       })
       .join('')}</div>
     <p class="mini-go"><button class="lnk" data-go="porownanie">Pełne porównanie: czas, rozmiar, przestoje →</button><br>Najszybszy build: <button class="lnk" data-opipe="${esc(best[0])}" data-tip="Diagram potoku i koszt każdej instrukcji mierzonej funkcji">Potok →</button> · <button class="lnk" data-oelf="${esc(best[0])}" data-tip="Kod C z kosztem linii, rozmiar funkcji i sugestie z kodu maszynowego">ELF →</button></p></div>`;
@@ -1082,56 +1339,65 @@
   // =================================================================== PORÓWNANIE
   V.porownanie = (el) => {
     if (!S.results) return noResults(el, 'Porównanie czasu i rozmiaru');
+    const I = CL.Insights;
     const ks = keysOk();
     const all = S.results.order;
     if (!ks.length) {
-      const allOver = all.every((k) => A.irqOverload(S.results.builds.get(k)));
-      el.innerHTML = `<section class="band"><h1>${allOver ? 'Przeciążenie przerwaniami we wszystkich buildach' : 'Wszystkie buildy się nie powiodły'}</h1>${failPanel('Błędy kompilatora')}</section>`;
+      // bez pomiaru: błędy kompilacji, błędy w emulatorze, przeciążenie przerwaniami albo brak okna benchmarku
+      const w = I.whyEmpty();
+      const fx =
+        w.kind === 'nowin' || w.kind === 'empty'
+          ? I.findings().find((f) => f.id === (w.kind === 'nowin' ? 'nobench' : 'empty'))
+          : null;
+      el.innerHTML = `<section class="band"><div class="head2"><div><h1>${esc(w.title)}</h1>${fx ? `<p class="lede">${fx.text}</p>` : ''}</div><div class="row">${benchPicker()}</div></div>${failPanel(w.panel)}</section>`;
+      bindBench(el);
       return;
     }
     const ms = ks.map(M);
-    const best = ms.slice().sort((a, b) => a.cyc - b.cyc)[0];
-    const small = ms.slice().sort((a, b) => a.flash - b.flash)[0];
-    const base = M(S.base) || ms[0];
-    const ltoPairs = ms
-      .filter((m) => m.c.lto)
-      .map((m) => {
-        const nl = ms.find(
-          (x) =>
-            x.v.id === m.v.id &&
-            x.c.opt === m.c.opt &&
-            !x.c.lto &&
-            x.c.fpu === m.c.fpu &&
-            (x.c.flags || '') === (m.c.flags || ''),
-        );
-        return nl ? nl.cyc / m.cyc : null;
-      })
-      .filter(Boolean);
-    const softPairs = ms
-      .filter((m) => m.c.fpu === 'soft')
-      .map((m) => {
-        const hd = ms.find(
-          (x) => x.v.id === m.v.id && x.c.opt === m.c.opt && x.c.lto === m.c.lto && x.c.fpu === 'hard',
-        );
-        return hd ? m.cyc / hd.cyc : null;
-      })
-      .filter(Boolean);
+    // ranking i ilorazy z czasu jak w Przeglądzie: przy różnych rdzeniach i zegarach mniej cykli nie znaczy szybciej
+    // (przy jednym rdzeniu czas i cykle dają tę samą kolejność); przy równym czasie wygrywa mniejszy flash
+    const rk = I.ranking(ms);
+    const mixed = rk.mixedCores;
+    const tm = I.time;
+    const best = rk.fastest;
+    const small = rk.smallest || ms[0];
+    const base = ks.includes(S.base) ? M(S.base) : ms[0];
+    // pary różniące się tylko -flto albo soft-float: ten sam wariant, rdzeń, poziom optymalizacji i flagi (I.pairs)
+    const pr = I.pairs(ms);
     const tp = ms.reduce((a, m) => a + m.tPass, 0),
       tt = ms.reduce((a, m) => a + m.tTot, 0);
+    const cykli = (n) => U.pl(n, 'cykl', 'cykle', 'cykli');
+    const ratio = tm(base) / tm(best);
     const finding =
       best.key === base.key
-        ? `Najszybszy jest build bazowy ${base.label}: ${U.fmt(best.cyc)} cykli`
-        : `${best.v.id} (${best.v.name}) z ${best.c.label}: ${U.fmt(base.cyc / best.cyc, 2)}× szybciej niż bazowy ${base.label}`;
+        ? `Najszybszy jest build bazowy ${base.label}: ${cykli(best.cyc)}${mixed ? ` (${U.fmtUs(best.cyc, best.mhz)})` : ''}`
+        : ratio < 1.005
+          ? `Bazowy ${base.label} jest równie szybki jak najszybszy ${best.label}`
+          : `${best.v.id} (${best.v.name}) z ${best.c.label}: ${U.fmt(ratio, 2)}× szybciej niż bazowy ${base.label}`;
+    const ltoKpi = pr.lto
+      ? pr.lto.geo >= 0.995
+        ? '×' + U.fmt(pr.lto.geo, 2)
+        : U.fmt(1 / pr.lto.geo, 2) + '× wolniej'
+      : '–';
+    const sg = pr.soft ? pr.soft.geo : null;
+    const softKpi =
+      sg == null
+        ? '–'
+        : Math.abs(sg - 1) < 0.01
+          ? 'bez różnicy'
+          : sg > 1
+            ? U.fmt(sg, sg >= 10 ? 1 : 2) + '× wolniej'
+            : U.fmt(1 / sg, 2) + '× szybciej';
     el.innerHTML = `
   <section class="band">
-    <div class="head2"><div><h1>${esc(finding)}</h1><p class="lede">${ms.length} buildów, benchmark „${esc(best.bench.name)}”, modele: ${esc([...new Set(ms.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag" title="Przykłady skompilowane wcześniej clangiem z uproszczoną biblioteką C i soft-float CortexLab (bez newlib i libgcc). Czasy programowych funkcji float/double różnią się od buildów GCC.">dane demo (clang)</span>' : ''} · toolchain: ${esc(S.results.toolchain ? S.results.toolchain.banner : '?')}</p><p class="jump"><button class="lnk" id="toAllT" data-tip="Tabela pod wykresami: każdy build z przejściem do Potoku, ELF, różnic względem bazowego i logu kompilacji.">Wszystkie buildy: tabela z przejściem do Potoku i ELF ↓</button></p></div>
+    <div class="head2"><div><h1>${esc(finding)}</h1><p class="lede">${U.pl(ms.length, 'build', 'buildy', 'buildów')}, benchmark „${esc(best.bench.name)}”, modele: ${esc([...new Set(ms.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag" title="Przykłady skompilowane wcześniej clangiem z uproszczoną biblioteką C i soft-float CortexLab (bez newlib i libgcc). Czasy programowych funkcji float/double różnią się od buildów GCC.">dane demo (clang)</span>' : ''} · toolchain: ${esc(S.results.toolchain ? S.results.toolchain.banner : '?')}</p><p class="jump"><button class="lnk" id="toAllT" data-tip="Tabela pod wykresami: każdy build z przejściem do Potoku, ELF, różnic względem bazowego i logu kompilacji.">Wszystkie buildy: tabela z przejściem do Potoku i ELF ↓</button></p></div>
       <div class="row">${benchPicker()}<label class="fld">Bazowy build <select id="baseSel">${ks.map((k) => `<option value="${esc(k)}"${k === S.base ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div></div>
     ${failPanel()}
     <div class="kpis">
-      <div class="kpi"><span>Najszybciej</span><b>${U.fmt(best.cyc)}</b><small>cykli · ${U.fmtUs(best.cyc, best.mhz)} · ${esc(best.label)}</small></div>
+      <div class="kpi"><span>Najszybciej</span>${mixed ? `<b>${U.fmtUs(best.cyc, best.mhz)}</b><small>${cykli(best.cyc)} przy ${best.mhz} MHz · ${esc(best.label)}</small>` : `<b>${U.fmt(best.cyc)}</b><small>${U.plw(best.cyc, 'cykl', 'cykle', 'cykli')} · ${U.fmtUs(best.cyc, best.mhz)} · ${esc(best.label)}</small>`}</div>
       <div class="kpi"><span>Najmniejszy flash</span><b>${U.fmtB(small.flash)}</b><small>${esc(small.label)}</small></div>
-      <div class="kpi"><span>-flto vs bez LTO</span><b>${ltoPairs.length ? '×' + U.fmt(geo(ltoPairs), 2) : '–'}</b><small>${ltoPairs.length ? 'średnie przyspieszenie (geom.)' : 'brak par do porównania'}</small></div>
-      <div class="kpi"><span>soft-float vs FPU</span><b>${softPairs.length ? U.fmt(geo(softPairs), 1) + '× wolniej' : '–'}</b><small>${softPairs.length ? (S.results.toolchain && S.results.toolchain.kind === 'clang' ? 'clang: uproszczony soft-float CortexLab, nie libgcc' : 'ten sam kod bez sprzętowego FPU') : 'dodaj konfigurację soft-float'}</small></div>
+      <div class="kpi"><span>-flto vs bez LTO</span><b>${ltoKpi}</b><small>${pr.lto ? `średnio (geom.), ${U.pl(pr.lto.n, 'para', 'pary', 'par')}: ten sam rdzeń i flagi` : 'brak par do porównania'}</small></div>
+      <div class="kpi"><span>soft-float vs FPU</span><b>${softKpi}</b><small>${sg == null ? 'dodaj konfigurację soft-float' : Math.abs(sg - 1) < 0.01 ? 'mierzony kod nie liczy na liczbach zmiennoprzecinkowych' : S.results.toolchain && S.results.toolchain.kind === 'clang' ? 'clang: uproszczony soft-float CortexLab, nie libgcc' : 'ten sam kod bez sprzętowego FPU'}</small></div>
       ${CL.Outputs ? CL.Outputs.kpiHtml() : ''}
       <div class="kpi${tp < tt ? ' bad' : ''}"><span>Testy</span><b>${tt ? tp + '/' + tt : '–'}</b><small>${!tt ? 'brak testów (wyjścia i tak są porównywane)' : tp < tt ? '<button class="lnk" data-go="testy">są błędy w niektórych buildach →</button>' : 'wszystkie przechodzą'}</small></div>
     </div>
@@ -1140,9 +1406,9 @@
     <div class="grid2 hero">
       <div class="panel"><h2>Czas kontra rozmiar flash</h2><p class="sub">Każdy punkt to jeden build. Linia łączy buildy, których nie da się poprawić w jednym wymiarze bez straty w drugim (front Pareto). Kliknij punkt, żeby go wybrać.</p>
         <div class="fig" id="sc"></div>${Ch.legend(S.results.variants.map((v, i) => ({ color: SER[i % 8], label: v.id + ' — ' + v.name })))}</div>
-      <div class="panel"><h2>Cykle benchmarku</h2><p class="sub">Od najszybszego. Kreska to build bazowy.</p><div id="rank"></div></div>
+      <div class="panel"><h2>${mixed ? 'Czas benchmarku' : 'Cykle benchmarku'}</h2><p class="sub">${mixed ? 'Buildy mają różne rdzenie i zegary, więc ranking porównuje czas, nie cykle. ' : ''}Od najszybszego. Kreska to build bazowy.</p><div id="rank"></div></div>
     </div>
-    <div class="panel"><h2>Wszystkie buildy</h2><div class="scroll"><table class="tbl" id="allT"><thead><tr><th>wariant</th><th>konfiguracja</th><th class="n">cykle</th><th class="n">czas</th><th class="n">vs baza</th><th class="n">instr.</th><th class="n">IPC</th><th class="n">przestoje</th><th class="n">flash</th><th class="n">RAM</th><th class="n">testy</th><th></th></tr></thead><tbody>
+    <div class="panel"><h2>Wszystkie buildy</h2><div class="scroll"><table class="tbl" id="allT"><thead><tr><th>wariant</th><th>konfiguracja</th><th class="n">cykle</th><th class="n">czas</th><th class="n"${mixed ? ' data-tip="Czas względem bazowego buildu: rdzenie i zegary są różne, więc nie cykle."' : ''}>vs baza</th><th class="n">instr.</th><th class="n">IPC</th><th class="n">przestoje</th><th class="n">flash</th><th class="n">RAM</th><th class="n">testy</th><th></th></tr></thead><tbody>
     ${all
       .map((k) => {
         const m = M(k);
@@ -1151,9 +1417,12 @@
           const ov = A.irqOverload(m.b);
           return ov
             ? `<tr class="fail over"><td>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td colspan="10">przeciążenie przerwaniami: ${esc(A.irqOverloadText(m.b))} <button class="lnk" data-irqsel="${esc(k)}">Przerwania</button></td></tr>`
-            : `<tr class="fail"><td>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td colspan="10">${esc(m.b.error || 'błąd')} <button class="lnk" data-log="${esc(k)}">pokaż log</button></td></tr>`;
+            : `<tr class="fail"><td>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td colspan="10">${esc(m.b.ok ? `błąd w emulatorze: ${m.b.error || 'brak wyniku'}` : m.b.error || 'błąd')} <button class="lnk" data-log="${esc(k)}">pokaż log</button></td></tr>`;
         }
-        const d = base && base.cyc ? m.cyc / base.cyc : null;
+        if (!(m.cyc > 0))
+          // wykonany bez błędu, ale bez pomiaru: poza rankingiem; ELF pokaże, co zostało z mierzonego kodu
+          return `<tr class="fail over"><td>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td colspan="10">${m.cyc == null ? 'brak pomiaru: program nie przeszedł przez okno benchmarku' : 'pusty pomiar: 0 cykli w oknie benchmarku (kompilator usunął albo wyliczył mierzony kod)'} <button class="lnk" data-elf="${esc(k)}">ELF</button> <button class="lnk" data-log="${esc(k)}">log</button></td></tr>`;
+        const d = tm(m) / tm(base);
         return `<tr class="${k === S.sel ? 'sel' : ''}" data-row="${esc(k)}"><td><i class="sw" style="background:${SER[vIndex(m.v.id) % 8]}"></i>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td class="n">${U.fmt(m.cyc)}</td><td class="n">${U.fmtUs(m.cyc, m.mhz)}</td><td class="n ${d && d < 0.98 ? 'good' : d > 1.02 ? 'badt' : ''}">${d ? (d < 1 ? '×' + U.fmt(1 / d, 2) + ' ↑' : U.fmt(d, 2) + '× ↓') : ''}</td><td class="n">${U.fmt(m.ins)}</td><td class="n">${U.fmt(m.ins / m.cyc, 2)}</td><td class="n">${U.pct(m.stall, m.cyc)}</td><td class="n">${U.fmtB(m.flash)}</td><td class="n">${U.fmtB(m.ram)}</td><td class="n ${m.tPass < m.tTot ? 'badt' : ''}">${m.tPass}/${m.tTot}</td><td><button class="lnk" data-pipe="${esc(k)}">potok</button> <button class="lnk" data-elf="${esc(k)}" title="Analiza ELF: kod C z kosztem linii, gorące miejsca i sugestie">ELF</button>${base && k !== base.key && A.openElfDiff ? ` <button class="lnk" data-elfdiff="${esc(k)}" title="${esc(`Co się zmieniło w kodzie maszynowym względem bazowego buildu ${base.label}: pętle, wstawione funkcje, wywołania, rozmiar i cykle`)}">różnice</button>` : ''} <button class="lnk" data-log="${esc(k)}">log</button></td></tr>`;
       })
       .join('')}
@@ -1190,17 +1459,20 @@
       U.$('#sc', el),
       ms.map((m) => ({
         x: m.flash,
-        y: m.cyc,
+        // różne rdzenie: oś czasu (front Pareto z czasu, jak ranking), jeden rdzeń: cykle
+        y: mixed ? tm(m) : m.cyc,
         key: m.key,
         series: vIndex(m.v.id),
         sel: m.key === S.sel,
         short: m.v.id + ' ' + m.c.label,
         label: m.label,
-        tip: `<b>${esc(m.label)}</b><br>${U.fmt(m.cyc)} cykli (${U.fmtUs(m.cyc, m.mhz)})<br>flash ${U.fmtB(m.flash)}, RAM ${U.fmtB(m.ram)}<br>przestoje ${U.pct(m.stall, m.cyc)}`,
+        tip: `<b>${esc(m.label)}</b><br>${cykli(m.cyc)} (${U.fmtUs(m.cyc, m.mhz)}${mixed ? ` przy ${m.mhz} MHz` : ''})<br>flash ${U.fmtB(m.flash)}, RAM ${U.fmtB(m.ram)}<br>przestoje ${U.pct(m.stall, m.cyc)}`,
       })),
       {
         xLabel: 'flash',
-        yLabel: 'cykle',
+        yLabel: mixed ? 'czas' : 'cykle',
+        yFmt: mixed ? (v) => U.fmtUs(v, 1) : null,
+        yTip: mixed ? (v) => U.fmtUs(v, 1) : null,
         logY: true,
         onPick: (k) => {
           S.sel = k;
@@ -1209,16 +1481,21 @@
       },
     );
     // ranking
-    const sorted = ms.slice().sort((a, b) => a.cyc - b.cyc);
     Ch.bars(
       U.$('#rank', el),
-      sorted.map((m) => ({
+      rk.byTime.map((m) => ({
         key: m.key,
         label: m.v.id + ' ' + m.c.label,
         sel: m.key === S.sel,
-        segs: [{ v: m.cyc, color: SER[vIndex(m.v.id) % 8], tip: `<b>${esc(m.label)}</b><br>${U.fmt(m.cyc)} cykli` }],
-        val: U.fmtCyc(m.cyc),
-        mark: base ? base.cyc : null,
+        segs: [
+          {
+            v: mixed ? tm(m) : m.cyc,
+            color: SER[vIndex(m.v.id) % 8],
+            tip: `<b>${esc(m.label)}</b><br>${cykli(m.cyc)}${mixed ? ` = ${U.fmtUs(m.cyc, m.mhz)} przy ${m.mhz} MHz` : ''}`,
+          },
+        ],
+        val: mixed ? U.fmtUs(m.cyc, m.mhz) : U.fmtCyc(m.cyc),
+        mark: mixed ? tm(base) : base.cyc,
       })),
       {
         onPick: (k) => {
@@ -1253,21 +1530,16 @@
     Ch.bars(
       U.$('#stalls', el),
       ms.map((m) => {
-        const b = m.bench;
-        const segs = [
-          {
-            v: Math.max(0, b.cycles - b.stall - b.branch),
-            color: 'var(--dusk)',
-            tip: 'wykonanie ' + U.fmt(b.cycles - b.stall - b.branch),
-          },
-        ];
-        for (const [k, v] of Object.entries(b.reasons))
-          segs.push({
-            v,
-            color: P.REASON_COL[k] || 'var(--s7)',
-            tip: esc(P.REASON_PL[k] || k) + ': ' + U.fmt(v) + ' cykli',
-          });
-        return { key: m.key, label: m.v.id + ' ' + m.c.label, sel: m.key === S.sel, segs, val: U.pct(m.stall, m.cyc) };
+        // jak w Analizie: wykonanie = cykle − suma przyczyn (przerwania są jedną z przyczyn, nie liczą się dwa razy)
+        const bn = I.bottlenecks(m.bench, m.core);
+        const segs = [{ v: bn.exec, color: 'var(--dusk)', tip: 'wykonanie ' + cykli(bn.exec) }].concat(
+          bn.list.map((r) => ({
+            v: r.cyc,
+            color: P.REASON_COL[r.key] || 'var(--s7)',
+            tip: esc(r.label) + ': ' + cykli(r.cyc),
+          })),
+        );
+        return { key: m.key, label: m.v.id + ' ' + m.c.label, sel: m.key === S.sel, segs, val: U.pct(bn.stall, m.cyc) };
       }),
       {
         onPick: (k) => {
@@ -1327,9 +1599,6 @@
     U.$$('[data-elfdiff]', el).forEach((b) => (b.onclick = () => A.openElfDiff(base.key, b.dataset.elfdiff)));
     U.$$('[data-pipe]', el).forEach((b) => (b.onclick = () => openPipe(b.dataset.pipe)));
   };
-  function geo(a) {
-    return Math.exp(a.reduce((s, x) => s + Math.log(x), 0) / a.length);
-  }
   /** First compiler/linker messages of a failed build; build-directory paths are cut to file names. */
   function errExcerpt(b, max) {
     const lines = String(b.log || '')
@@ -1391,10 +1660,20 @@
         : g.labels.length > 4
           ? `${g.labels.slice(0, 3).join(', ')} i ${g.labels.length - 3} innych`
           : g.labels.join(', ');
-    return `<div class="panel failp" role="alert"><h3>${esc(title || `${fails.length} z ${S.results.order.length} buildów nie powiodło się`)}</h3>${shown
+    // kompilacja (!ok) i emulacja (ok, ale błąd w czasie działania, np. HardFault) to różne problemy
+    const nc = fails.filter((m) => !m.b.ok).length;
+    const of = `${fails.length} z ${S.results.order.length}`;
+    const head =
+      title ||
+      (nc === fails.length
+        ? `Błąd kompilacji: ${of} buildów`
+        : !nc
+          ? `Błąd w emulatorze: ${of} buildów`
+          : `Nieudane buildy: ${of} (kompilacja: ${nc}, emulacja: ${fails.length - nc})`);
+    return `<div class="panel failp" role="alert"><h3>${esc(head)}</h3>${shown
       .map(
         (g) =>
-          `<div class="failg"><p><b>${esc(g.m.v.id)}</b> · ${esc(where(g))}: ${esc(g.m.b.error || 'błąd')} <button class="lnk" data-log="${esc(g.m.key)}">pełny log</button></p><pre class="log">${esc(g.msg)}</pre></div>`,
+          `<div class="failg"><p><b>${esc(g.m.v.id)}</b> · ${esc(where(g))}: ${esc(g.m.b.ok ? 'błąd w emulatorze' : g.m.b.error || 'błąd')} <button class="lnk" data-log="${esc(g.m.key)}">pełny log</button></p><pre class="log">${esc(g.msg)}</pre></div>`,
       )
       .join(
         '',
@@ -1406,8 +1685,68 @@
     if (!b) return;
     const und = b.undefined || [];
     const first = b.ok ? '' : errExcerpt(b, 8);
+    // testy.c wywołuje funkcję, której nie ma (zwykle mierzona funkcja przed zmianą nazwy): GCC podpowiada nazwę,
+    // clang nie, wtedy proponujemy mierzoną funkcję, jeśli jest w kodzie
+    const call = (S.bench.calls || [])[0];
+    const defined = new Set(S.variants.flatMap((v) => H.funcList(v.files).map((f) => f.name)));
+    const fixes = new Map();
+    for (const x of String(b.log || '').matchAll(
+      /testy\.c:\d+:\d+: error: (?:implicit declaration of function|call to undeclared function) '(\w+)'(?:; did you mean '(\w+)')?/g,
+    )) {
+      const to = x[2] || (call && call.func);
+      if (to && to !== x[1] && defined.has(to) && !defined.has(x[1])) fixes.set(x[1], to);
+    }
+    // niespójność między wariantami (np. nazwa zmieniona tylko w części): ta sama poprawka co w panelu
+    const xs = b.ok
+      ? []
+      : crossIssues().filter((x) => x.level === 'err' && x.xfix && (x.all || (x.variants || []).includes(b.variant)));
+    for (const x of xs) if (x.xfix.key === 'tests') fixes.delete(x.xfix.from);
+    for (const x of xs) if (x.xfix.key === 'rename') fixes.delete(x.xfix.from);
+    const fixHtml =
+      xs
+        .map(
+          (x) =>
+            `<p class="note">${esc(x.msg)} <button class="btn sm" data-xfix="${esc(JSON.stringify(x.xfix))}">${esc(x.xfix.label)}</button></p>`,
+        )
+        .join('') +
+      [...fixes]
+        .map(
+          ([from, to]) =>
+            `<p class="note">testy.c wywołuje <code>${esc(from)}</code>, której nie ma w kodzie. <button class="btn sm" data-tfix="${esc(from)}" data-tto="${esc(to)}">Zmień na ${esc(to)} w testy.c</button></p>`,
+        )
+        .join('');
     const m = U.$('#modal');
-    m.innerHTML = `<div class="dlg wide" role="dialog" aria-modal="true" aria-labelledby="logT"><h2 id="logT">Log: ${esc(key)}</h2>${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}${first ? `<h3>Pierwsze błędy</h3><pre class="log">${esc(first)}</pre>` : ''}${und.length ? `<p>Niezdefiniowane symbole: <code>${esc(und.join(', '))}</code>. Kod je wywołuje, ale żaden plik ich nie definiuje: dodaj plik z definicją (+ plik) albo usuń wywołanie.</p>` : ''}<h3>Komunikaty kompilatora</h3><pre class="log">${esc(b.log || '(brak)')}</pre><details><summary>Polecenia kompilatora</summary><pre class="log">${esc((b.cmds || []).join('\n\n') || '(dane demo — brak poleceń)')}</pre></details>${b.run && b.run.periph ? `<p class="note">Kod odwołał się ${b.run.periph}× do peryferiów (0x4000_0000+). W emulatorze odczyty dają 0, a zapisy są ignorowane.</p>` : ''}<div class="row end"><button class="btn pri" data-close>Zamknij</button></div></div>`;
+    m.innerHTML = `<div class="dlg wide" role="dialog" aria-modal="true" aria-labelledby="logT"><h2 id="logT">Log: ${esc(key)}</h2>${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}${first ? `<h3>Pierwsze błędy</h3><pre class="log">${esc(first)}</pre>` : ''}${fixHtml}${und.length ? `<p>Niezdefiniowane symbole: <code>${esc(und.join(', '))}</code>. Kod je wywołuje, ale żaden plik ich nie definiuje: dodaj plik z definicją (+ plik) albo usuń wywołanie.</p>` : ''}<h3>Komunikaty kompilatora</h3><pre class="log">${esc(b.log || '(brak)')}</pre><details><summary>Polecenia kompilatora</summary><pre class="log">${esc((b.cmds || []).join('\n\n') || '(dane demo — brak poleceń)')}</pre></details>${b.run && b.run.periph ? `<p class="note">Kod odwołał się ${b.run.periph}× do peryferiów (0x4000_0000+). W emulatorze odczyty dają 0, a zapisy są ignorowane.</p>` : ''}<div class="row end"><button class="btn pri" data-close>Zamknij</button></div></div>`;
+    U.$$('[data-xfix]', m).forEach(
+      (btn) =>
+        (btn.onclick = () => {
+          let fx = null;
+          try {
+            fx = JSON.parse(btn.dataset.xfix);
+          } catch (e) {
+            return;
+          }
+          applyXFix(fx);
+          m.classList.remove('show');
+          A.render();
+          U.toast(`Poprawione: ${fx.label}.`, 'ok', { label: 'Kompiluj i porównaj', run: () => A.runAll() });
+        }),
+    );
+    U.$$('[data-tfix]', m).forEach(
+      (btn) =>
+        (btn.onclick = () => {
+          const { tfix: from, tto: to } = btn.dataset;
+          const r = H.renameCalls(S.tests, from, to);
+          S.tests = r.code;
+          if (S.fileMode === 'tests' && CL.App.editor) CL.App.editor.value = S.tests;
+          save();
+          m.classList.remove('show');
+          U.toast(`testy.c: ${from} → ${to}, zmienione wywołania: ${r.n}.`, 'ok', {
+            label: 'Kompiluj i porównaj',
+            run: () => A.runAll(),
+          });
+        }),
+    );
     m.classList.add('show');
     U.$('[data-close]', m).focus();
   }

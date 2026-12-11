@@ -86,7 +86,7 @@ test('old generated code is unchanged for old specs (one set, one measurement)',
   delete old.v;
   const code = H.mainC(H.resolveSpec(old, ex.variants[0].files, ex.tests, ''), [], []).code;
   assert.match(code, /CL_KEEP float cl_0_a\[256\] = \{/);
-  assert.doesNotMatch(code, /cl_0_load|cl_s/);
+  assert.doesNotMatch(code, /cl_load_0|cl_s/);
   assert.match(code, /cl_ret = dot_f32\(cl_0_a, cl_0_b, 256\);/);
 });
 
@@ -294,9 +294,9 @@ test('configuration errors are found at the field, with a hint, before compiling
   assert.equal(H.checkSpec(s4, FILES, '').find((x) => x.field === 'vary').level, 'warn');
   assert.match(
     H.mainC(H.resolveSpec(s4, FILES, '', ''), [], []).code,
-    /fz\(cl_0_x_p, cl_0_h_p, cl_0_y_p, cl_0_n, cl_0_taps\)/,
+    /fz\(cl_0p_x, cl_0p_h, cl_0p_y, cl_0_n, cl_0_taps\)/,
   );
-  assert.doesNotMatch(H.mainC(H.resolveSpec(s4, FILES, '', ''), [], []).code, /cl_0_taps_v\[/);
+  assert.doesNotMatch(H.mainC(H.resolveSpec(s4, FILES, '', ''), [], []).code, /cl_0v_taps\[/);
   // derived length too short: a warning with the fix
   argOf(s4.calls[0], 'x').len = 'n';
   const w = H.checkSpec(s4, FILES, '').find((x) => x.field === 'len');
@@ -330,7 +330,7 @@ test('two input buffers never get the same data, also with the sine', () => {
   argOf(s.calls[0], 'h').fill = 'sine';
   argOf(s.calls[0], 'h').len = 'N + taps - 1';
   const code = H.mainC(H.resolveSpec(s, FILES, '', ''), [], []).code;
-  const block = (n) => code.split(`cl_0_${n}_init`)[1].split('};')[0];
+  const block = (n) => code.split(`cl_0init_${n}`)[1].split('};')[0];
   assert.notEqual(block('x'), block('h'));
   const g1 = H.genData('sine', 64, 'f32', 11, 0, '', [-1, 1]);
   const g2 = H.genData('sine', 64, 'f32', 12, 0, '', [-1, 1]);

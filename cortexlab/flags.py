@@ -6,9 +6,9 @@ A configuration (``cfg``) comes from the UI: ``{"id", "core", "opt", "lto", "fpu
 from __future__ import annotations
 
 import re
-import shlex
 
 from .cores import CORES
+from .procs import split_cmd
 
 OPT_RE = re.compile(r"^-O(0|1|2|3|s|g|z|fast)?$")
 
@@ -37,6 +37,8 @@ def opt_flags(cfg: dict, tc: dict) -> list[str]:
 
     ``Ofast`` is passed to GCC as ``-Ofast`` (which also enables ``-fallow-store-data-races``).
     Clang 19+ deprecates ``-Ofast``, so clang gets the documented replacement ``-O3 -ffast-math``.
+    Extra flags are split like a command line of this system: on Windows backslashes stay path separators
+    (``-I C:\\Users\\x\\inc``).
     """
     level = cfg.get("opt", "O2")
     flags = ["-O3", "-ffast-math"] if level == "Ofast" and tc["kind"] == "clang" else ["-" + level]
@@ -45,7 +47,7 @@ def opt_flags(cfg: dict, tc: dict) -> list[str]:
     extra = (cfg.get("flags") or "").strip()
     if extra:
         try:
-            flags += shlex.split(extra)
+            flags += split_cmd(extra, strict=True)
         except ValueError as exc:  # np. niezamknięty cudzysłów
             raise RuntimeError(f"Niepoprawne dodatkowe flagi „{extra}”: {exc}") from exc
     return flags

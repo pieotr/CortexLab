@@ -141,7 +141,8 @@
           v = map(1);
           break;
         case 'impulse':
-          v = map(i === 0 ? 1 : 0);
+          // max, potem zera (dolna granica, gdy 0 jest poza zakresem); nie środek zakresu (u8: 63)
+          v = i === 0 ? hi : lo <= 0 && hi >= 0 ? 0 : lo;
           break;
         case 'const':
           v = Number(value) || 0;
@@ -288,19 +289,250 @@
   /** Value of a constant expression with numbers, known macros and enumerators (NaN when unknown). */
   function evalConst(expr, known, depth) {
     if ((depth || 0) > 8) return NaN;
-    const text = C.stripComments(String(expr))
-      .replace(/\b0[xX][0-9a-fA-F]+[uUlL]*\b/g, (m) => String(parseInt(m, 16)))
-      .replace(/\b(\d+)[uUlL]+\b/g, '$1')
-      .replace(/\b[A-Za-z_]\w*\b/g, (m) => {
-        const v = known[m];
-        if (typeof v === 'number') return Number.isFinite(v) ? '(' + v + ')' : '?';
-        if (typeof v === 'string') {
-          const r = evalConst(v, known, (depth || 0) + 1);
-          return Number.isFinite(r) ? '(' + r + ')' : '?';
+    return cEval(C.stripComments(String(expr)), (m) =>
+      Object.prototype.hasOwnProperty.call(known, m) ? known[m] : undefined,
+    );
+  }
+
+  // ------------------------------------------------------------------ wyrażenia stałe jak w C
+  const INT_MAX = 2n ** 31n - 1n,
+    UINT_MAX = 2n ** 32n - 1n,
+    LL_MAX = 2n ** 63n - 1n;
+  // pp-number jak w preprocesorze (1e-5f, 0x1Fu, 1'000), literał znakowy, nazwa, operator
+  const EXPR_TOK =
+    /\s+|(?:u8|[uUL])?'(?:\\.|[^'\\\n])+'|(?:\d|\.\d)(?:[eEpP][+-]|[\w'.])*|[A-Za-z_]\w*|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%()!~<>&^|?:]/y;
+  const ESC = { n: 10, t: 9, r: 13, a: 7, b: 8, f: 12, v: 11, e: 27, '\\': 92, "'": 39, '"': 34, '?': 63 };
+  /** Value of the body of a character literal ('a', '\n', '\x41', '\101'); null for multi-character ones. */
+  function charValue(b) {
+    if (b.length === 1) return b.charCodeAt(0);
+    let m = /^\\([0-7]{1,3})$/.exec(b);
+    if (m) return parseInt(m[1], 8) & 255;
+    m = /^\\x([0-9a-fA-F]+)$/.exec(b);
+    if (m) return parseInt(m[1], 16) & 255;
+    m = /^\\(.)$/.exec(b);
+    return m && ESC[m[1]] != null ? ESC[m[1]] : null;
+  }
+  /**
+   * A C literal: integer {v: BigInt, u: unsigned, w: 32 | 64 bits} with the type C gives it (int, unsigned,
+   * long long; long is 32-bit on ARM), or float {f}. null when it is not a valid literal (08, 1.2.3).
+   */
+  function cLiteral(tok) {
+    let m = /^(?:u8|[uUL])?'((?:\\.|[^'\\])+)'$/.exec(tok);
+    if (m) {
+      const ch = charValue(m[1]);
+      return ch == null ? null : { v: BigInt(ch), u: false, w: 32 };
+    }
+    const t = tok.replace(/'/g, '');
+    m = /^(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9]\d*)([uUlLzZ]*)$/.exec(t);
+    if (m) {
+      const s = m[1],
+        suf = m[2].toLowerCase();
+      if (!/^(u?(l|ll|z)?|(l|ll|z)u)$/.test(suf)) return null;
+      const v = /^0[0-7]+$/.test(s) ? BigInt('0o' + s.slice(1)) : BigInt(s);
+      const dec = /^[1-9]/.test(s);
+      let w = suf.includes('ll') ? 64 : 32,
+        u = suf.includes('u');
+      if (u) {
+        if (v > UINT_MAX) w = 64;
+      } else if (v > (w === 64 ? LL_MAX : INT_MAX)) {
+        // dziesiętna: int → long long; szesnastkowa i ósemkowa najpierw unsigned
+        if (!dec && w === 32 && v <= UINT_MAX) u = true;
+        else {
+          w = 64;
+          u = v > LL_MAX;
         }
-        return '?';
-      });
-    return arith(text);
+      }
+      return { v, u, w };
+    }
+    m = /^(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?([fFlL]|[fF](?:16|32|64|128)|bf16|BF16)?$/.exec(t);
+    if (m && (m[1].includes('.') || m[2])) return { f: Number(m[1] + (m[2] || '')) };
+    return null;
+  }
+  const CAST_BITS = { i8: 8, u8: 8, i16: 16, u16: 16, i32: 32, u32: 32, i64: 64, u64: 64 };
+  /**
+   * Value of a C constant expression as the compiler computes it: integers keep their C type (division and %
+   * truncate, shifts and bitwise operators, unsigned wraps around), a float operand makes the operation float,
+   * literals in any base ('a', 010, 0x10, 0b10, 1e3f), casts to arithmetic types ((int)x, (uint8_t)x).
+   * name(id) → number, expression text (a macro body) or undefined. pp: #if arithmetic (integers are 64-bit).
+   * Returns the value object {v, u, w} | {f}; throws when the text is not a constant expression it can compute.
+   */
+  function cValue(text, name, pp, depth) {
+    if (depth > 8) throw new Error('expr');
+    const src = String(text);
+    const tok = [];
+    for (let at = 0; at < src.length; ) {
+      EXPR_TOK.lastIndex = at;
+      const m = EXPR_TOK.exec(src);
+      if (!m) throw new Error('expr');
+      if (!/^\s/.test(m[0])) tok.push(m[0]);
+      at = EXPR_TOK.lastIndex;
+    }
+    const fail = () => {
+      throw new Error('expr');
+    };
+    const W = pp ? 64 : 32;
+    const isInt = (x) => x.f === undefined;
+    const mk = (v, u, w) => {
+      const ww = Math.max(w, W);
+      return { v: u ? BigInt.asUintN(ww, v) : BigInt.asIntN(ww, v), u: !!u, w: ww };
+    };
+    const bool = (c) => mk(c ? 1n : 0n, false, 32);
+    const truth = (x) => (isInt(x) ? x.v !== 0n : x.f !== 0);
+    const toNum = (x) => (isInt(x) ? Number(x.v) : x.f);
+    const fromNum = (n) => {
+      if (!Number.isFinite(n)) fail();
+      if (!Number.isInteger(n) || Math.abs(n) >= 2 ** 63) return { f: n };
+      const v = BigInt(n);
+      return v > INT_MAX ? mk(v, v <= UINT_MAX, v <= UINT_MAX ? 32 : 64) : mk(v, false, v < -INT_MAX - 1n ? 64 : 32);
+    };
+    let i = 0;
+    const operand = () => {
+      const t = tok[i++];
+      if (t === undefined) fail();
+      if (t === '(') {
+        // rzutowanie na typ arytmetyczny: (int), (unsigned long), (uint8_t), (float)
+        let j = i;
+        while (j < tok.length && /^[A-Za-z_]\w*$/.test(tok[j])) j++;
+        const et = j > i && tok[j] === ')' ? C.elemType(tok.slice(i, j).join(' ')) : null;
+        if (et) {
+          i = j + 1;
+          const x = unary();
+          if (et === 'f32' || et === 'f64') return { f: et === 'f32' ? Math.fround(toNum(x)) : toNum(x) };
+          const bits = CAST_BITS[et],
+            uns = et.charAt(0) === 'u';
+          let v = isInt(x) ? x.v : Number.isFinite(x.f) ? BigInt(Math.trunc(x.f)) : fail();
+          v = uns ? BigInt.asUintN(bits, v) : BigInt.asIntN(bits, v);
+          return bits < 32 ? mk(v, false, 32) : mk(v, uns, bits);
+        }
+        const v = expr(0);
+        if (tok[i++] !== ')') fail();
+        return v;
+      }
+      if (/^[\d.']/.test(t)) {
+        const x = cLiteral(t);
+        if (!x) fail();
+        return isInt(x) ? mk(x.v, x.u, x.w) : x;
+      }
+      if (/^[A-Za-z_]/.test(t)) {
+        const r = name ? name(t) : undefined;
+        if (typeof r === 'number') return fromNum(r);
+        if (typeof r === 'string') return cValue(r, name, pp, (depth || 0) + 1);
+        if (t === 'true' || t === 'false') return bool(t === 'true');
+        return fail();
+      }
+      return fail();
+    };
+    const unary = () => {
+      const t = tok[i];
+      if (t === '-' || t === '+' || t === '!' || t === '~') {
+        i++;
+        const x = unary();
+        if (t === '!') return bool(!truth(x));
+        if (t === '+') return x;
+        if (!isInt(x)) return t === '-' ? { f: -x.f } : fail();
+        return mk(t === '-' ? -x.v : ~x.v, x.u, x.w);
+      }
+      return operand();
+    };
+    const BIN = {
+      '*': 10,
+      '/': 10,
+      '%': 10,
+      '+': 9,
+      '-': 9,
+      '<<': 8,
+      '>>': 8,
+      '<': 7,
+      '<=': 7,
+      '>': 7,
+      '>=': 7,
+      '==': 6,
+      '!=': 6,
+      '&': 5,
+      '^': 4,
+      '|': 3,
+      '&&': 2,
+      '||': 1,
+    };
+    const CMP = {
+      '<': (a, b) => a < b,
+      '<=': (a, b) => a <= b,
+      '>': (a, b) => a > b,
+      '>=': (a, b) => a >= b,
+      '==': (a, b) => a === b,
+      '!=': (a, b) => a !== b,
+    };
+    const apply = (op, a, b) => {
+      if (op === '&&') return bool(truth(a) && truth(b));
+      if (op === '||') return bool(truth(a) || truth(b));
+      if (!isInt(a) || !isInt(b)) {
+        const x = toNum(a),
+          y = toNum(b);
+        if (CMP[op]) return bool(CMP[op](x, y));
+        if (op === '/' && y === 0) fail();
+        const r = op === '*' ? x * y : op === '/' ? x / y : op === '+' ? x + y : op === '-' ? x - y : fail();
+        return { f: r };
+      }
+      if (op === '<<' || op === '>>') {
+        if (b.v < 0n || b.v >= BigInt(a.w)) fail(); // przesunięcie o ujemną liczbę albo szerokość typu: UB
+        return mk(op === '<<' ? a.v << b.v : a.v >> b.v, a.u, a.w);
+      }
+      // zwykłe konwersje arytmetyczne: szerszy typ; bez znaku, jeśli typ bez znaku jest co najmniej tak szeroki
+      const w = Math.max(a.w, b.w),
+        u = (a.w === w && a.u) || (b.w === w && b.u);
+      const x = u ? BigInt.asUintN(w, a.v) : a.v,
+        y = u ? BigInt.asUintN(w, b.v) : b.v;
+      if (CMP[op]) return bool(CMP[op](x, y));
+      if ((op === '/' || op === '%') && y === 0n) fail();
+      const r =
+        op === '*'
+          ? x * y
+          : op === '/'
+            ? x / y
+            : op === '%'
+              ? x % y
+              : op === '+'
+                ? x + y
+                : op === '-'
+                  ? x - y
+                  : op === '&'
+                    ? x & y
+                    : op === '^'
+                      ? x ^ y
+                      : x | y;
+      return mk(r, u, w);
+    };
+    const expr = (min) => {
+      let v = unary();
+      for (;;) {
+        const t = tok[i];
+        if (t === '?' && min === 0) {
+          i++;
+          const a = expr(0);
+          if (tok[i++] !== ':') fail();
+          const b = expr(0);
+          v = truth(v) ? a : b;
+          continue;
+        }
+        const p = BIN[t];
+        if (!p || p <= min) return v;
+        i++;
+        v = apply(t, v, expr(p));
+      }
+    };
+    const v = expr(0);
+    if (i !== tok.length) fail();
+    return v;
+  }
+  /** cValue as a Number (NaN when it cannot be computed). */
+  function cEval(text, name, pp) {
+    try {
+      const x = cValue(text, name, pp, 0);
+      const n = x.f === undefined ? Number(x.v) : x.f;
+      return Number.isFinite(n) ? n : NaN;
+    } catch (e) {
+      return NaN;
+    }
   }
 
   /**
@@ -325,6 +557,7 @@
             tname: m.tname,
             hasBody: !!m.body,
             fields: m.body && m.kw !== 'enum' ? bodyFields(T, m.body[0], m.body[1], src) : null,
+            cq: m.quals.includes('const'), // pole const: przypisanie się nie skompiluje
           };
           const decls = m.decls.filter((dd) => dd.name);
           out.push(
@@ -336,6 +569,8 @@
                     ptr: dd.ptr > 0 || dd.fnptr,
                     bits: !!dd.bits,
                     dims: dd.dims.length,
+                    flex: !dd.ptr && !dd.fnptr && dd.dims[0] === '', // float data[]; (elastyczna tablica)
+                    cptr: !!dd.cptr, // float *const p;
                   })),
                 }
               : { anon: true, spec },
@@ -397,7 +632,14 @@
         }
         if (!inl) dirty = true;
         const proto = protoText(fn.sigText);
-        items.push({ k: 'proto', text: proto, hText: inl ? full : proto, name: fn.name, fn, refs: refsOf(proto) });
+        // #ifdef w liście parametrów: makra warunku też muszą trafić do cl_user.h
+        const refs = /^\s*#/m.test(proto)
+          ? new Set([
+              ...refsOf(proto),
+              ...(proto.match(/^\s*#.*$/gm) || []).flatMap((l) => [...refsOf(l.replace(/^\s*#\s*\w+/, ''))]),
+            ])
+          : refsOf(proto);
+        items.push({ k: 'proto', text: proto, hText: inl ? full : proto, name: fn.name, fn, refs });
         continue;
       }
       const d = C.parseDecl(T, it.a, it.b, code);
@@ -428,6 +670,7 @@
         hasBody: !!d.body,
         consts: econsts,
         fields,
+        cq: d.quals.includes('const'),
       };
       if (d.typedef) {
         for (const dd of d.decls) if (dd.name) names.push(dd.name);
@@ -495,7 +738,9 @@
   }
   /** Prototype of a function definition (signature without inline / CL_NOINLINE / CL_KEEP). */
   function protoText(sig) {
-    const t = C.stripComments(sig).replace(/\b(inline|__inline__|__inline|CL_NOINLINE|CL_KEEP)\b/g, '');
+    const t = C.stripComments(sig)
+      .replace(/\b(inline|__inline__|__inline|CL_NOINLINE|CL_KEEP)\b/g, '')
+      .replace(/\bextern\s*"C(\+\+)?"\s*/g, ''); // cl_user.h jest w C
     if (/^\s*#/m.test(t))
       return (
         t
@@ -609,29 +854,34 @@
     }
     const n = spec.tname;
     if (!n) return { cat: 'num', type: 'i32', ctype: 'int', ptr: 0, dims: [] };
-    const et = C.elemType(n);
-    if (et) return { cat: 'num', type: et, ctype: n, ptr: 0, dims: [] };
-    if (VALUE_ONLY[n]) return { cat: 'num', type: VALUE_ONLY[n], ctype: n, ptr: 0, dims: [], valueOnly: true };
+    // własny typedef w kodzie (np. typedef int q31_t;) ma pierwszeństwo przed znanymi nazwami z stdint/CMSIS
     const td = env.typedefs.get(n);
+    const et = !td && C.elemType(n);
+    if (et) return { cat: 'num', type: et, ctype: n, ptr: 0, dims: [] };
+    if (!td && VALUE_ONLY[n]) return { cat: 'num', type: VALUE_ONLY[n], ctype: n, ptr: 0, dims: [], valueOnly: true };
     const mac = !td && env.macros.get(n);
     if (td || (mac && !mac.params && mac.body)) {
-      let r, dptr, ddims, dfn;
+      let r, dptr, ddims, dfn, cq;
       if (td) {
         r = baseOf(td.spec, env, depth + 1);
         dptr = td.decl.ptr;
         ddims = td.decl.dims;
         dfn = td.decl.fnptr || td.decl.fn;
+        cq = td.spec.cq;
       } else {
         const tp = C.typeOf(mac.body);
         r = baseOf(specOf(tp), env, depth + 1);
         dptr = tp.decl.ptr;
         ddims = tp.decl.dims;
         dfn = tp.decl.fnptr;
+        cq = tp.quals.includes('const');
       }
       const plain = !dptr && !ddims.length && !dfn && !r.ptr && !r.dims.length && !r.fnptr;
       return Object.assign({}, r, {
         amb: r.amb || env.amb.has(n),
         ctype: plain ? n : r.ctype,
+        own: plain ? !!td : r.own, // nazwa typu z kodu użytkownika (harness deklaruje zmienne właśnie nim)
+        cq: !!(r.cq || (plain && cq)),
         ptr: r.ptr + dptr,
         dims: ddims.concat(r.dims),
         fnptr: !!(r.fnptr || dfn),
@@ -648,6 +898,7 @@
       hasBody: !!tp.body,
       consts: tp.body && tp.kw === 'enum' ? enumConsts(tp.T, tp.body[0], tp.body[1], tp.src, {}) : null,
       fields: tp.body && tp.kw !== 'enum' ? bodyFields(tp.T, tp.body[0], tp.body[1], tp.src) : null,
+      cq: tp.quals.includes('const'),
     };
   }
   /**
@@ -666,8 +917,9 @@
         continue;
       }
       for (const d of f.decls) {
-        if (d.ptr || b.ptr || b.fnptr) continue; // adres zależy od buildu
+        if (d.ptr || b.ptr || b.fnptr || d.flex) continue; // adres zależy od buildu; data[] jest poza sizeof
         const path = prefix + d.name;
+        if (d.bits && (f.spec.cq || b.cq)) return null; // pole bitowe const: maski nie da się zapisać
         if (d.bits) out.push(path + ':');
         else {
           const sub = !d.dims && !b.dims.length && b.cat === 'rec' && maskPaths(b.fields, env, path + '.', depth + 1);
@@ -682,28 +934,30 @@
   const IDX_FIELD =
     /^(i|j|k|n|m|idx|index|pos|position|head|tail|count|cnt|len|length|size|num|wr|rd|top|used|fill|level|offset|ofs|shift|state)$|(idx|index|count|cnt|len|length|size|pos|head|tail|num|offset|shift)$/i;
   /**
-   * Members that get typed values (data "pola struktury"): [{path, type, ctype, dims, consts, zero}]. Pointers,
-   * bit-fields, unions and arrays of structures stay zero. null when the layout is not known.
+   * Members that get typed values (data "pola struktury"): [{path, type, ctype, dims, consts, zero, cq}]. Pointers,
+   * bit-fields, unions, arrays of structures and flexible array members stay zero; cq: a const member (filled
+   * through memcpy, an assignment would not compile). null when the layout is not known.
    */
-  function fieldPlan(fields, env, prefix, depth) {
+  function fieldPlan(fields, env, prefix, depth, cq0) {
     if (!fields || depth > 3) return null;
     const out = [];
     for (const f of fields) {
       const b = baseOf(f.spec, env, 0);
+      const cq = !!(cq0 || f.spec.cq || b.cq);
       if (f.anon) {
         if (b.cat === 'rec' && !b.ptr && !b.uni) {
-          const p = fieldPlan(b.fields, env, prefix, depth + 1);
+          const p = fieldPlan(b.fields, env, prefix, depth + 1, cq);
           if (p) out.push(...p);
         }
         continue;
       }
       for (const d of f.decls) {
-        if (d.ptr || d.bits || b.ptr || b.fnptr) continue;
+        if (d.ptr || d.bits || d.flex || b.ptr || b.fnptr) continue;
         const path = prefix + d.name;
         const dims = (d.dims || 0) + b.dims.length;
         if (b.cat === 'num' && !(b.valueOnly && dims)) {
           const bool = /^(bool|_Bool)$/.test(String(b.ctype || '').trim());
-          out.push({
+          const e = {
             path,
             type: b.type,
             ctype: b.ctype,
@@ -713,16 +967,30 @@
               !isFloat(b.type) &&
               !bool &&
               (IDX_FIELD.test(d.name) || SIZE_NAMES.test(d.name) || TAP_NAMES.test(d.name)),
-          });
-        } else if (b.cat === 'enum')
-          out.push({ path, type: 'i32', ctype: b.ctype, dims, consts: (b.consts || []).map((c) => c.name) });
-        else if (b.cat === 'rec' && !dims && !b.uni) {
-          const p = fieldPlan(b.fields, env, path + '.', depth + 1);
+          };
+          if (cq) e.cq = true;
+          out.push(e);
+        } else if (b.cat === 'enum') {
+          const e = { path, type: 'i32', ctype: b.ctype, dims, consts: (b.consts || []).map((c) => c.name) };
+          if (cq) e.cq = true;
+          out.push(e);
+        } else if (b.cat === 'rec' && !dims && !b.uni) {
+          const p = fieldPlan(b.fields, env, path + '.', depth + 1, cq);
           if (p) out.push(...p);
         }
       }
     }
     return out;
+  }
+  /** The structure has a const member (also in a nested structure): assigning the whole object does not compile. */
+  function hasConstField(fields, env, depth) {
+    if (!fields || depth > 3) return false;
+    return fields.some((f) => {
+      const b = baseOf(f.spec, env, 0);
+      const inner = () => b.cat === 'rec' && !b.ptr && hasConstField(b.fields, env, depth + 1);
+      if (f.anon) return inner();
+      return f.decls.some((d) => d.cptr || (!d.ptr && !b.ptr && (f.spec.cq || b.cq || inner())));
+    });
   }
   /** Full type of a parameter / return type text after typedef and macro expansion. */
   function resolveType(text, env, isParam) {
@@ -810,7 +1078,7 @@
       if (r.dims.length) {
         if (r.cat !== 'num' || r.valueOnly) return fail('tablica wielowymiarowa elementów, które nie są liczbami');
         const n = r.dims.map((d) => evalConst(d, env.known));
-        if (!n.every((x) => Number.isFinite(x) && x > 0))
+        if (!n.every((x) => Number.isInteger(x) && x > 0))
           return fail('tablica wielowymiarowa o wymiarze, którego nie da się policzyć');
         a._inner = n.map((x) => `[${x}]`).join('');
         a._innerN = n.reduce((x, y) => x * y, 1);
@@ -819,6 +1087,7 @@
         a.type = r.type;
         a.fill = out ? 'zeros' : r.type === 'f32' || r.type === 'f64' ? 'sine' : 'noise';
         a._ctype = r.ctype;
+        if (r.own) a._own = true; // własny typedef (np. q31_t jako int): bufor tego typu, nie int32_t
         if (r.amb) a._bytes = true; // typ z kilkoma definicjami (#if): rozmiar elementu zna tylko kompilator
       } else if (r.cat === 'void') {
         a.fill = out ? 'zeros' : 'noise';
@@ -861,9 +1130,92 @@
     return o;
   }
 
+  // słowa w typie wyniku, które nie są typem (makra atrybutów rozwijają się do nich)
+  const NOT_TYPE = new Set(
+    'static extern inline __inline __inline__ __forceinline _Noreturn noreturn register __STATIC_INLINE __STATIC_FORCEINLINE CL_NOINLINE CL_KEEP'.split(
+      ' ',
+    ),
+  );
+  const TYPE_KW = new Set(
+    'void char short int long float double signed unsigned _Bool bool _Complex __int128 struct union enum'.split(' '),
+  );
+  /** A macro that expands to attributes, storage words or nothing: #define RAMFUNC __attribute__((…)), #define API. */
+  function attrMacro(name, env, depth) {
+    const m = env.macros.get(name);
+    if (!m || m.params || depth > 4) return false;
+    const T = C.lex(C.stripComments(m.body || ''));
+    for (let k = 0; k < T.length; k++) {
+      const t = T[k];
+      if (t.v === '[' && T[k + 1] && T[k + 1].v === '[') k = C.matchClose(T, k);
+      else if (t.t === 'id' && T[k + 1] && T[k + 1].v === '(' && /^(__\w+|_Alignas|alignas)$/.test(t.v))
+        k = C.matchClose(T, k + 1);
+      else if (!(t.t === 'id' && (NOT_TYPE.has(t.v) || attrMacro(t.v, env, depth + 1)))) return false;
+    }
+    return true;
+  }
+  /**
+   * Return type of a definition without what is not a type: macros of attributes (RAMFUNC, API, FAST_CODE) and,
+   * when a name the code does not define stands right before a type (MY_SECTION float), that name.
+   */
+  function retTypeText(ret, env) {
+    const T = C.lex(C.stripComments(String(ret || '')));
+    const typeName = (v) =>
+      TYPE_KW.has(v) || env.typedefs.has(v) || !!C.elemType(v) || !!VALUE_ONLY[v] || env.macros.has(v);
+    const out = [];
+    T.forEach((t, k) => {
+      if (t.t === 'id' && !TYPE_KW.has(t.v) && attrMacro(t.v, env, 0)) return;
+      const nx = T[k + 1];
+      if (
+        t.t === 'id' &&
+        !typeName(t.v) &&
+        !C.QUAL.has(t.v) &&
+        nx &&
+        nx.t === 'id' &&
+        !C.QUAL.has(nx.v) &&
+        !NOT_TYPE.has(nx.v) &&
+        nx.v !== 'volatile'
+      )
+        return; // nieznane makro z nagłówka spoza kodu przed typem
+      out.push(t.v);
+    });
+    return (
+      out
+        .join(' ')
+        .replace(/\s*\*\s*/g, '*')
+        .trim() || 'int'
+    );
+  }
+  /** Parameters that are compiled: #if/#ifdef inside the parameter list evaluated with the variant's macros. */
+  function activeParams(params, env) {
+    if (!params.some((p) => p.pp)) return params;
+    const items = [],
+      at = [];
+    for (const p of params) {
+      for (const d of p.pp || []) {
+        const dir = C.ppInfo(d).dir;
+        const k = /^(if|ifdef|ifndef)$/.test(dir)
+          ? 'if'
+          : /^elif/.test(dir)
+            ? 'elif'
+            : dir === 'else'
+              ? 'else'
+              : dir === 'endif'
+                ? 'endif'
+                : null;
+        if (k) items.push({ k, text: d });
+      }
+      at.push(items.length);
+      items.push({ k: 'p' });
+    }
+    const act = activeItems(items, env);
+    return params.filter((p, i) => act[at[i]] !== false);
+  }
+
   function guessSpec(func, ctx) {
     const env = envOf(ctx);
-    const args = func.params.filter((p) => p.text.trim() !== '...').map((p) => argFor(p, env));
+    const args = activeParams(func.params, env)
+      .filter((p) => p.text.trim() !== '...')
+      .map((p) => argFor(p, env));
     for (const a of args) {
       if (a.kind !== 'val' || !a.supported || a._enum) continue;
       if (SIZE_NAMES.test(a.name)) a.value = 'N';
@@ -886,8 +1238,9 @@
           a.fill = 'noise';
         }
       }
-    const retC = func.ret.replace(/\b(const|static|inline)\b/g, '').trim();
-    const r = resolveType(func.ret, env, false);
+    const retT = retTypeText(func.ret, env);
+    const retC = retT.replace(/\b(const|static|inline)\b/g, '').trim();
+    const r = resolveType(retT, env, false);
     let ret = null,
       kind = 'void';
     if (r.fnptr) kind = 'fnptr';
@@ -905,6 +1258,8 @@
       spec._retCt = r.ctype.trim();
       const mask = r.cat === 'rec' && maskPaths(r.fields, env, '', 0);
       if (mask) spec._retMask = mask;
+      // struktura z polem const: wynik kopiowany przez memcpy (przypisanie by się nie skompilowało)
+      if (r.cat === 'rec' && hasConstField(r.fields, env, 0)) spec._retConst = true;
     }
     return spec;
   }
@@ -921,20 +1276,42 @@
     const g = guessSpec(fn, env);
     const oldArgs = call.args || [];
     const newNames = new Set(g.args.map((a) => a.name));
+    // ustawienia parametrów, których ta sygnatura nie ma (inny wariant, chwilowa zmiana): odłożone, nie skasowane
+    const stash = Object.assign({}, call.stash);
+    const used = new Set();
     const args = g.args.map((ga, i) => {
       let old = oldArgs.find((o) => o.name && o.name === ga.name);
       if (!old && oldArgs.length === g.args.length && oldArgs[i] && !newNames.has(oldArgs[i].name)) old = oldArgs[i];
+      if (!old && stash[ga.name] && stash[ga.name].kind === ga.kind) old = stash[ga.name];
+      if (old) used.add(old);
+      delete stash[ga.name];
       if (!old || old.kind !== ga.kind) return ga;
       const a = {};
       for (const [k, v] of Object.entries(old)) if (k.charAt(0) !== '_') a[k] = v;
       a.name = ga.name;
-      if (a.kind !== 'val' || !(a.supported && ga.supported && isFloat(a.type) === isFloat(ga.type))) a.type = ga.type;
+      // typ zawsze z kodu (nie ma wyboru typu w panelu); wartości spoza nowego typu pokazuje checkSpec
+      a.type = ga.type;
       a.supported = ga.supported;
+      // bufor const nie może być wyjściem (np. dopisane const w kodzie): wejście z danymi, inaczej funkcja dostaje
+      // zera, a bufor znika z panelu (wejścia pomijają wyjścia, wyjścia pomijają const)
+      if (a.kind === 'buf' && ga._const && a.dir !== 'in') {
+        a.dir = 'in';
+        if (a.fill === 'zeros') a.fill = ga.fill;
+        delete a.watch;
+      }
       for (const [k, v] of Object.entries(ga)) if (k.charAt(0) === '_') a[k] = v;
       return a;
     });
+    for (const o of oldArgs)
+      if (!used.has(o) && o.name && !newNames.has(o.name)) {
+        const keep = {};
+        for (const [k, v] of Object.entries(o)) if (k.charAt(0) !== '_' || k === '_const') keep[k] = v;
+        stash[o.name] = keep;
+      }
     const out = {};
-    for (const [k, v] of Object.entries(call)) if (k.charAt(0) !== '_') out[k] = v;
+    for (const [k, v] of Object.entries(call)) if (k.charAt(0) !== '_' && k !== 'stash') out[k] = v;
+    const sk = Object.keys(stash).slice(-16);
+    if (sk.length) out.stash = Object.fromEntries(sk.map((k) => [k, stash[k]]));
     out.args = args;
     if (out.ret !== g.ret) out.ret = g.ret;
     if ('retC' in out ? g.retC !== out.retC : g._retKind !== 'void') out.retC = g.retC;
@@ -942,6 +1319,7 @@
     if (g._proto) out._proto = g._proto;
     if (g._retCt) out._retCt = g._retCt;
     if (g._retMask) out._retMask = g._retMask;
+    if (g._retConst) out._retConst = g._retConst;
     return out;
   }
   /**
@@ -952,8 +1330,7 @@
   function resolveSpec(spec, files, testsCode, visible) {
     const env = typeEnv(files);
     const sp = migrateSpec(spec);
-    const defined = new Set();
-    for (const f of files || []) for (const fn of scanOf(f.code).funcs) if (!fn.isStatic) defined.add(fn.name);
+    const defined = new Set(funcList(files).map((f) => f.name));
     let testFns = null;
     const calls = sp.calls.map((c) => {
       const s0 = syncCall(c, env);
@@ -975,19 +1352,522 @@
   }
 
   const fmtR = (x) => (Math.abs(x) >= 1e6 ? x.toExponential(2) : String(x));
+  /** Names of the files the harness generates for every build (a user file with such a name would be replaced). */
+  const RESERVED_RE = /^(testy\.c|cl_main\.c|cl_user\.h|cl_harness\.[ch]|cl_startup\.c|cl_link\.ld)$/i;
   /** Functions to measure, from the code as it is now (no compiling): not static, not main. [{name, file, fn}] */
   function funcList(files) {
     const out = [],
       seen = new Set();
+    const env = typeEnv(files || []);
+    const srcs = (files || []).filter((f) => SRC_RE.test(f.name));
+    // nagłówek kompiluje się tylko jako część pliku .c: funkcja z nagłówka dołączonego dokładnie raz
+    const incOnce = (h) =>
+      srcs.filter((s) =>
+        new RegExp(`#\\s*include\\s*["<](?:[^">]*/)?${h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[">]`).test(s.code),
+      ).length === 1;
     for (const f of files || []) {
+      const src = SRC_RE.test(f.name);
+      if (!src && !(HDR_RE.test(f.name) && incOnce(base(f.name)))) continue;
       const sc = scanOf(String(f.code || ''));
       for (const fn of (sc && sc.funcs) || [])
         if (!fn.isStatic && fn.name !== 'main' && !seen.has(fn.name)) {
+          // tylko w gałęzi #if, która się nie kompiluje (#if 0, brak makra): nie ma czego mierzyć
+          if (src && !env.funcs.has(fn.name)) continue;
           seen.add(fn.name);
           out.push({ name: fn.name, file: f.name, fn });
         }
     }
     return out;
+  }
+  /** Calls of `from` in C code renamed to `to`: an identifier followed by "(", outside comments, strings and
+   *  preprocessor lines. Returns {code, n} (n: calls changed). */
+  function renameCalls(code, from, to) {
+    const src = String(code || '');
+    const T = C.lex(src);
+    let out = '',
+      last = 0,
+      n = 0;
+    T.forEach((t, i) => {
+      if (t.t !== 'id' || t.v !== from || !T[i + 1] || T[i + 1].v !== '(') return;
+      out += src.slice(last, t.s) + to;
+      last = t.e;
+      n++;
+    });
+    return { code: out + src.slice(last), n };
+  }
+  // signature of a call as the settings see it: buffers by element type, scalars by integer/float (the user may pick
+  // another integer type for a scalar), and the return type
+  const sigOf = (c) =>
+    [
+      c.ret,
+      ...(c.args || []).map((a) => (a.kind === 'buf' ? 'b:' + a.type : 'v:' + (isFloat(a.type) ? 'f' : 'i'))),
+    ].join(',');
+  /**
+   * The measured function renamed in the code. Its name is defined in no variant any more, and `to` takes its place:
+   * the function chosen in the list, or (to = null) the only other function with the same signature in every variant,
+   * not the reference function. Returns {from, to, call, tests, n}: the call with the new name and its settings kept,
+   * testy.c with its n calls renamed. null when this is not a plain rename: the old name still exists, the signature
+   * differs, several functions fit, or testy.c already uses the new name for something else.
+   */
+  function renameCall(spec, variants, tests, to) {
+    const call = spec && spec.calls && spec.calls[0];
+    if (!call || !call.func || call.func === to || !(variants || []).length) return null;
+    const from = call.func;
+    const lists = variants.map((v) => funcList(v.files));
+    if (lists.some((l) => l.some((f) => f.name === from))) return null;
+    const fits = (name) => {
+      const i = lists.findIndex((l) => l.some((f) => f.name === name));
+      if (i < 0 || name === call.ref) return false;
+      return sigOf(guessSpec(lists[i].find((f) => f.name === name).fn, variants[i].files)) === sigOf(call);
+    };
+    if (to == null) {
+      const cand = lists[0]
+        .map((f) => f.name)
+        .filter((nm) => lists.every((l) => l.some((f) => f.name === nm)) && fits(nm));
+      if (cand.length !== 1) return null;
+      to = cand[0];
+    } else if (!fits(to)) return null;
+    let t = String(tests || ''),
+      n = 0;
+    if (t.trim()) {
+      const T = C.lex(t);
+      if (T.some((k, i) => k.t === 'id' && k.v === to && !(T[i + 1] && T[i + 1].v === '('))) return null;
+      if (!scanOf(t).funcs.some((f) => f.name === from)) ({ code: t, n } = renameIdent(t, from, to));
+    }
+    const out = JSON.parse(JSON.stringify(call));
+    out.func = to;
+    return { from, to, call: out, tests: t, n };
+  }
+
+  // ------------------------------------------------------------------ zmiany nazw funkcji między wariantami
+  const sp1 = (s) =>
+    String(s || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const fnSigText = (fn) =>
+    `${sp1(fn.ret)}(${(fn.params || []).map((p) => sp1(p.base) + '*'.repeat(p.ptr || 0)).join(',')})`;
+  /**
+   * Functions the code defines (not main): name → {sig, file, pos, vis}. vis: other files see it (testy.c, the
+   * harness): not static, or in a header. sig: return and parameter types, without names and qualifiers.
+   */
+  function fnIndex(files) {
+    const m = new Map();
+    for (const f of files || []) {
+      const hdr = HDR_RE.test(f.name);
+      if (!hdr && !SRC_RE.test(f.name)) continue;
+      for (const fn of scanOf(String(f.code || '')).funcs)
+        if (fn.name !== 'main' && !m.has(fn.name))
+          m.set(fn.name, { sig: fnSigText(fn), file: f.name, pos: fn.s, vis: hdr || !fn.isStatic });
+    }
+    return m;
+  }
+  const LOST_MS = 120000;
+  /**
+   * Follows the functions of one variant from one look at its code to the next, to tell a renamed function from a
+   * new one. prev: the last result (null: first look). Entries: orig (the name before the renames not yet taken over
+   * by the rest of the project), cur (the name now; null while the function is missing), last (the name it had
+   * before it went missing), sig, file, pos, lost (when it went missing).
+   * A rename: the old name disappears and a new name with the same signature appears in the same file, at the same
+   * time (several: paired in file order) or within two minutes (a name deleted and typed anew). The same name back
+   * (cut and paste, undo) is the same function.
+   */
+  function trackFuncs(prev, files, now) {
+    now = now == null ? Date.now() : now;
+    const idx = fnIndex(files);
+    if (!prev || !prev.ids)
+      return {
+        ids: [...idx].map(([n, x]) => ({ orig: n, cur: n, last: n, sig: x.sig, file: x.file, pos: x.pos, lost: 0 })),
+      };
+    const fileNames = new Set((files || []).map((f) => f.name));
+    const ids = prev.ids
+      .filter((x) => x.cur || (fileNames.has(x.file) && now - x.lost < LOST_MS))
+      .map((x) => Object.assign({}, x));
+    const seen = new Set();
+    let gone = [];
+    for (const x of ids) {
+      if (!x.cur) continue;
+      const y = idx.get(x.cur);
+      if (y && !seen.has(x.cur)) {
+        seen.add(x.cur);
+        Object.assign(x, { sig: y.sig, file: y.file, pos: y.pos, last: x.cur });
+      } else gone.push(x);
+    }
+    let added = [...idx].filter(([n]) => !seen.has(n)).map(([n, y]) => Object.assign({ name: n }, y));
+    const take = (x, a) => {
+      Object.assign(x, { cur: a.name, last: a.name, sig: a.sig, file: a.file, pos: a.pos, lost: 0 });
+      added = added.filter((b) => b !== a);
+      gone = gone.filter((g) => g !== x);
+    };
+    // the same name back
+    for (const a of added.slice()) {
+      const x = ids.find((i) => !i.cur && i.last === a.name);
+      if (x) take(x, a);
+    }
+    // renamed in one edit: paired by file and signature, in file order
+    const key = (x) => x.file + '\0' + x.sig;
+    for (const k of new Set(gone.map(key))) {
+      const g = gone.filter((x) => key(x) === k).sort((p, q) => p.pos - q.pos);
+      const a = added.filter((x) => key(x) === k).sort((p, q) => p.pos - q.pos);
+      if (g.length && g.length === a.length) g.forEach((x, i) => take(x, a[i]));
+    }
+    for (const x of gone) Object.assign(x, { cur: null, lost: now });
+    // a name typed anew after it was deleted: one missing function and one new one with its signature, same file
+    for (const a of added.slice()) {
+      const l = ids.filter((x) => !x.cur && key(x) === key(a));
+      if (l.length === 1 && added.filter((b) => key(b) === key(a)).length === 1) take(l[0], a);
+    }
+    for (const a of added)
+      ids.push({ orig: a.name, cur: a.name, last: a.name, sig: a.sig, file: a.file, pos: a.pos, lost: 0 });
+    return { ids };
+  }
+  /**
+   * Renames over the variants, from their trackers (trackFuncs). done: [{from, to}]: the old name is defined in no
+   * variant any more and each variant that renamed it uses the same new name. partial: [{from, to, done: [ids],
+   * left: [ids that still define the old name], clash: [ids of left that already define the new name]}].
+   * split: [{from, to: {id: name}}]: the variants gave it different names.
+   */
+  function renameState(variants, trackers) {
+    const vs = variants || [];
+    const idx = vs.map((v) => fnIndex(v.files));
+    const by = new Map();
+    vs.forEach((v, i) => {
+      const t = trackers && trackers[i];
+      for (const x of (t && t.ids) || [])
+        if (x.cur && x.cur !== x.orig) {
+          if (!by.has(x.orig)) by.set(x.orig, new Map());
+          by.get(x.orig).set(v.id, x.cur);
+        }
+    });
+    const out = { done: [], partial: [], split: [] };
+    for (const [from, m] of by) {
+      const tos = [...new Set(m.values())];
+      const left = vs.filter((v, i) => idx[i].has(from)).map((v) => v.id);
+      if (tos.length > 1) out.split.push({ from, to: Object.fromEntries(m) });
+      else if (!left.length) out.done.push({ from, to: tos[0] });
+      else
+        out.partial.push({
+          from,
+          to: tos[0],
+          done: [...m.keys()],
+          left,
+          clash: left.filter((id) => idx[vs.findIndex((v) => v.id === id)].has(tos[0])),
+        });
+    }
+    return out;
+  }
+  /** A rename taken over by the whole project: its old name stops being the reference in every tracker. */
+  function acceptRename(trackers, from) {
+    for (const t of trackers || []) for (const x of (t && t.ids) || []) if (x.orig === from) x.orig = x.cur || x.last;
+  }
+  // a word before a name that makes it a declaration of a variable (not a use of the function)
+  const NOT_DECL = new Set(['return', 'case', 'goto', 'sizeof', 'else', 'do', 'defined']);
+  const declBefore = (T, i) => {
+    const p = T[i - 1];
+    if (!p) return false;
+    if (p.t === 'id') return !NOT_DECL.has(p.v);
+    return p.v === '*' && T[i - 2] && T[i - 2].t === 'id' && !NOT_DECL.has(T[i - 2].v);
+  };
+  /**
+   * The function `from` renamed to `to` in C code: every use of the name (definition, prototypes, calls, pointers to
+   * it, #define lines), not struct members or comments and strings. Where the code also declares a variable named
+   * `from`, only calls are renamed. clash: the code already uses `to` for something that is not a function call.
+   * Returns {code, n, clash}.
+   */
+  function renameIdent(code, from, to) {
+    const src = String(code || '');
+    const T = C.lex(src);
+    const member = (i) => T[i - 1] && T[i - 1].t === 'op' && (T[i - 1].v === '.' || T[i - 1].v === '->');
+    const call = (i) => T[i + 1] && T[i + 1].v === '(';
+    let shadow = false,
+      clash = false;
+    T.forEach((t, i) => {
+      if (t.t !== 'id' || member(i)) return;
+      if (t.v === from && !call(i) && declBefore(T, i)) shadow = true;
+      if (t.v === to && !call(i)) clash = true;
+    });
+    const re = new RegExp(`\\b${from}\\b`, 'g');
+    let out = '',
+      last = 0,
+      n = 0;
+    T.forEach((t, i) => {
+      let v = null;
+      if (t.t === 'pp' && /^#\s*define\b/.test(t.v) && re.test(t.v)) {
+        re.lastIndex = 0;
+        v = t.v.replace(re, () => (n++, to));
+      } else if (t.t === 'id' && t.v === from && !member(i) && (call(i) || !shadow)) {
+        v = to;
+        n++;
+      }
+      re.lastIndex = 0;
+      if (v == null) return;
+      out += src.slice(last, t.s) + v;
+      last = t.e;
+    });
+    return { code: out + src.slice(last), n, clash };
+  }
+  const C_WORDS = new Set(
+    'if for while switch return sizeof do else case goto break continue default typedef defined _Alignof _Generic __attribute__ __asm__ asm __builtin_expect TEST void char short int long float double signed unsigned _Bool bool const volatile static extern inline register restrict struct union enum auto'.split(
+      ' ',
+    ),
+  );
+  /**
+   * Names in C code that may be functions of other files: called, or used bare (a pointer to a function) where the
+   * code declares no variable with that name; not members, keywords or what the code defines itself.
+   */
+  function usedNames(code) {
+    const src = String(code || '');
+    const T = C.lex(src);
+    const own = new Set(scanOf(src).funcs.map((f) => f.name));
+    for (const t of T) {
+      const m = t.t === 'pp' && t.v.match(/^#\s*define\s+([A-Za-z_]\w*)/);
+      if (m) own.add(m[1]);
+    }
+    // nazwa wywoływana albo użyta bez wywołania (wskaźnik na funkcję), jeśli kod nie deklaruje takiej zmiennej
+    const called = new Set(),
+      bare = new Set(),
+      decl = new Set();
+    T.forEach((t, i) => {
+      if (t.t !== 'id' || C_WORDS.has(t.v) || own.has(t.v)) return;
+      const p = T[i - 1];
+      if (p && p.t === 'op' && (p.v === '.' || p.v === '->')) return;
+      if (T[i + 1] && T[i + 1].v === '(') called.add(t.v);
+      else if (declBefore(T, i)) decl.add(t.v);
+      else bare.add(t.v);
+    });
+    for (const x of bare) if (!decl.has(x)) called.add(x);
+    return called;
+  }
+  /**
+   * The same function under another name in the other variants: `name` is defined in some variants only, and one
+   * name with the same signature is defined in each of the others and in none of these. → {to, left: [ids with
+   * `name`], done: [ids with the other name]} or null.
+   */
+  function counterpart(variants, name, idx) {
+    const vs = variants || [];
+    idx = idx || vs.map((v) => fnIndex(v.files));
+    const P = vs.filter((v, i) => idx[i].has(name));
+    const Q = vs.filter((v, i) => !idx[i].has(name));
+    if (!P.length || !Q.length) return null;
+    const sig = idx[vs.indexOf(P[0])].get(name).sig;
+    if (P.some((v) => idx[vs.indexOf(v)].get(name).sig !== sig)) return null;
+    const qi = vs.indexOf(Q[0]);
+    const cand = [...idx[qi]]
+      .filter(([n, x]) => n !== name && x.sig === sig && x.vis)
+      .map(([n]) => n)
+      .filter(
+        (n) =>
+          Q.every((v) => (idx[vs.indexOf(v)].get(n) || {}).sig === sig) && P.every((v) => !idx[vs.indexOf(v)].has(n)),
+      );
+    return cand.length === 1 ? { to: cand[0], left: P.map((v) => v.id), done: Q.map((v) => v.id) } : null;
+  }
+  const idList = (ids) => (ids.length > 1 ? 'wariantach ' : 'wariancie ') + ids.join(', ');
+  /**
+   * Problems between files that stop builds from compiling, found before compiling: testy.c, the hand-written
+   * harness or the measurement uses a function that some variants do not define (usually one renamed in some
+   * variants only), a variant still uses an old name. opts: {manualMain, renamed: Map old → new name (renames of
+   * this session), partial: renameState().partial}.
+   * Returns [{ci: 0, ai: null, field: 'func', level: 'err' | 'warn', msg, hint, variants: [ids that will not
+   * compile], all: every variant, xfix: {key: 'rename' (from → to in variants vids, then everywhere) | 'tests'
+   * (from → to in testy.c) | 'func' (measure `to`), from, to, vids, label}}].
+   */
+  function crossCheck(spec, variants, testsCode, opts) {
+    opts = opts || {};
+    const vs = variants || [];
+    const out = [];
+    if (!vs.length) return out;
+    const idx = vs.map((v) => fnIndex(v.files));
+    const renamed = opts.renamed || new Map();
+    const partial = opts.partial || [];
+    const ids = (pred) => vs.filter((v, i) => pred(v, i)).map((v) => v.id);
+    const mentions = new Map();
+    const mentionsOf = (i) => {
+      if (!mentions.has(i)) {
+        const s = new Set();
+        for (const f of vs[i].files || []) for (const t of C.lex(String(f.code || ''))) if (t.t === 'id') s.add(t.v);
+        mentions.set(i, s);
+      }
+      return mentions.get(i);
+    };
+    const tests = String(testsCode || '');
+    const measured = new Set(((spec && spec.calls) || []).map((c) => c.func));
+    const testsUse = usedNames(tests);
+    // ta sama funkcja pod dwiema nazwami (a w części wariantów, b w pozostałych): poprawka zmienia a → b w wariantach
+    // z a. Kierunek: zmiana nazwy widziana w tej sesji; bez niej nazwa mierzona, potem ta z testy.c.
+    const fixFor = (x) => {
+      let a, b, left;
+      const p = partial.find((r) => r.from === x || r.to === x);
+      if (p) [a, b, left] = [p.from, p.to, p.left];
+      else {
+        const c = counterpart(vs, x, idx);
+        if (!c) return null;
+        const y = c.to;
+        const keepX = measured.has(x) || (!measured.has(y) && testsUse.has(x) && !testsUse.has(y));
+        [a, b, left] = keepX ? [y, x, c.done] : [x, y, c.left];
+      }
+      const other = x === a ? b : a;
+      const clash = left.filter((id) => idx[vs.findIndex((v) => v.id === id)].has(b));
+      if (clash.length) return { other, hint: `W ${idList(clash)} jest już funkcja ${b}.` };
+      return {
+        other,
+        xfix: { key: 'rename', from: a, to: b, vids: left, label: `Zmień ${a} → ${b} w ${idList(left)}` },
+      };
+    };
+    const users = [['testy.c', tests]];
+    if (opts.manualMain) users.push(['harness', String(opts.manualMain)]);
+    for (const [who, code] of users) {
+      if (!code.trim()) continue;
+      for (const x of usedNames(code)) {
+        const has = vs.map((v, i) => !!(idx[i].get(x) || {}).vis);
+        if (has.every(Boolean)) continue;
+        if (!has.some(Boolean)) {
+          const y = renamed.get(x);
+          if (!y || !idx.every((m) => m.has(y))) continue;
+          const r = who === 'testy.c' ? renameIdent(code, x, y) : null;
+          out.push({
+            ci: 0,
+            ai: null,
+            field: 'func',
+            level: 'err',
+            msg: `${who} używa ${x}, a ta funkcja nazywa się teraz ${y}: żaden wariant się nie skompiluje.`,
+            hint: r && r.clash ? `W testy.c nazwa ${y} jest też użyta inaczej (zmienna?): zmień ją najpierw.` : '',
+            variants: vs.map((v) => v.id),
+            all: true,
+            xfix:
+              who === 'testy.c' && !(r && r.clash)
+                ? { key: 'tests', from: x, to: y, label: `Zmień ${x} na ${y} w testy.c` }
+                : null,
+          });
+          continue;
+        }
+        // brak w części wariantów: tam build się nie uda, chyba że wariant bierze tę nazwę skądinąd (biblioteka)
+        const bad = ids((v, i) => !has[i] && !mentionsOf(i).has(x));
+        if (!bad.length) continue;
+        const f = fixFor(x);
+        out.push({
+          ci: 0,
+          ai: null,
+          field: 'func',
+          level: 'err',
+          msg: `${who} używa ${x}, a w ${idList(bad)} tej funkcji nie ma${f ? ` (jest ${f.other})` : ''}: ${bad.length > 1 ? 'te warianty się nie skompilują' : 'ten wariant się nie skompiluje'}.`,
+          hint: f ? f.hint || '' : `Dopisz ${x} w ${idList(bad)} albo usuń to użycie z ${who}.`,
+          variants: bad,
+          all: bad.length === vs.length,
+          xfix: f ? f.xfix || null : null,
+        });
+      }
+    }
+    // mierzona funkcja (i referencyjna) w części wariantów: tam nic nie zostanie zmierzone albo porównane
+    for (const call of (spec && spec.calls) || []) {
+      for (const [x, what] of [
+        [call.func, 'measure'],
+        [String(call.ref || '').trim(), 'ref'],
+      ]) {
+        if (!x || !isCIdent(x)) continue;
+        if (what === 'ref' && scanOf(tests).funcs.some((f) => f.name === x)) continue;
+        const miss = ids((v, i) => !(idx[i].get(x) || {}).vis);
+        if (!miss.length) continue;
+        if (miss.length === vs.length) {
+          const y = renamed.get(x);
+          if (what === 'measure' && y && idx.every((m) => (m.get(y) || {}).vis))
+            out.push({
+              ci: 0,
+              ai: null,
+              field: 'func',
+              level: 'err',
+              msg: `Funkcja ${x} nazywa się teraz ${y}.`,
+              hint: '',
+              variants: [],
+              all: false,
+              xfix: { key: 'func', from: x, to: y, label: `Mierz ${y} (ustawienia zostaną)` },
+            });
+          continue;
+        }
+        const f = fixFor(x);
+        out.push({
+          ci: 0,
+          ai: null,
+          field: 'func',
+          level: 'warn',
+          msg:
+            what === 'measure'
+              ? `W ${idList(miss)} nie ma funkcji ${x}${f ? ` (jest ${f.other})` : ''}: tam nic nie zostanie zmierzone.`
+              : `W ${idList(miss)} nie ma funkcji referencyjnej ${x}${f ? ` (jest ${f.other})` : ''}.`,
+          hint: f ? f.hint || '' : '',
+          variants: [],
+          all: false,
+          xfix: f ? f.xfix || null : null,
+        });
+      }
+    }
+    // stara nazwa w kodzie wariantu, który funkcję przemianował (wywołanie w innym pliku, wskaźnik)
+    for (const [x, y] of renamed) {
+      vs.forEach((v, i) => {
+        if (idx[i].has(x) || !idx[i].has(y)) return;
+        const fl = (v.files || []).filter((f) => usedNames(f.code).has(x));
+        if (!fl.length) return;
+        out.push({
+          ci: 0,
+          ai: null,
+          field: 'func',
+          level: 'err',
+          msg: `W wariancie ${v.id} (${fl.map((f) => f.name).join(', ')}) jest jeszcze stara nazwa ${x}, a funkcja nazywa się teraz ${y}: ten wariant się nie skompiluje.`,
+          hint: '',
+          variants: [v.id],
+          all: false,
+          xfix: { key: 'rename', from: x, to: y, vids: [v.id], label: `Zmień ${x} → ${y} w wariancie ${v.id}` },
+        });
+      });
+    }
+    // ta sama nazwa zdefiniowana w dwóch plikach .c jednego wariantu (np. import „tylko do wariantu B” obok starego
+    // pliku): linker zgłosi „multiple definition”
+    vs.forEach((v) => {
+      const where = new Map();
+      for (const f of (v.files || []).filter((x) => SRC_RE.test(x.name))) {
+        const sc = scanOf(String(f.code || ''));
+        // tylko funkcje: lista zmiennych globalnych parsera obejmuje też pola struktur i stałe enum
+        const names = new Set(
+          sc.funcs.filter((fn) => !fn.isStatic && !/\binline\b/.test(fn.sigText)).map((fn) => fn.name),
+        );
+        for (const n of names) where.set(n, (where.get(n) || []).concat(f.name));
+      }
+      for (const [n, fl] of where)
+        if (fl.length > 1)
+          out.push({
+            ci: 0,
+            ai: null,
+            field: 'func',
+            level: 'err',
+            msg: `W wariancie ${v.id} funkcja ${n} jest zdefiniowana w ${fl.length} plikach (${fl.join(', ')}): linker zgłosi „multiple definition”, ten wariant się nie skompiluje.`,
+            hint: 'Usuń jedną definicję (albo cały stary plik ×) lub dopisz static.',
+            variants: [v.id],
+            all: vs.length === 1,
+            xfix: null,
+          });
+    });
+    // to samo z kilku stron (testy.c i mierzona funkcja) z tą samą poprawką: jeden komunikat z przyciskiem
+    const seenFix = new Set();
+    return out.filter((x) => {
+      if (!x.xfix) return true;
+      const k = JSON.stringify(x.xfix);
+      if (seenFix.has(k)) return false;
+      seenFix.add(k);
+      return true;
+    });
+  }
+  /** Some file declares `name` with a plain prototype (not inline), which makes an inline definition external. */
+  function plainDecl(files, name) {
+    for (const f of files || []) {
+      const T = C.lex(String(f.code || ''));
+      for (let i = 0; i < T.length; i++) {
+        if (T[i].t !== 'id' || T[i].v !== name || !T[i + 1] || T[i + 1].v !== '(') continue;
+        const close = C.matchClose(T, i + 1);
+        if (close < 0 || !T[close + 1] || T[close + 1].v !== ';') continue;
+        let j = i - 1;
+        while (j >= 0 && T[j].t !== 'pp' && T[j].v !== ';' && T[j].v !== '}' && T[j].v !== '{') j--;
+        if (!T.slice(j + 1, i).some((t) => /^(inline|__inline__|__inline)$/.test(t.v))) return true;
+      }
+    }
+    return false;
   }
   /** Names of scalar parameters that buffer lengths depend on (their value cannot change between data sets). */
   function lenRefs(call) {
@@ -1036,6 +1916,19 @@
       }
       const fn = env.funcs.get(call.func);
       const g = fn ? guessSpec(fn, env) : null;
+      // C99: „inline” bez static i bez zwykłej deklaracji to nie jest definicja zewnętrzna, więc linker jej nie znajdzie
+      if (fn && /\b(inline|__inline__|__inline)\b/.test(fn.sigText) && !fn.isStatic && !/\bextern\b/.test(fn.sigText))
+        if (!plainDecl(files, call.func))
+          add(
+            ci,
+            null,
+            'func',
+            'err',
+            `${call.func} jest „inline” bez static: w C to tylko definicja do wstawiania, linker nie znajdzie funkcji.`,
+            `Usuń inline albo dopisz w tym pliku prototyp bez inline: ${String(fn.sigText)
+              .replace(/\b(inline|__inline__|__inline)\b\s*/g, '')
+              .trim()};`,
+          );
       const seed = sp.seed;
       const sc0 = {};
       call.args.forEach((a, ai) => {
@@ -1174,6 +2067,21 @@
             `Funkcji „${r}” nie ma w kodzie ani w testy.c.`,
             `Dopisz w testy.c funkcję ${r} z tą samą sygnaturą co ${call.func}.`,
           );
+        else if (fn) {
+          // cl_main.c deklaruje funkcję referencyjną z sygnaturą mierzonej; inna definicja kompiluje się bez błędu
+          // (osobne pliki), a w emulatorze kończy się odczytem spoza pamięci albo złym porównaniem
+          const tenv = typeEnv([...(files || []), { name: 'testy.c', code: String(testsCode || '') }]);
+          const rf = tenv.funcs.get(r);
+          if (rf && sigOf(guessSpec(rf, tenv)) !== sigOf(guessSpec(fn, tenv)))
+            add(
+              ci,
+              null,
+              'ref',
+              'err',
+              `Funkcja referencyjna ${r} ma inne parametry albo wynik niż ${call.func}: ${String(rf.sigText).replace(/\s+/g, ' ')} zamiast ${String(fn.sigText).replace(/\s+/g, ' ')}.`,
+              'Popraw jej sygnaturę (te same typy co mierzona funkcja) albo wybierz inną funkcję referencyjną.',
+            );
+        }
       }
       const ok = call.args.every((a) => a.supported);
       if (ok && !observed(call).length)
@@ -1392,64 +2300,9 @@
 
   /** Value of a preprocessor-style expression (integers, ! ~ * / % + - << >> < <= > >= == != & ^ | && || ?:). */
   function cexpr(text) {
-    const tok = text.match(/\d+|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%()!~<>&^|?:]/g) || [];
-    if (tok.join('') !== text.replace(/\s+/g, '')) return NaN;
-    let i = 0;
-    const BIN = {
-      '*': [10, (a, b) => a * b],
-      '/': [10, (a, b) => (b ? Math.trunc(a / b) : NaN)],
-      '%': [10, (a, b) => (b ? a % b : NaN)],
-      '+': [9, (a, b) => a + b],
-      '-': [9, (a, b) => a - b],
-      '<<': [8, (a, b) => a << b],
-      '>>': [8, (a, b) => a >> b],
-      '<': [7, (a, b) => +(a < b)],
-      '<=': [7, (a, b) => +(a <= b)],
-      '>': [7, (a, b) => +(a > b)],
-      '>=': [7, (a, b) => +(a >= b)],
-      '==': [6, (a, b) => +(a === b)],
-      '!=': [6, (a, b) => +(a !== b)],
-      '&': [5, (a, b) => a & b],
-      '^': [4, (a, b) => a ^ b],
-      '|': [3, (a, b) => a | b],
-      '&&': [2, (a, b) => +(!!a && !!b)],
-      '||': [1, (a, b) => +(!!a || !!b)],
-    };
-    const unary = () => {
-      const t = tok[i++];
-      if (t === '(') {
-        const v = expr(0);
-        if (tok[i++] !== ')') throw new Error('expr');
-        return v;
-      }
-      if (t === '!') return +!unary();
-      if (t === '~') return ~unary();
-      if (t === '-') return -unary();
-      if (t === '+') return unary();
-      if (t !== undefined && /^\d/.test(t)) return Number(t);
-      throw new Error('expr');
-    };
-    const expr = (min) => {
-      let v = unary();
-      for (;;) {
-        const t = tok[i];
-        if (t === '?' && min === 0) {
-          i++;
-          const a = expr(0);
-          if (tok[i++] !== ':') throw new Error('expr');
-          const b = expr(0);
-          v = v ? a : b;
-          continue;
-        }
-        const op = BIN[t];
-        if (!op || op[0] <= min) return v;
-        i++;
-        v = op[1](v, expr(op[0]));
-      }
-    };
     try {
-      const v = expr(0);
-      return i === tok.length ? v : NaN;
+      const x = cValue(text, null, true, 0);
+      return x.f === undefined ? Number(x.v) : NaN; // #if liczy tylko na liczbach całkowitych
     } catch (e) {
       return NaN;
     }
@@ -1524,65 +2377,19 @@
     return out;
   }
 
-  /** Value of an arithmetic expression with + - * / % and parentheses (no eval); NaN when invalid. */
-  function arith(text) {
-    const tok = text.match(/\d+(?:\.\d+)?|[-+*/%()]/g) || [];
-    if (tok.join('') !== text.replace(/\s+/g, '')) return NaN;
-    let i = 0;
-    const fail = () => {
-      throw new Error('expr');
-    };
-    const primary = () => {
-      const t = tok[i++];
-      if (t === '(') {
-        const v = sum();
-        if (tok[i++] !== ')') fail();
-        return v;
-      }
-      if (t === '-') return -primary();
-      if (t === '+') return primary();
-      return t !== undefined && /^\d/.test(t) ? Number(t) : fail();
-    };
-    const product = () => {
-      let v = primary();
-      while (tok[i] === '*' || tok[i] === '/' || tok[i] === '%') {
-        const op = tok[i++];
-        const r = primary();
-        v = op === '*' ? v * r : op === '/' ? v / r : v % r;
-      }
-      return v;
-    };
-    const sum = () => {
-      let v = product();
-      while (tok[i] === '+' || tok[i] === '-') {
-        const op = tok[i++];
-        const r = product();
-        v = op === '+' ? v + r : v - r;
-      }
-      return v;
-    };
-    try {
-      const v = sum();
-      return i === tok.length ? v : NaN;
-    } catch (e) {
-      return NaN;
-    }
-  }
-
   /** Buffer length from an expression such as "n + taps - 1" (N = benchmark size, consts = macros/enums). */
   function evalLen(expr, scalars, N, consts) {
-    const text = String(expr)
-      .trim()
-      .replace(/\b[A-Za-z_]\w*\b/g, (m) =>
-        m === 'N'
-          ? String(N)
-          : m in scalars && Number.isFinite(scalars[m])
-            ? String(scalars[m])
-            : consts && m in consts
-              ? '(' + consts[m] + ')'
-              : '?',
-      );
-    const v = arith(text);
+    const own = (o, m) => !!o && Object.prototype.hasOwnProperty.call(o, m);
+    // jak w C: n - n/2 przy n = 5 to 3 (dzielenie całkowite), nie 2.5
+    const v = cEval(String(expr).trim(), (m) =>
+      m === 'N'
+        ? N
+        : own(scalars, m) && Number.isFinite(scalars[m])
+          ? scalars[m]
+          : own(consts, m)
+            ? consts[m]
+            : undefined,
+    );
     return Number.isFinite(v) ? Math.max(0, Math.floor(v)) : NaN;
   }
 
@@ -1811,6 +2618,11 @@
           const hn = it.k === 'type' && (it.names || []).map((n) => provider.get(n)).find(Boolean);
           if (hn) return emitInclude({ path: hn, sys: false, text: `#include "${hn}"` }, ctx, out);
         } else text = it.k === 'proto' ? it.hText : it.text;
+        if (it.k === 'type' && it.names && it.names.length && it.names.every((n) => STD_TYPE_RE.test(n))) {
+          // własny typedef uint32_t itp.: cl_user.h ma już <stdint.h> (typ tego samego rozmiaru, inna nazwa C)
+          out.push(`/* CortexLab: pominięto typedef ${it.names.join(', ')} z ${fname} — jest w <stdint.h> */`);
+          return;
+        }
         const nt = norm(text);
         const key = ctx + '\n' + nt;
         if (st.keys.has(key)) return;
@@ -1856,9 +2668,14 @@
       const m = model(f.code);
       let out;
       if (CPP_RE.test(f.name)) {
-        // C++: tylko prototypy i extern (nagłówki C++ nie skompilują się w C)
+        // C++: tylko prototypy i extern (nagłówki C++ nie skompilują się w C); bez przeciążeń, szablonów,
+        // metod i referencji, których C nie zapisze (i tak nie mają powiązania "C")
+        const many = new Set(),
+          seen = new Set();
+        for (const fn of scanOf(f.code).funcs) (seen.has(fn.name) ? many : seen).add(fn.name);
+        const cOk = (it) => !many.has(it.name) && !/\btemplate\b|::|\boperator\b|&/.test(it.text);
         out = m.items
-          .filter((it) => (it.k === 'proto' && it.name !== 'main') || it.k === 'var')
+          .filter((it) => (it.k === 'proto' && it.name !== 'main' && cOk(it)) || it.k === 'var')
           .map((it) => it.text)
           .filter((t) => !st.keys.has('\n' + norm(t)) && st.keys.add('\n' + norm(t)));
       } else out = emitFile(m, 'c', '', f.name);
@@ -1892,7 +2709,7 @@
     const out = [];
     const re = /\bTEST\s*\(\s*([A-Za-z_]\w*)\s*\)/g;
     let m;
-    while ((m = re.exec(s))) out.push(m[1]);
+    while ((m = re.exec(s))) if (!out.includes(m[1])) out.push(m[1]);
     return out;
   }
 
@@ -2008,10 +2825,13 @@
   const SAME_AS_CTYPE = new Set(
     Object.values(CTYPE).concat(['q7_t', 'q15_t', 'q31_t', 'q63_t', 'float32_t', 'float64_t']),
   );
-  /** C type of the harness variable: the parameter's own type (int, char, sample_t, struct pt…) when it matters. */
+  /**
+   * C type of the harness variable: the parameter's own type (int, char, sample_t, struct pt…) when it matters;
+   * also q31_t and the like when the code defines them itself (typedef int q31_t: int32_t is long on ARM).
+   */
   function declType(a) {
     const c = a._ctype && a._ctype.trim();
-    return c && !SAME_AS_CTYPE.has(c) ? c : CTYPE[a.type] || 'uint8_t';
+    return c && (!SAME_AS_CTYPE.has(c) || a._own) ? c : CTYPE[a.type] || 'uint8_t';
   }
   /** Bytes for structures and types from outside the code (pattern repeated by cl_fill). */
   function bytePattern(a, seed) {
@@ -2061,9 +2881,23 @@
         return { c: lit(fit(n, e.type), e.type), bad: 'range' };
       return { c: lit(fit(n, e.type), e.type) };
     }
-    if (isCIdent(t) && ((consts && t in consts) || (visible && new RegExp(`\\b${t}\\b`).test(visible))))
-      return { c: t };
+    if (isCIdent(t) && ((consts && t in consts) || isVisible(t, visible))) return { c: t };
     return { bad: 'value' };
+  }
+  const visMemo = new Map();
+  /**
+   * A name main() can use as a value: an object-like macro or an enumerator defined in cl_user.h. Not any word of
+   * its text: a structure member or a parameter name there is not a value (it would be "undeclared").
+   */
+  function isVisible(name, visible) {
+    if (!visible) return false;
+    const names = memo(visMemo, visible, () => {
+      const m = model(visible);
+      const s = new Set(Object.keys(m.consts));
+      for (const [n, v] of Object.entries(m.macros)) if (!v.params) s.add(n);
+      return s;
+    });
+    return names.has(name);
   }
   /**
    * Statements that give structure members typed values: floats in [-1, 1], integers 0…15, bool 0/1, enums one of
@@ -2093,9 +2927,14 @@
       if (e.dims) {
         const el = lv + '[0]'.repeat(e.dims);
         body.push(
-          `for (size_t cl_k = 0; cl_k < sizeof ${lv} / sizeof ${el}; cl_k++) ((__typeof__(${el}) *)${lv})[cl_k] = ${x};`,
+          e.cq
+            ? `for (size_t cl_k = 0; cl_k < sizeof ${lv} / sizeof ${el}; cl_k++) { __typeof__(${el}) cl_x = ${x}; __builtin_memcpy((char *)(void *)${lv} + cl_k * sizeof cl_x, &cl_x, sizeof cl_x); }`
+            : `for (size_t cl_k = 0; cl_k < sizeof ${lv} / sizeof ${el}; cl_k++) ((__typeof__(${el}) *)${lv})[cl_k] = ${x};`,
         );
-      } else body.push(`${lv} = ${x};`);
+      } else if (e.cq)
+        // pole const: przypisanie się nie skompiluje, kopia bajtów tak (obiekt nie jest const)
+        body.push(`{ __typeof__(${lv}) cl_x = ${x}; __builtin_memcpy((void *)&${lv}, &cl_x, sizeof cl_x); }`);
+      else body.push(`${lv} = ${x};`);
     }
     if (isArr)
       L.push(
@@ -2124,10 +2963,11 @@
   function maskCode(target, addr, ct, paths, ind) {
     return [
       `${ind}{ static ${ct} cl_m;   /* maska: bajty pól = 0xff */`,
-      ...paths.map((p) =>
-        p.endsWith(':')
-          ? `${ind}  cl_m.${p.slice(0, -1)} = ~cl_m.${p.slice(0, -1)};`
-          : `${ind}  __builtin_memset(&cl_m.${p}, 0xff, sizeof cl_m.${p});`,
+      ...paths.map(
+        (p) =>
+          p.endsWith(':')
+            ? `${ind}  cl_m.${p.slice(0, -1)} = ~cl_m.${p.slice(0, -1)};`
+            : `${ind}  __builtin_memset((void *)&cl_m.${p}, 0xff, sizeof cl_m.${p});`, // (void *): także pole const
       ),
       `${ind}  cl_mask(${addr}, sizeof ${target}, &cl_m, sizeof cl_m); }`,
     ];
@@ -2326,8 +3166,8 @@
       const f = fit(n, a.type);
       return { c: lit(f, a.type), n: f };
     }
-    // nazwa, której wartości nie znamy (np. makro z nagłówka): tylko gdy cl_user.h ją pokazuje
-    if (isCIdent(t) && visible && new RegExp(`\\b${t}\\b`).test(visible)) return { c: t, n: NaN };
+    // nazwa, której wartości nie znamy (np. makro z nagłówka): tylko makro albo stała enuma z cl_user.h
+    if (isCIdent(t) && isVisible(t, visible)) return { c: t, n: NaN };
     return { c: lit(0, a.type), n: NaN, bad: 'value' };
   }
   /** Data of a numeric input buffer in data set s: 1. as chosen, 2. random in the range, 3. extremes, then random. */
@@ -2386,7 +3226,8 @@
         );
         return;
       }
-      const P = `cl_${ci}`;
+      const P = `cl_${ci}`,
+        LOADF = `cl_load_${ci}`; // nie cl_0_load: parametr może się nazywać load
       let ref = null;
       if (call.ref && String(call.ref).trim()) {
         if (isCIdent(call.ref) && call._proto && call._refOk !== false && call.ref.trim() !== call.func)
@@ -2439,7 +3280,10 @@
         plainE = [], // argumenty bez volatile (funkcja referencyjna)
         outs = []; // obserwowane bufory
       call.args.forEach((a, ai) => {
-        const v = `${P}_${a.name || 'p' + ai}`;
+        // nazwy bez kolizji: cl_<ci>_<parametr> i pomocnicze cl_<ci><rodzaj>_<parametr> (cl_0p_x, cl_0v_n), bo
+        // parametr x_p albo n_v nie może wtedy trafić na pomocniczą zmienną parametru x albo n; bez nazwy: numer
+        const v = `${P}_${a.name || ai}`;
+        const V = (suf) => `${P}${suf}_${a.name || ai}`;
         const dseed = dseedOf(ai);
         if (a.kind === 'buf') {
           const n = lens[ai],
@@ -2466,8 +3310,8 @@
             } else {
               if (a.dir !== 'out' && a.fill && a.fill !== 'zeros' && a.fill !== 'fields') {
                 const pat = bytePattern(a, dseed);
-                L.push(`static const uint8_t ${v}_pat[${pat.length}] = {\n${rows(pat, 'u8', 16)}\n};`);
-                fill = `cl_fill(${v}, sizeof ${v}, ${v}_pat, ${pat.length});`;
+                L.push(`static const uint8_t ${V('pat')}[${pat.length}] = {\n${rows(pat, 'u8', 16)}\n};`);
+                fill = `cl_fill(${v}, sizeof ${v}, ${V('pat')}, ${pat.length});`;
                 needFill = true;
               }
               if (loop) load.push('  ' + (fill || `__builtin_memset(${v}, 0, sizeof ${v});`));
@@ -2484,24 +3328,24 @@
             else if (data.length === 1) {
               // te same dane w każdym zestawie i powtórzeniu: kopia wzorcowa przywracana przed wywołaniem
               L.push(
-                `static const ${ct} ${v}_init[${n}]${inner} = {\n${rows(data[0], a.type, 8)}\n};`,
+                `static const ${ct} ${V('init')}[${n}]${inner} = {\n${rows(data[0], a.type, 8)}\n};`,
                 `CL_KEEP ${ct} ${v}[${n}]${inner};`,
               );
-              load.push(LOAD_SRC(v, `${v}_init`));
+              load.push(LOAD_SRC(v, V('init')));
             } else {
               L.push(
-                `static const ${ct} ${v}_init[${data.length}][${n}]${inner} = {\n${data
+                `static const ${ct} ${V('init')}[${data.length}][${n}]${inner} = {\n${data
                   .map((d, s) => `  { /* zestaw ${s + 1} */\n${rows(d, a.type, 8, '    ')}\n  }`)
                   .join(',\n')}\n};`,
                 `CL_KEEP ${ct} ${v}[${n}]${inner};`,
               );
-              load.push(LOAD_SRC(v, `${v}_init[s]`));
+              load.push(LOAD_SRC(v, `${V('init')}[s]`));
             }
           }
           if (opaque) {
-            L.push(inner ? `${ct} (*volatile ${v}_vp)${inner} = ${v};` : `${ct} *volatile ${v}_vp = ${v};`);
-            pre.push(inner ? `${ct} (*${v}_p)${inner} = ${v}_vp;` : `${ct} *${v}_p = ${v}_vp;`);
-            argE.push(`${v}_p`);
+            L.push(inner ? `${ct} (*volatile ${V('vp')})${inner} = ${v};` : `${ct} *volatile ${V('vp')} = ${v};`);
+            pre.push(inner ? `${ct} (*${V('p')})${inner} = ${V('vp')};` : `${ct} *${V('p')} = ${V('vp')};`);
+            argE.push(V('p'));
           } else argE.push(v);
           plainE.push(v);
           if (watched(a)) {
@@ -2536,18 +3380,19 @@
             }
           } else if (a.fill && a.fill !== 'zeros') {
             const pat = bytePattern(a, dseed);
-            L.push(`static const uint8_t ${v}_pat[${pat.length}] = {\n${rows(pat, 'u8', 16)}\n};`);
-            init.push(`  cl_fill(&${v}, sizeof ${v}, ${v}_pat, ${pat.length});`);
+            L.push(`static const uint8_t ${V('pat')}[${pat.length}] = {\n${rows(pat, 'u8', 16)}\n};`);
+            init.push(`  cl_fill(&${v}, sizeof ${v}, ${V('pat')}, ${pat.length});`);
             needFill = true;
           }
           if (opaque) {
             // kopia bajt po bajcie spod adresu, którego kompilator nie zna
-            L.push(`const volatile uint8_t *volatile ${v}_vp = (const volatile uint8_t *)&${v};`);
+            L.push(`const volatile uint8_t *volatile ${V('vp')} = (const volatile uint8_t *)&${v};`);
             pre.push(
-              `${ct} ${v}_o;`,
-              `for (size_t cl_i = 0; cl_i < sizeof ${v}_o; cl_i++) ((uint8_t *)&${v}_o)[cl_i] = ${v}_vp[cl_i];`,
+              // = { 0 }: typ z polem const nie może zostać bez inicjalizacji (clang -Wdefault-const-init)
+              `${ct} ${V('o')} = { 0 };`,
+              `for (size_t cl_i = 0; cl_i < sizeof ${V('o')}; cl_i++) ((uint8_t *)&${V('o')})[cl_i] = ${V('vp')}[cl_i];`,
             );
-            argE.push(`${v}_o`);
+            argE.push(V('o'));
           } else argE.push(v);
           plainE.push(v);
         } else {
@@ -2569,19 +3414,19 @@
           const at = a._enum && a._ctype ? a._ctype : ct;
           if (opaque) {
             if (varies) {
-              L.push(`volatile ${ct} ${v}_v[${vals.length}] = { ${vals.map((x) => x.c).join(', ')} };`);
-              pre.push(`${ct} ${v} = ${v}_v[${sx}];`);
-              plainE.push(`${v}_v[${sx}]`);
+              L.push(`volatile ${ct} ${V('v')}[${vals.length}] = { ${vals.map((x) => x.c).join(', ')} };`);
+              pre.push(`${ct} ${v} = ${V('v')}[${sx}];`);
+              plainE.push(`${V('v')}[${sx}]`);
             } else {
-              L.push(`volatile ${ct} ${v}_v = ${vals[0].c};`);
-              pre.push(`${ct} ${v} = ${v}_v;`);
-              plainE.push(`${v}_v`);
+              L.push(`volatile ${ct} ${V('v')} = ${vals[0].c};`);
+              pre.push(`${ct} ${v} = ${V('v')};`);
+              plainE.push(V('v'));
             }
             argE.push(v);
           } else if (varies) {
-            L.push(`static const ${at} ${v}_vals[${vals.length}] = { ${vals.map((x) => x.c).join(', ')} };`);
-            argE.push(`${v}_vals[${sx}]`);
-            plainE.push(`${v}_vals[${sx}]`);
+            L.push(`static const ${at} ${V('vals')}[${vals.length}] = { ${vals.map((x) => x.c).join(', ')} };`);
+            argE.push(`${V('vals')}[${sx}]`);
+            plainE.push(`${V('vals')}[${sx}]`);
           } else {
             argE.push(vals[0].c);
             plainE.push(vals[0].c);
@@ -2601,7 +3446,7 @@
       let on = 0;
       const nameOf = (base, isRef) => {
         if (S === 1) return JSON.stringify(outName(base, 0, isRef));
-        const id = `${P}_${isRef ? 'rn' : 'on'}${on++}`;
+        const id = `cl_${isRef ? 'rn' : 'on'}_${ci}_${on++}`;
         L.push(
           `static const char *const ${id}[${S}] = { ${Array.from({ length: S }, (_, s) => JSON.stringify(outName(base, s, isRef))).join(', ')} };`,
         );
@@ -2611,6 +3456,11 @@
       const rt = call.ret,
         rct = CTYPE[rt] || 'int32_t',
         recT = call._retCt || call.retC;
+      // struktura z polem const nie da się przypisać: kopia bajtów zmiennej zainicjowanej wynikiem
+      const recSet = (dst, e) =>
+        kind === 'rec' && call._retConst
+          ? `{ ${recT} cl_t = ${e}; __builtin_memcpy((void *)&${dst}, &cl_t, sizeof cl_t); }`
+          : `${dst} = ${e};`;
       // wyjścia po wywołaniu: wynik, potem bufory (ta sama kolejność co w observed())
       const emitOuts = (ind, isRef, retVar) => {
         const o = [];
@@ -2659,7 +3509,7 @@
               ? `  { static volatile ${recT} cl_ret;   /* volatile: wynik musi powstać przed CL_BENCH_END */`
               : `  { const volatile void *volatile cl_ret = 0;   /* wskaźnik: adres zależy od buildu, więc nie jest porównywany */`,
             `    CL_BENCH_BEGIN(${ci}, ${nm});`,
-            `    cl_ret = ${callStr};`,
+            `    ${recSet('cl_ret', callStr)}`,
             `    CL_BENCH_END(${ci});`,
           );
           if (kind === 'rec' && wRet) {
@@ -2682,10 +3532,10 @@
           body.push(`  CL_OUTPUT(${nameOf(x.base)}, ${x.ptr}, ${x.cnt}, ${x.t});`);
         }
       } else {
-        // zestawy danych (i powtórzenia): dane przywracane przed każdym wywołaniem przez cl_X_load
+        // zestawy danych (i powtórzenia): dane przywracane przed każdym wywołaniem przez cl_load_X
         L.push(
           `/* ${call.func}: dane wejściowe zestawu s (bufory wyjściowe zerowane) */`,
-          `static __attribute__((noinline)) void ${P}_load(int s)`,
+          `static __attribute__((noinline)) void ${LOADF}(int s)`,
           '{',
           '  (void)s;',
           ...load,
@@ -2708,13 +3558,13 @@
           body.push(
             `    for (int cl_rep = 0; cl_rep < ${repN}; cl_rep++) {  /* 1. przebieg: zimny potok/cache; kolejne: rozgrzane */`,
           );
-        body.push(`${inR}${P}_load(cl_s);`, ...pre.map((l) => inR + l));
+        body.push(`${inR}${LOADF}(cl_s);`, ...pre.map((l) => inR + l));
         body.push(
           all || S === 1
             ? `${inR}CL_BENCH_BEGIN(${ci}, ${nm});`
             : `${inR}if (cl_s == 0) CL_BENCH_BEGIN(${ci}, ${nm});  /* mierzony zestaw 1 */`,
         );
-        if (kind === 'num' || kind === 'rec' || kind === 'ptr') body.push(`${inR}cl_ret = ${callStr};`);
+        if (kind === 'num' || kind === 'rec' || kind === 'ptr') body.push(`${inR}${recSet('cl_ret', callStr)}`);
         else body.push(`${inR}${kind === 'fnptr' ? '(void)' : ''}${callStr};`);
         // END też warunkowo: na płytce (DWT) END bez BEGIN nadpisałby czas zestawu 1
         body.push(all || S === 1 ? `${inR}CL_BENCH_END(${ci});` : `${inR}if (cl_s == 0) CL_BENCH_END(${ci});`);
@@ -2722,9 +3572,9 @@
         if (kind === 'ptr') body.push('    (void)cl_ret;');
         body.push(...emitOuts('    ', false, 'cl_ret'));
         if (ref) {
-          body.push(`    ${P}_load(cl_s);   /* funkcja referencyjna na tych samych danych */`);
+          body.push(`    ${LOADF}(cl_s);   /* funkcja referencyjna na tych samych danych */`);
           if (kind === 'num' && rt) body.push(`    { ${rct} cl_r = ${refStr};`);
-          else if (kind === 'rec') body.push(`    { static ${recT} cl_r; cl_r = ${refStr};`);
+          else if (kind === 'rec') body.push(`    { static ${recT} cl_r; ${recSet('cl_r', refStr)}`);
           else body.push(`    { ${kind === 'void' ? '' : '(void)'}${refStr};`);
           body.push(...emitOuts('      ', true, kind === 'num' || kind === 'rec' ? 'cl_r' : null), '    }');
         }
@@ -2749,34 +3599,143 @@
         '',
       );
     }
-    for (const t of tests) L.push(`void cl_test_${t}(void);`);
+    // tabela testów jest w testy.c (generowana z testów przy każdym buildzie): ręczny harness zrobiony z tego
+    // pliku też widzi testy dopisane później, a test wyłączony przez #if nie psuje linkowania
     L.push(
-      tests.length
-        ? `static const cl_test_t cl_tests[] = {\n${tests.map((t) => `  { ${JSON.stringify(t)}, cl_test_${t} }`).join(',\n')}\n};`
-        : '',
+      '/* testy z testy.c (tabela jest tam; test wyłączony przez #if ma pusty wpis i jest pomijany) */',
+      'extern const cl_test_t cl_test_list[];',
+      'extern const int cl_test_count;',
     );
     L.push('', 'int main(void)', '{');
     L.push(...body);
-    if (tests.length) L.push(`  cl_run_tests(cl_tests, ${tests.length});`);
+    L.push('  cl_run_tests(cl_test_list, cl_test_count);');
     L.push('  return 0;', '}');
     return { code: L.join('\n') + '\n', problems };
+  }
+  /**
+   * Test table of testy.c (before the user's tests): every TEST(x) declared weak, so a test the preprocessor
+   * leaves out (#if 0, #ifdef) gets a null entry, which cl_run_tests skips, instead of a link error.
+   */
+  function testTable(tests) {
+    const L = ['/* CortexLab: tabela testów (cl_main.c: cl_run_tests(cl_test_list, cl_test_count)) */'];
+    for (const t of tests) L.push(`void cl_test_${t}(void) __attribute__((weak));`);
+    L.push(
+      tests.length
+        ? `const cl_test_t cl_test_list[] = {\n${tests.map((t) => `  { ${JSON.stringify(t)}, cl_test_${t} }`).join(',\n')}\n};`
+        : 'const cl_test_t cl_test_list[1] = { { 0, 0 } };',
+      `const int cl_test_count = ${tests.length};`,
+    );
+    return L.join('\n') + '\n';
   }
   /** Prototype of the reference function: the measured function's prototype under another name. */
   function refProto(proto, func, ref) {
     return String(proto).replace(new RegExp(`\\b${func}(?=\\s*\\()`), ref);
   }
 
+  // typedef nazwy z <stdint.h>/<stddef.h> w kodzie (własne uint32_t): <stdint.h> z cl_harness.h dałby konflikt typów
+  const STD_TYPE_RE = /^(u?int(8|16|32|64|ptr|max)_t|u?int_(least|fast)(8|16|32|64)_t|size_t|ptrdiff_t|wchar_t)$/;
   function prefixed(name, code, cmsis) {
-    return `${cmsis ? '#define CL_NO_INTRINSICS 1\n' : ''}#include "cl_harness.h"\n#line 1 "${name}"\n${code}`;
+    const sc = scanOf(code);
+    // własny main() w kodzie: pod inną nazwą (main programu jest w cl_main.c), zamiast „multiple definition”
+    const mainDef = sc.funcs.some((f) => f.name === 'main') ? '#define main cl_user_main\n' : '';
+    // plik z własnymi typami <stdint.h> nie dostaje cl_harness.h (cl_user.h zostawia wtedy typy z <stdint.h>)
+    if (sc.typedefs.some((n) => STD_TYPE_RE.test(n))) return `${mainDef}#line 1 "${name}"\n${code}`;
+    return `${cmsis ? '#define CL_NO_INTRINSICS 1\n' : ''}#include "cl_harness.h"\n${mainDef}#line 1 "${name}"\n${code}`;
+  }
+  /**
+   * C++ file: functions C code calls (measured, reference, used in tests) get extern "C", also on earlier
+   * declarations in the file; cl_main.c and testy.c are C and look for the unmangled name. Not for overloads,
+   * templates, members, static functions or ones already extern "C".
+   */
+  function cppLinkage(code, names) {
+    const sc = scanOf(code);
+    const T = sc.T;
+    const count = new Map();
+    for (const f of sc.funcs) count.set(f.name, (count.get(f.name) || 0) + 1);
+    const at = new Set();
+    for (const f of sc.funcs) {
+      if (!names.has(f.name) || f.isStatic || f.externC || f.name === 'main' || count.get(f.name) > 1) continue;
+      if (/\btemplate\b|::|\boperator\b/.test(f.sigText || '')) continue;
+      at.add(f.s);
+      // deklaracja przed definicją: powiązanie musi być to samo (późniejsze deklaracje dziedziczą pierwsze)
+      for (const it of sc.items) {
+        if (it.kind !== 'decl' || it.s >= f.s || T[it.a].v === 'typedef') continue;
+        for (let k = it.a, d = 0; k < it.b; k++) {
+          const v = T[k].v;
+          if (d === 0 && (v === '=' || v === 'static' || v === '{')) break;
+          if (d === 0 && T[k].t === 'id' && v === f.name && T[k + 1] && T[k + 1].v === '(') {
+            at.add(it.s);
+            break;
+          }
+          if (v === '(' || v === '[') d++;
+          else if (v === ')' || v === ']') d--;
+        }
+      }
+    }
+    let out = code;
+    for (const p of [...at].sort((x, y) => y - x)) out = `${out.slice(0, p)}extern "C" ${out.slice(p)}`;
+    return out;
+  }
+  // nazwy z <math.h> i <string.h>: testy.c dołącza te nagłówki tylko dla testów, które ich używają (dołączane
+  // zawsze psuły kod z globalnymi y1, index albo własnym log2); j0/j1/y0/y1/index nie włączają nagłówka
+  const MATH_NAME_RE =
+    /^(?:(?:a?(?:sin|cos|tan)h?|atan2|exp2?|expm1|log(?:10|2|1p|b)?|pow|sqrt|cbrt|hypot|fabs|floor|ceil|l?l?round|trunc|fmod|fmin|fmax|fdim|fma|copysign|ldexp|frexp|modf|remainder|remquo|l?l?rint|nearbyint|erfc?|[lt]gamma|nan|scalbl?n|ilogb|nextafter|nexttoward)[fl]?|is(?:nan|inf|finite|normal|greater|greaterequal|less|lessequal|lessgreater|unordered)|signbit|fpclassify|NAN|INFINITY|HUGE_VAL[FL]?|M_\w+|FP_\w+|float_t|double_t)$/;
+  const STRING_NAME_RE =
+    /^(?:mem(?:cpy|move|set|cmp|chr)|str(?:n?cpy|n?cat|n?cmp|r?chr|str|n?len|c?spn|pbrk|tok|coll|error|n?dup))$/;
+  /** #include lines of <math.h>/<string.h> for the tests: names they use that cl_user.h does not declare. */
+  function testIncludes(testsCode, hdrText) {
+    const words = new Set(C.stripComments(String(testsCode || '')).match(/[A-Za-z_]\w*/g) || []);
+    const own = new Set(String(hdrText).match(/[A-Za-z_]\w*/g) || []);
+    const uses = (re) => [...words].some((w) => re.test(w) && !own.has(w));
+    return (uses(MATH_NAME_RE) ? '#include <math.h>\n' : '') + (uses(STRING_NAME_RE) ? '#include <string.h>\n' : '');
   }
 
   /** Files for one variant to send to helper */
   function variantFiles(variant, spec, testsCode, manualMain) {
     const files = {};
-    for (const f of variant.files)
-      files[f.name] = SRC_RE.test(f.name) ? prefixed(f.name, f.code, includesCmsis(f.code, variant.files)) : f.code;
-    const hdr = buildHeader(variant.files);
+    // plik o nazwie pliku generowanego (stary projekt; import i edytor już na to nie pozwalają): budowany jako
+    // user_…, z poprawionymi #include (#line zostawia nazwę z projektu w komunikatach kompilatora)
+    const shown = new Map();
+    let srcFiles = variant.files || [];
+    const ren = srcFiles.filter((f) => RESERVED_RE.test(f.name)).map((f) => f.name);
+    if (ren.length) {
+      const to = new Map();
+      for (const n of ren) {
+        let m = 'user_' + n;
+        while (srcFiles.some((x) => x.name === m) || [...to.values()].includes(m)) m = 'user_' + m;
+        to.set(n, m);
+        shown.set(m, n);
+      }
+      const fixInc = (code) =>
+        String(code).replace(/(#\s*include\s*")((?:[^"]*\/)?)([^"/]+)"/g, (m, a, dir, n) =>
+          to.has(n) ? `${a}${dir}${to.get(n)}"` : m,
+        );
+      srcFiles = srcFiles.map((f) => ({ name: to.get(f.name) || f.name, code: fixInc(f.code) }));
+      testsCode = fixInc(testsCode || '');
+    }
+    const rs = resolveSpec(spec, srcFiles, testsCode, '');
+    // funkcje wołane z C (pomiar, referencja, testy): w pliku C++ dostają extern "C"
+    const cNames = new Set(rs.calls.flatMap((c) => [c.func, String(c.ref || '').trim()]).filter(Boolean));
+    const tWords = new Set(C.stripComments(String(testsCode || '')).match(/[A-Za-z_]\w*/g) || []);
+    for (const f of srcFiles) {
+      if (!SRC_RE.test(f.name)) {
+        files[f.name] = f.code;
+        continue;
+      }
+      let code = f.code;
+      if (CPP_RE.test(f.name)) {
+        const names = new Set(
+          scanOf(code)
+            .funcs.map((fn) => fn.name)
+            .filter((n) => cNames.has(n) || tWords.has(n)),
+        );
+        if (names.size) code = cppLinkage(code, names);
+      }
+      files[f.name] = prefixed(shown.get(f.name) || f.name, code, includesCmsis(f.code, srcFiles));
+    }
+    const hdr = buildHeader(srcFiles);
     files['cl_user.h'] = hdr.text;
+    rs._visible = hdr.text;
     // cl_user.h dołącza nagłówki kodu; jeśli któryś może wciągnąć CMSIS, harness nie definiuje własnych intrinsics
     const pre = hdr.unknown ? '#define CL_NO_INTRINSICS 1\n' : '';
     const tests = testNames(testsCode);
@@ -2786,13 +3745,29 @@
           hdr.inc.has(base(p)) ? `/* ${l.trim().replace(/\*\//g, '* /')} — już w cl_user.h */` : line,
         )
       : testsCode;
+    // tabela testów przed testami (słabe deklaracje): cl_main.c, także ręczny, woła cl_run_tests(cl_test_list, …)
     files['testy.c'] =
-      `${pre}#include "cl_harness.h"\n#include <math.h>\n#include <string.h>\n#include "cl_user.h"\n#line 1 "testy.c"\n${tcode}\n`;
-    const handlers = findHandlers(variant.files);
-    const gm = mainC(resolveSpec(spec, variant.files, testsCode, hdr.text), tests, handlers);
+      `${pre}#include "cl_harness.h"\n${testIncludes(testsCode, hdr.text)}#include "cl_user.h"\n${testTable(tests)}#line 1 "testy.c"\n${tcode}\n`;
+    const handlers = findHandlers(srcFiles);
+    // struktura wyniku z polem const (syncCall nie przenosi _retConst): wynik kopiowany przez memcpy
+    const env = typeEnv(srcFiles);
+    for (const c of rs.calls)
+      if (
+        c._retKind === 'rec' &&
+        !c._retConst &&
+        env.funcs.has(c.func) &&
+        guessSpec(env.funcs.get(c.func), env)._retConst
+      )
+        c._retConst = true;
+    const gm = mainC(rs, tests, handlers);
     const main = manualMain || gm.code;
     files['cl_main.c'] = pre && !/\bCL_NO_INTRINSICS\b/.test(main) ? pre + main : main;
-    return { files, problems: gm.problems, tests, handlers, irqs: irqTable(handlers) };
+    const problems = gm.problems.slice();
+    if (ren.length)
+      problems.push(
+        `Nazwy plików zajęte przez pliki generowane: ${ren.map((n) => `${n} → ${[...shown].find(([, o]) => o === n)[0]}`).join(', ')} (zmień nazwy w projekcie).`,
+      );
+    return { files, problems, tests, handlers, irqs: irqTable(handlers) };
   }
 
   CL.Harness = {
@@ -2806,6 +3781,18 @@
     checkSpec,
     fieldValue,
     funcList,
+    renameCalls,
+    renameCall,
+    RESERVED_RE,
+    fnIndex,
+    trackFuncs,
+    renameState,
+    acceptRename,
+    renameIdent,
+    usedNames,
+    counterpart,
+    crossCheck,
+    sigOf,
     lenRefs,
     fixedScalar,
     blockers,

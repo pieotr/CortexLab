@@ -38,23 +38,37 @@ def _gcc_banner(gcc: str) -> str | None:
 _USE_COMPLETE_GCC = "Użyj GCC ze STM32CubeIDE, STM32CubeCLT, Arm GNU Toolchain albo przycisku „Pobierz GCC”."
 
 
+def _first_lines(text: str, count: int = 3, limit: int = 400) -> str:
+    """The first non-empty lines of compiler output, joined for a one-line message."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return " | ".join(lines[:count])[:limit]
+
+
 def _gcc_problem(gcc: str) -> str | None:
     """Why this GCC cannot build CortexLab benchmarks, or ``None``.
 
     CortexLab links with newlib-nano (``nano.specs``). GCC looks for the C library relative to its own install
     folder, and distribution packages ship it separately: ``libnewlib-arm-none-eabi`` in older releases, while
     newer Debian packages build ``gcc-arm-none-eabi`` around picolibc, which CortexLab does not support.
+    Other failures (a broken install without ``cc1``, a timeout) are reported with the compiler's own message.
     """
     with tempfile.TemporaryDirectory() as tmp:
         src, out = Path(tmp) / "probe.c", Path(tmp) / "probe.i"
         src.write_text("#include <stdint.h>\n#include <string.h>\n#ifdef __PICOLIBC__\nCL_PICOLIBC\n#endif\n")
-        code, _, _ = run([gcc, "-E", "-P", str(src), "-o", str(out)], timeout=20)
+        code, text, _ = run([gcc, "-E", "-P", str(src), "-o", str(out)], timeout=20)
         picolibc = code == 0 and out.exists() and "CL_PICOLIBC" in out.read_text(encoding="utf-8", errors="replace")
+        text = text.replace(str(src), src.name)
     if code != 0:
+        detail = f" (kompilator: {_first_lines(text)})" if text.strip() else ""
+        if re.search(r"\b(stdint|string)\.h\b", text):
+            return (
+                "brak biblioteki C dla arm-none-eabi (stdint.h). Jeśli dystrybucja ma pakiet libnewlib-arm-none-eabi, "
+                "doinstaluj go. Jeśli koliduje on z gcc-arm-none-eabi (Debian testing i unstable), ten GCC używa "
+                "picolibc, której CortexLab nie obsługuje. " + _USE_COMPLETE_GCC + detail
+            )
         return (
-            "brak biblioteki C dla arm-none-eabi (stdint.h). Jeśli dystrybucja ma pakiet libnewlib-arm-none-eabi, "
-            "doinstaluj go. Jeśli koliduje on z gcc-arm-none-eabi (Debian testing i unstable), ten GCC używa "
-            "picolibc, której CortexLab nie obsługuje. " + _USE_COMPLETE_GCC
+            f"ten GCC nie przetwarza prostego pliku C (kod wyjścia {code}): {_first_lines(text) or 'brak komunikatu'}. "
+            "Instalacja może być niekompletna albo uszkodzona. " + _USE_COMPLETE_GCC
         )
     if picolibc:
         return "ten GCC używa biblioteki picolibc, a CortexLab linkuje z newlib-nano. " + _USE_COMPLETE_GCC
@@ -180,6 +194,10 @@ def _search_roots() -> list[tuple[str, str, str]]:
     return roots
 
 
+#: Folders of an unfinished download or a replaced toolchain (see provision.download_toolchain).
+TEMP_SUFFIXES = (".partial", ".old")
+
+
 def _candidate_gcc_paths() -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     on_path = shutil.which("arm-none-eabi-gcc")
@@ -187,21 +205,79 @@ def _candidate_gcc_paths() -> list[tuple[str, str]]:
         found.append((on_path, "PATH"))
     for root, pattern, label in _search_roots():
         base = Path(root)
-        if not base.exists():
-            continue
         try:
-            found += [(str(p), label) for p in sorted(base.glob(pattern))]
+            if not base.exists():
+                continue
+            found += [
+                (str(p), label)
+                for p in sorted(base.glob(pattern))
+                if base != TOOLCHAIN_DIR or not p.relative_to(base).parts[0].endswith(TEMP_SUFFIXES)
+            ]
         except OSError:
             continue
     return found
 
 
 def _resolve_gcc(path: str) -> Path:
-    """Accept a path to the gcc binary, to its ``bin`` folder or to the toolchain root."""
-    p = Path(path)
+    """Accept a path to the gcc binary, to its ``bin`` folder or to the toolchain root (``~`` is expanded)."""
+    p = Path(path).expanduser()
     if p.is_dir():
         p = p / _GCC if (p / _GCC).exists() else p / "bin" / _GCC
     return p
+
+
+def check_custom_path(path: str) -> str:
+    """Check a path typed by the user before it is saved; return the path to store (``~`` expanded).
+
+    Raises ``RuntimeError`` with the reason when there is no working ``arm-none-eabi-gcc`` there.
+    """
+    if not path:
+        raise RuntimeError("Podaj ścieżkę do arm-none-eabi-gcc albo do folderu, w którym jest.")
+    stored = str(Path(path).expanduser())
+    gcc = _resolve_gcc(stored)
+    if not gcc.is_file():
+        raise RuntimeError(
+            f"Pod ścieżką {stored} nie ma pliku {_GCC} (sprawdziłem też podfolder bin). "
+            "Wskaż plik kompilatora albo folder bin, w którym leży."
+        )
+    code, out, _ = run([str(gcc), "--version"], timeout=20)
+    if code in (126, 127):  # could not be started: run() already names the program and the reason
+        raise RuntimeError(out)
+    if code != 0:
+        raise RuntimeError(f"{gcc} nie działa (kod wyjścia {code}): {_first_lines(out) or 'brak komunikatu'}")
+    return stored
+
+
+def same_custom_path(entry: str, path: str) -> bool:
+    """True when a stored custom path and ``path`` (as typed, or the ``path`` of a detected toolchain) agree."""
+    if entry == path:
+        return True
+    try:
+        return _resolve_gcc(entry).resolve() == _resolve_gcc(path).resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _gcc_entry(gcc: Path, source: str, seen: set[str]) -> dict | None:
+    if not gcc.exists():
+        return None
+    key = str(gcc.resolve())
+    if key in seen:
+        return None
+    seen.add(key)
+    banner = _gcc_banner(str(gcc))
+    if not banner:
+        return None
+    return {
+        "id": _short_id("gcc", key),
+        "kind": "gcc",
+        "path": str(gcc),
+        "version": _version(banner),
+        "banner": banner,
+        "source": source,
+        "problem": _gcc_problem(str(gcc)),
+        "mve_problem": _gcc_mve_problem(str(gcc)),
+    }
 
 
 def _short_id(kind: str, key: str) -> str:
@@ -219,33 +295,19 @@ def detect(force: bool = False) -> list[dict]:
         return _cache["list"]
     seen: set[str] = set()
     found: list[dict] = []
-    candidates = [(p, "własna ścieżka") for p in settings.load()["custom_toolchains"]] + _candidate_gcc_paths()
-    for raw, source in candidates:
-        gcc = _resolve_gcc(raw)
-        if not gcc.exists():
+    custom = [p for p in settings.load()["custom_toolchains"] if isinstance(p, str) and p]
+    for raw, source in [(p, "własna ścieżka") for p in custom] + _candidate_gcc_paths():
+        try:  # one broken entry (no permission, a file for another system, a link loop) must not hide the rest
+            entry = _gcc_entry(_resolve_gcc(raw), source, seen)
+        except Exception as exc:
+            print(f"Pomijam kompilator {raw}: {exc}")
             continue
-        key = str(gcc.resolve())
-        if key in seen:
-            continue
-        seen.add(key)
-        banner = _gcc_banner(str(gcc))
-        if banner:
-            found.append(
-                {
-                    "id": _short_id("gcc", key),
-                    "kind": "gcc",
-                    "path": str(gcc),
-                    "version": _version(banner),
-                    "banner": banner,
-                    "source": source,
-                    "problem": _gcc_problem(str(gcc)),
-                    "mve_problem": _gcc_mve_problem(str(gcc)),
-                }
-            )
+        if entry:
+            found.append(entry)
     clang = shutil.which("clang")
-    if clang:
-        banner = _clang_banner(clang)
-        if banner:
+    try:
+        banner = _clang_banner(clang) if clang else None
+        if clang and banner:
             found.append(
                 {
                     "id": _short_id("clang", clang),
@@ -257,6 +319,8 @@ def detect(force: bool = False) -> list[dict]:
                     "problem": _clang_problem(clang),
                 }
             )
+    except Exception as exc:
+        print(f"Pomijam clang {clang}: {exc}")
     _cache.update(t=time.time(), list=found)
     return found
 

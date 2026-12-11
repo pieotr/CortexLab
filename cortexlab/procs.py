@@ -2,42 +2,109 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import os
 import re
 import shlex
+import signal
 import subprocess
+import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from .paths import IS_WIN
 
 _CREATE_NO_WINDOW = 0x08000000
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+#: The compiler driver and its children (cc1, as, lto1, ld) form one process group, so a timeout stops all of them.
+_POPEN_GROUP: dict = (
+    {"creationflags": _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP} if IS_WIN else {"start_new_session": True}
+)
 
 
 def run(cmd: Sequence[str], cwd=None, timeout: float = 600, env=None) -> tuple[int, str, float]:
     """Run ``cmd`` and return ``(exit code, stdout + stderr, seconds)``.
 
-    Missing programs return exit code 127 and timeouts 124, so callers never have to catch
-    subprocess exceptions.
+    Programs (or working folders) that do not exist return exit code 127, programs that cannot be executed
+    (no execute permission, a file for another system) 126 and timeouts 124, so callers never have to catch
+    subprocess exceptions. On a timeout the whole process tree is killed, not only the compiler driver.
     """
+    args = [str(c) for c in cmd]
     t0 = time.time()
     try:
-        proc = subprocess.run(
-            [str(c) for c in cmd],
+        proc = subprocess.Popen(
+            args,
             cwd=cwd,
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
             env=env,
             encoding="utf-8",
             errors="replace",
-            creationflags=_CREATE_NO_WINDOW if IS_WIN else 0,
+            **_POPEN_GROUP,
         )
-        return proc.returncode, (proc.stdout or "") + (proc.stderr or ""), time.time() - t0
-    except FileNotFoundError as exc:
-        return 127, f"Nie znaleziono programu: {cmd[0]} ({exc})", 0.0
+    except OSError as exc:
+        code, message = _start_error(args, cwd, exc)
+        return code, message, 0.0
+    try:
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return 124, f"Przekroczono czas ({timeout}s): {' '.join(map(str, cmd))[:200]}", float(timeout)
+        _kill_tree(proc)
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:  # a process outside the group still holds the pipes
+            pass
+        return 124, f"Przekroczono czas ({timeout}s): {' '.join(args)[:200]}", float(timeout)
+    except BaseException:
+        _kill_tree(proc)
+        raise
+    return proc.returncode, (out or "") + (err or ""), time.time() - t0
+
+
+def _start_error(args: list[str], cwd, exc: OSError) -> tuple[int, str]:
+    """Exit code and message for a program that could not be started at all."""
+    prog = args[0] if args else "?"
+    if cwd is not None and (str(exc.filename) == str(cwd) or not os.path.isdir(cwd)):
+        return 127, f"Folder roboczy nie istnieje albo nie jest folderem: {cwd} (nie uruchomiono {prog})"
+    if isinstance(exc, FileNotFoundError):
+        return 127, f"Nie znaleziono programu: {prog} ({exc})"
+    if isinstance(exc, PermissionError):
+        return 126, (
+            f"Nie można uruchomić {prog}: brak prawa do wykonania (plik bez atrybutu wykonywalności albo folder "
+            f"na dysku zamontowanym z noexec) ({exc})"
+        )
+    if exc.errno == errno.ENOEXEC:
+        return 126, (
+            f"Nie można uruchomić {prog}: to nie jest program dla tego systemu (inny system operacyjny "
+            f"albo architektura procesora, uszkodzony plik) ({exc})"
+        )
+    return 126, f"Nie można uruchomić {prog}: {exc}"
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill ``proc`` and everything it started (cc1, lto1 and lto-wrapper outlive a killed gcc driver)."""
+    if IS_WIN:
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # start_new_session: the group id is the driver's pid
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def quote_cmd(cmd: Sequence[str]) -> str:
@@ -45,44 +112,104 @@ def quote_cmd(cmd: Sequence[str]) -> str:
     return " ".join(shlex.quote(str(c)) for c in cmd)
 
 
-def split_cmd(line: str) -> list[str]:
-    """Split a command line. Windows-style paths (backslashes) are not treated as escapes."""
-    if IS_WIN or re.search(r"[A-Za-z]:\\", line):
-        return _split_windows(line)
+def split_cmd(line: str, *, windows: bool | None = None, strict: bool = False) -> list[str]:
+    """Split a command line.
+
+    Windows rules (backslashes are path separators, see ``_split_windows``) apply on Windows and to lines with
+    Windows paths (``C:\\``), POSIX shell rules elsewhere; ``windows`` forces one of them. An unclosed quote
+    raises ``ValueError`` with ``strict``, otherwise the line is split on whitespace.
+    """
+    if windows is None:
+        windows = IS_WIN or bool(re.search(r"[A-Za-z]:\\", line))
+    if windows:
+        return _split_windows(line, strict)
     try:
         return shlex.split(line, posix=True)
     except ValueError:
+        if strict:
+            raise
         return line.split()
 
 
-def _split_windows(line: str) -> list[str]:
+def _split_windows(line: str, strict: bool = False) -> list[str]:
+    """Split like the Microsoft C runtime (``CommandLineToArgvW``).
+
+    Backslashes are literal unless they precede a double quote: 2n backslashes + ``"`` give n backslashes and the
+    quote opens or closes a quoted part, 2n+1 backslashes + ``"`` give n backslashes and a literal ``"``.
+    ``-I"C:\\dir\\\\"`` is therefore ``-IC:\\dir\\``.
+    """
     out: list[str] = []
-    cur, quoted, i = "", False, 0
-    while i < len(line):
+    cur: list[str] = []
+    in_arg = quoted = False
+    i, n = 0, len(line)
+    while i < n:
         ch = line[i]
-        if ch == "\\" and i + 1 < len(line) and line[i + 1] == '"':
-            cur += '"'
-            i += 2
+        if ch == "\\":
+            j = i
+            while j < n and line[j] == "\\":
+                j += 1
+            count = j - i
+            in_arg = True
+            if j < n and line[j] == '"':
+                cur.append("\\" * (count // 2))
+                if count % 2:
+                    cur.append('"')
+                    j += 1
+            else:
+                cur.append("\\" * count)
+            i = j
             continue
         if ch == '"':
             quoted = not quoted
+            in_arg = True
         elif ch.isspace() and not quoted:
-            if cur:
-                out.append(cur)
-                cur = ""
+            if in_arg:
+                out.append("".join(cur))
+                cur, in_arg = [], False
         else:
-            cur += ch
+            cur.append(ch)
+            in_arg = True
         i += 1
-    if cur:
-        out.append(cur)
+    if quoted and strict:
+        raise ValueError("No closing quotation")
+    if in_arg:
+        out.append("".join(cur))
     return out
 
 
-def sanitize_name(text: str) -> str:
-    """Turn arbitrary text into a safe file name; long names get a hash suffix to stay unique."""
+def sanitize_name(text: str, limit: int = 60) -> str:
+    """Turn arbitrary text into a safe file name.
+
+    Names longer than ``limit`` keep their extension (``.c`` stays a C source, ``.h`` a header) and the shortened
+    part ends with a hash of ``text``, so different long names stay different.
+    """
     name = re.sub(r"[^A-Za-z0-9_.-]+", "_", text) or "x"
     if not name.strip("."):  # "." i ".." wskazywałyby katalog bieżący albo nadrzędny
         name = name.replace(".", "_")
-    if len(name) > 60:
-        name = name[:51] + "_" + hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
+    if len(name) > limit:
+        dot = name.rfind(".")
+        suffix = name[dot:] if dot > 0 and len(name) - dot <= 10 else ""
+        digest = hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+        name = name[: max(1, limit - len(suffix) - 9)] + "_" + digest + suffix
     return name
+
+
+def sanitize_names(names: Iterable[str], limit: int = 60) -> dict[str, str]:
+    """``sanitize_name`` for files written to one folder: ``{name: file name}``.
+
+    Raises ``RuntimeError`` when two different names would end up in the same file (on Windows and macOS also
+    when they differ only in letter case).
+    """
+    fold = IS_WIN or sys.platform == "darwin"
+    out: dict[str, str] = {}
+    owner: dict[str, str] = {}
+    for name in names:
+        safe = sanitize_name(name, limit)
+        key = safe.lower() if fold else safe
+        other = owner.setdefault(key, name)
+        if other != name:
+            raise RuntimeError(
+                f"Pliki „{other}” i „{name}” trafiłyby do tego samego pliku {safe}. Zmień nazwę jednego z nich."
+            )
+        out[name] = safe
+    return out

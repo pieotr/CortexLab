@@ -103,12 +103,22 @@ def safe_extract(archive: Path, target: Path) -> None:
     with tarfile.open(archive, "r:*") as tf:
         if hasattr(tarfile, "data_filter"):  # Python 3.12+ (and security backports)
             tf.extractall(target, filter="data")
-        else:
+            return
+
+        def checked():
+            # Checked one by one just before extraction: resolve() then follows the links already on disk, so a
+            # chain of links cannot lead a later member outside the folder.
             for member in tf.getmembers():
+                if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+                    raise RuntimeError("Niedozwolony typ pliku w archiwum: " + member.name)
                 check(member.name)
-                if member.issym() or member.islnk():
+                if member.issym():  # relative to the link's own folder
                     check(str(Path(member.name).parent / member.linkname))
-            tf.extractall(target)
+                elif member.islnk():  # hard links name a member, relative to the archive root
+                    check(member.linkname)
+                yield member
+
+        tf.extractall(target, members=checked())
 
 
 def _fetch(job: Job, url: str, dest: Path) -> str:
@@ -117,13 +127,17 @@ def _fetch(job: Job, url: str, dest: Path) -> str:
     job.done = 0
     request = urllib.request.Request(url, headers={"User-Agent": "CortexLab/" + __version__})
     with urllib.request.urlopen(request, timeout=60) as response, open(dest, "wb") as out:
-        job.total = int(response.headers.get("Content-Length") or 0) or 1
+        expected = int(response.headers.get("Content-Length") or 0)
+        job.total = expected or 1
         while chunk := response.read(1 << 20):
             if job.cancel:
                 raise RuntimeError("przerwane przez użytkownika")
             out.write(chunk)
             digest.update(chunk)
             job.done += len(chunk)
+    # http.client ends a body cut short by the server with an empty read, not an exception
+    if expected and job.done != expected:
+        raise RuntimeError(f"połączenie przerwane: pobrano {job.done} z {expected} bajtów")
     return digest.hexdigest()
 
 
@@ -151,13 +165,34 @@ def _make_executable(root: Path, gcc: Path) -> None:
                 path.chmod(path.stat().st_mode | 0o111)
 
 
+def _install(partial: Path, target: Path) -> None:
+    """Put the checked ``partial`` folder in place of ``target`` (an older copy is removed only afterwards)."""
+    old = target.with_name(target.name + ".old")
+    shutil.rmtree(old, ignore_errors=True)
+    if target.exists():
+        target.rename(old)
+    try:
+        partial.rename(target)
+    except OSError:
+        if old.exists() and not target.exists():
+            old.rename(target)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+
+
 def download_toolchain(job: Job, req: dict) -> dict:
-    """Download, verify, extract and register ``arm-none-eabi-gcc`` under ``toolchains/``."""
+    """Download, verify, extract and register ``arm-none-eabi-gcc`` under ``toolchains/``.
+
+    The archive is unpacked into ``<name>.partial`` and renamed only after the compiler runs, so a failed or
+    interrupted download never leaves a half-unpacked toolchain that detection would list.
+    """
     TOOLCHAIN_DIR.mkdir(parents=True, exist_ok=True)
     errors = []
     for name, url, sha in _candidates(req):
         job.add_log(f"Pobieram {url}")
         archive = TOOLCHAIN_DIR / Path(urllib.parse.urlparse(url).path).name
+        target = TOOLCHAIN_DIR / name
+        partial = target.with_name(name + ".partial")
         try:
             got = _fetch(job, url, archive)
             if sha:
@@ -165,28 +200,32 @@ def download_toolchain(job: Job, req: dict) -> dict:
                     raise RuntimeError(f"niezgodna suma SHA-256 ({got[:12]}… zamiast {sha[:12]}…)")
                 job.add_log("Suma SHA-256 zgodna.")
             job.add_log("Rozpakowuję…")
-            target = TOOLCHAIN_DIR / name
-            shutil.rmtree(target, ignore_errors=True)
-            safe_extract(archive, target)
+            shutil.rmtree(partial, ignore_errors=True)
+            safe_extract(archive, partial)
             archive.unlink(missing_ok=True)
-            gcc = next(target.glob("**/bin/arm-none-eabi-gcc" + EXE), None)
+            gcc = next(partial.glob("**/bin/arm-none-eabi-gcc" + EXE), None)
             if not gcc:
                 raise RuntimeError("w archiwum nie ma arm-none-eabi-gcc")
             if not IS_WIN:
-                _make_executable(target, gcc)
+                _make_executable(partial, gcc)
             code, out, _ = run([str(gcc), "--version"], timeout=20)
             if code != 0:
                 raise RuntimeError("pobrany kompilator nie uruchamia się na tym systemie")
             banner = out.splitlines()[0].strip() if out else str(gcc)
+            _install(partial, target)
+            gcc = target / gcc.relative_to(partial)
             new = next((t for t in detect(force=True) if Path(t["path"]).resolve() == gcc.resolve()), None)
-            cfg = settings.load()
-            if new and (req.get("make_default", True) or not cfg.get("default_toolchain")):
-                cfg["default_toolchain"] = new["id"]
-                settings.save(cfg)
+            try:  # the compiler is installed either way
+                with settings.edit() as cfg:
+                    if new and (req.get("make_default", True) or not cfg.get("default_toolchain")):
+                        cfg["default_toolchain"] = new["id"]
+            except RuntimeError as exc:
+                job.add_log(f"Nie ustawiono go jako domyślnego: {exc}")
             job.add_log("Gotowe: " + banner)
             return {"ok": True, "path": str(gcc), "version": banner, "id": new["id"] if new else None}
         except Exception as exc:  # try the next source, report all failures at the end
             archive.unlink(missing_ok=True)
+            shutil.rmtree(partial, ignore_errors=True)
             errors.append(f"{name}: {exc}")
             job.add_log(f"Nie udało się ({exc}).")
             if job.cancel:

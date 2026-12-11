@@ -28,9 +28,8 @@
 
   // ------------------------------------------------------------------ wspólne
   function benchSel() {
-    const k = keysOk()[0];
-    const m = k && M(k);
-    const names = m ? m.run.benches.map((b) => b.name) : [];
+    // z każdego wykonanego buildu, nie tylko z tych z pomiarem: inaczej po złym wyborze lista by znikła
+    const names = I.benchNames();
     if (names.length < 2) return '';
     return `<label class="fld">Benchmark <select id="v4Bench">${names.map((x, i) => `<option value="${i}"${i === S.benchIdx ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select></label>`;
   }
@@ -56,7 +55,7 @@
       .filter((s) => s.v > 0)
       .map(
         (s) =>
-          `<i style="flex-grow:${((1000 * s.v) / tot).toFixed(2)};background:${s.color}" data-tip="<b>${esc(s.label)}</b><br>${U.fmt(s.v)} cykli (${U.fmt((100 * s.v) / tot, 1)} %)"></i>`,
+          `<i style="flex-grow:${((1000 * s.v) / tot).toFixed(2)};background:${s.color}" data-tip="<b>${esc(s.label)}</b><br>${cyc(s.v)} (${U.fmt((100 * s.v) / tot, 1)} %)"></i>`,
       )
       .join('')}</div>`;
   }
@@ -75,8 +74,7 @@
     `<span class="cbar"><i style="width:${Math.max(0.5, (100 * v) / (max || 1)).toFixed(1)}%${color ? ';background:' + color : ''}"></i></span>`;
   const hex = (a) => '0x' + (a >>> 0).toString(16);
   /** Liczba z odmianą słowa „cykl” (1 cykl, 2 cykle, 5 cykli). */
-  const cyc = (n) =>
-    U.fmt(n) + (n === 1 ? ' cykl' : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? ' cykle' : ' cykli');
+  const cyc = (n) => U.pl(n, 'cykl', 'cykle', 'cykli');
   function pickBuild() {
     const ks = keysOk();
     if (!ks.length) return null;
@@ -118,7 +116,10 @@
     const list = I.builds();
     const fnd = I.findings();
     if (!list.length) {
-      el.innerHTML = `<section class="band"><h1>Żaden build nie dał wyniku</h1><ul class="fnds">${fnd.map(findingHtml).join('')}</ul></section>`;
+      // błędy, przeciążenie przerwaniami albo program bez okna pomiaru: wyjaśnienie we wnioskach, wybór benchmarku
+      // zostaje (bez niego po złym wyborze nie byłoby jak wrócić)
+      const w = I.whyEmpty();
+      el.innerHTML = `<section class="band"><div class="head2"><div><p class="eyebrow">Przegląd</p><h1>${esc(w ? w.title : 'Żaden build nie dał wyniku')}</h1></div><div class="row">${benchSel()}</div></div><ul class="fnds">${fnd.map(findingHtml).join('')}</ul></section>`;
       bindCommon(el);
       return;
     }
@@ -129,10 +130,16 @@
     const nBad = fnd.filter((x) => x.level >= 1).length;
     const tp = list.reduce((a, m) => a + m.tPass, 0),
       tt = list.reduce((a, m) => a + m.tTot, 0);
+    // różnica do 5 % to remis: „najszybszy” i „1,0× szybciej” nic by nie mówiły
+    const spread = I.time(rk.slowest) / I.time(f);
     const h1 =
-      list.length > 1
-        ? `${esc(f.label)} jest najszybszy${rk.slowest !== f ? `: ${U.fmt(I.time(rk.slowest) / I.time(f), 1)}× szybciej niż najwolniejszy` : ''}`
-        : `${esc(f.label)}: ${U.fmt(f.cyc)} cykli`;
+      list.length === 1
+        ? `${esc(f.label)}: ${cyc(f.cyc)}`
+        : spread > 1.05
+          ? `${esc(f.label)} jest najszybszy: ${U.fmt(spread, 1)}× szybciej niż najwolniejszy`
+          : spread > 1.0005
+            ? `Bez wyraźnego zwycięzcy: czasy buildów różnią się najwyżej o ${U.fmt(100 * (spread - 1), 1)} %`
+            : 'Bez wyraźnego zwycięzcy: wszystkie buildy mają ten sam czas';
     const vals = rk.byTime.slice(0, 16).map((m) => (useUs ? I.time(m) : m.cyc));
     const maxV = Math.max(...vals),
       minV = Math.min(...vals);
@@ -147,7 +154,7 @@
         return `<tr class="${m.key === sel.key ? 'sel' : ''}" data-k="${esc(m.key)}"><td class="nw">${esc(m.label)}${pareto.has(m.key) ? ' <span class="tag pareto" data-tip="Front Pareto: żaden inny build nie jest jednocześnie szybszy i mniejszy.">Pareto</span>' : ''}</td><td class="n">${useUs ? U.fmtUs(m.cyc, m.mhz) : U.fmt(m.cyc)}</td><td class="wbar">${barOf(v)}</td><td class="n">${U.fmt(useUs ? I.time(m) / I.time(f) : m.cyc / f.cyc, 2)}×</td><td class="n">${U.fmtB(m.flash)}</td><td class="n">${m.tTot ? (m.tPass === m.tTot ? '<span class="ok">✓</span>' : `<span class="err">${m.tPass}/${m.tTot}</span>`) : '–'}</td></tr>`;
       })
       .join('');
-    const bn = I.bottlenecks(sel.bench);
+    const bn = I.bottlenecks(sel.bench, sel.core);
     const mx = I.mix(sel.bench);
     const bnSegs = bn
       ? [{ v: bn.exec, color: 'var(--line2)', label: 'wykonanie bez przestojów' }].concat(
@@ -156,10 +163,10 @@
       : [];
     const mxSegs = mx.map((r) => ({ v: r.cyc, color: r.color, label: r.label }));
     el.innerHTML = `<section class="band">
-      <div class="head2"><div><p class="eyebrow">Przegląd</p><h1>${h1}</h1><p class="lede">${list.length} ${list.length === 1 ? 'build' : 'buildów'}, benchmark „${esc(f.bench.name)}”, ${esc([...new Set(list.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag">dane demo</span>' : ''}</p></div>
+      <div class="head2"><div><p class="eyebrow">Przegląd</p><h1>${h1}</h1><p class="lede">${U.pl(list.length, 'build', 'buildy', 'buildów')}, benchmark „${esc(f.bench.name)}”, ${esc([...new Set(list.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag">dane demo</span>' : ''}</p></div>
       <div class="row">${benchSel()}</div></div>
       <div class="kpis">
-        <div class="kpi"><span>Najszybciej</span><b>${U.fmt(f.cyc)}</b><small>cykli · ${U.fmtUs(f.cyc, f.mhz)} przy ${f.mhz} MHz</small></div>
+        <div class="kpi"><span>Najszybciej</span><b>${U.fmt(f.cyc)}</b><small>${U.plw(f.cyc, 'cykl', 'cykle', 'cykli')} · ${U.fmtUs(f.cyc, f.mhz)} przy ${f.mhz} MHz</small></div>
         <div class="kpi"><span>Najmniejszy flash</span><b>${rk.smallest ? U.fmtB(rk.smallest.flash) : '–'}</b><small>${rk.smallest ? esc(rk.smallest.label) : ''}</small></div>
         <div class="kpi${tp < tt ? ' bad' : ''}"><span>Testy</span><b>${tt ? tp + '/' + tt : '–'}</b><small>${tt ? (tp < tt ? 'są błędy' : 'wszystkie przechodzą') : 'brak testów'}</small></div>
         ${CL.Outputs ? CL.Outputs.kpiHtml() : ''}
@@ -190,7 +197,10 @@
 
   // ================================================================== ANALIZA
   function noRes(el) {
+    // jest wynik, ale bez pomiaru benchmarku (błędy, przeciążenie, brak okna CL_BENCH): powód nad opisem zakładki
+    const w = S.results ? I.whyEmpty() : null;
     el.innerHTML = `<section class="band"><p class="eyebrow">Analiza</p><h1>Analiza jednego buildu w głąb</h1>
+      ${w ? `<div class="callout warn" role="status"><b>${esc(w.title)}.</b> Szczegóły w zakładce <button class="lnk" data-go="przeglad">Przegląd</button>. ${benchSel()}</div>` : ''}
       <p class="lede">Po uruchomieniu porównania znajdziesz tu dla wybranego buildu:</p>
       <ul class="feat">
         <li><b>Gdzie idą cykle</b>: wykonanie i przestoje wg przyczyny, z poradą, co z nimi zrobić.</li>
@@ -203,13 +213,14 @@
       </ul>
       <div class="row"><button class="btn pri" id="v4Run">Uruchom porównanie</button><button class="btn" data-go="kod">Kod</button></div></section>`;
     U.$('#v4Run', el).onclick = () => A.runAll();
+    if (w) bindCommon(el);
   }
 
   V.analiza = (el) => {
     if (!S.results || !keysOk().length) return noRes(el);
     const m = pickBuild();
     const b = m.bench;
-    const bn = I.bottlenecks(b);
+    const bn = I.bottlenecks(b, m.core);
     const mx = I.mix(b);
     const hot = I.hot(m, 12);
     const lp = I.loops(m).slice(0, 12);
@@ -237,7 +248,7 @@
       <div class="kpis">
         <div class="kpi"><span>Cykle</span><b>${U.fmt(b.cycles)}</b><small>${U.fmtUs(b.cycles, m.mhz)} przy ${m.mhz} MHz</small></div>
         <div class="kpi"><span>Instrukcje</span><b>${U.fmt(b.ins)}</b><small>${U.fmt(bn.ipc, 2)} instrukcji na cykl</small></div>
-        <div class="kpi"><span>Przestoje</span><b>${U.fmt((100 * bn.stall) / (b.cycles || 1), 1)} %</b><small>${U.fmt(bn.stall)} cykli</small></div>
+        <div class="kpi"><span>Przestoje</span><b>${U.fmt((100 * bn.stall) / (b.cycles || 1), 1)} %</b><small>${cyc(bn.stall)}</small></div>
         <div class="kpi"><span>Flash / RAM</span><b>${U.fmtB(m.flash)}</b><small>RAM ${U.fmtB(m.ram)}</small></div>
         <div class="kpi conf-${conf.cls}"><span>Model rdzenia</span><b>${esc(conf.level)}</b><small><button class="lnk" data-jump="v4Conf">skąd te liczby? ↓</button></small></div>
       </div>
@@ -280,7 +291,7 @@
           ${hot.list.length && hot.list[0].name === 'main' && hot.list[0].cat === 'harness' ? '<p class="note">Kod benchmarku jest wstawiony do <code>main</code> z harnessu (LTO albo inline), więc nie ma osobnego symbolu. Potok pokazuje go z liniami Twojego pliku.</p>' : ''}
           <p class="mini-go"><button class="lnk" data-pipe="1">Deasemblacja z kosztem każdej instrukcji: Potok →</button></p></div>
         <div class="panel"><h2>Pętle</h2><p class="sub">Skoki wstecz w najdroższych funkcjach. Iteracje to wykonania skoku zamykającego pętlę.</p>
-          ${lp.length ? `<div class="scroll"><table class="tbl tight"><thead><tr><th>funkcja</th><th>początek</th><th class="n">instr.</th><th class="n">iteracje</th><th class="n">cykli / iter.</th><th class="n">% czasu</th><th></th></tr></thead><tbody>${lp.map((l) => `<tr><td><code>${esc(l.fn)}</code></td><td><code>${hex(l.head)}</code>${l.misaligned ? ` <span class="tag warnt" data-tip="Pierwsza instrukcja pętli jest 32-bitowa i leży pod adresem 4n+2: każdy skok na początek pętli trwa o cykl dłużej${l.cost ? ` (tu ${U.fmt(l.cost)} cykli)` : ''}.">4n+2</span>` : ''}</td><td class="n">${l.nIns}</td><td class="n">${U.fmt(l.iters)}</td><td class="n">${l.iters ? U.fmt(l.perIter, 1) : '–'}</td><td class="n">${U.fmt(l.pct, 1)}</td><td class="wbar">${cellBar(l.cyc, lpMax)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="note">Brak pętli w najdroższych funkcjach (kod liniowy albo w pełni rozwinięty).</p>'}</div>
+          ${lp.length ? `<div class="scroll"><table class="tbl tight"><thead><tr><th>funkcja</th><th>początek</th><th class="n">instr.</th><th class="n">iteracje</th><th class="n">cykli / iter.</th><th class="n">% czasu</th><th></th></tr></thead><tbody>${lp.map((l) => `<tr><td><code>${esc(l.fn)}</code></td><td><code>${hex(l.head)}</code>${l.misaligned ? ` <span class="tag warnt" data-tip="Pierwsza instrukcja pętli jest 32-bitowa i leży pod adresem 4n+2: każdy skok na początek pętli trwa o cykl dłużej${l.cost ? ` (tu ${cyc(l.cost)})` : ''}.">4n+2</span>` : ''}</td><td class="n">${l.nIns}</td><td class="n">${U.fmt(l.iters)}</td><td class="n">${l.iters ? U.fmt(l.perIter, 1) : '–'}</td><td class="n">${U.fmt(l.pct, 1)}</td><td class="wbar">${cellBar(l.cyc, lpMax)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="note">Brak pętli w najdroższych funkcjach (kod liniowy albo w pełni rozwinięty).</p>'}</div>
       </div>
 
       <div class="grid2 even">
@@ -307,7 +318,7 @@
                   f4.noArt
                     ? '<p class="note">Model pamięci: flash z wait-state&#39;ami bez ART. Pobieranie kodu i tak czeka na flash, a na płytce (bez ART) tej kary nie było.</p>'
                     : f4.n42
-                      ? `<p>W tym pomiarze: <b>${U.fmt(f4.n42)}</b> wykonań takich instrukcji pod 4n+2 (pod 4n: ${U.fmt(f4.n40)}), czyli na płytce od 0 do ok. <b>+${U.fmt(f4.hi)} cykli</b> (${U.fmt(f4.hiPct, 1)} %) więcej. Najwięcej: ${f4.fns
+                      ? `<p>W tym pomiarze: <b>${U.fmt(f4.n42)}</b> wykonań takich instrukcji pod 4n+2 (pod 4n: ${U.fmt(f4.n40)}), czyli na płytce od 0 do ok. <b>+${cyc(f4.hi)}</b> (${U.fmt(f4.hiPct, 1)} %) więcej. Najwięcej: ${f4.fns
                           .slice(0, 3)
                           .map((x) => `<code>${esc(x.fn)}</code> (${U.fmt(x.n42)})`)
                           .join(', ')}.</p>${
@@ -329,9 +340,13 @@
           }
           <div class="row"><button class="btn" id="v4AlignRun">Sprawdź eksperymentem</button>${ac ? (ac.error ? `<span class="err">${esc(ac.error)}</span>` : `<span>Ten sam program z wyrównanymi celami: <b>${U.fmt(ac.aligned)}</b> zamiast ${U.fmt(ac.base)} cykli (zysk ${U.fmt(ac.gain)}).</span>`) : '<span class="muted">Przelicza program z modelem bez kary za wyrównanie.</span>'}</div>`
           }</div>
-        <div class="panel" id="v4Sweep"><h2>Co jeśli: zegar i pamięć flash</h2><p class="sub">Ten sam program przy kilku częstotliwościach z wait-states flash jak w STM32G4 (RM0440, zakres 1 boost: 0 WS do 34 MHz, potem +1 co 34 MHz), z akceleratorem ART, bez niego i z kodem w RAM. Pokazuje, kiedy wyższe taktowanie przestaje się opłacać.</p>
+        <div class="panel" id="v4Sweep"><h2>Co jeśli: zegar i pamięć flash</h2>${
+          I.sweepFor(m)
+            ? `<p class="sub">Ten sam program przy kilku częstotliwościach z wait-states flash jak w STM32G4 (RM0440, zakres 1 boost: 0 WS do 34 MHz, potem +1 co 34 MHz), z akceleratorem ART, bez niego i z kodem w RAM. Pokazuje, kiedy wyższe taktowanie przestaje się opłacać.</p>
           ${sw ? sweepHtml(sw, m) : '<div class="row"><button class="btn pri" id="v4SweepRun">Przelicz 8 wariantów</button><span class="muted">Kilka przebiegów emulacji; dla dużych programów może to potrwać.</span></div>'}
-          <p class="note">Pamięć flash liczy model STM32G4 (odczyt 64 bity, ART z I-cache 1 KB, bufor pobrań rdzenia), dopasowany do pomiarów na NUCLEO-G474RE. Na płytce przy 170 MHz z ART funkcje CMSIS-DSP były o 2,5–4,1 % wolniejsze niż ten model (fir +2,5 %, biquad +2,7 %, cfft +4,1 %), kernele w C o 1–13 cykli.</p></div>
+          <p class="note">Pamięć flash liczy model STM32G4 (odczyt 64 bity, ART z I-cache 1 KB, bufor pobrań rdzenia), dopasowany do pomiarów na NUCLEO-G474RE. Na płytce przy 170 MHz z ART funkcje CMSIS-DSP były o 2,5–4,1 % wolniejsze niż ten model (fir +2,5 %, biquad +2,7 %, cfft +4,1 %), kernele w C o 1–13 cykli.</p>`
+            : `<p class="sub">Eksperyment liczy zegar do 170 MHz i wait-states flash STM32G4, więc pasuje tylko do rdzeni z tej rodziny (M4, M33). ${esc(m.core.short)} (${esc(m.core.family || m.core.name)}) ma inną pamięć i inne zegary: ten build liczy ${esc(memText(m.core))} przy ${m.mhz} MHz. Zegar i model pamięci zmienisz w <button class="lnk" data-go="ustawienia">Ustawieniach</button>; wybór modelu pamięci STM32G4 włączy też ten eksperyment.</p>`
+        }</div>
       </div>
 
       <div class="grid2 even">
@@ -398,6 +413,12 @@
       };
   };
 
+  /** Model pamięci rdzenia słowami: „pamięć bez opóźnień”, „flash, 4 WS z ART”, „pamięć TCM”, „cache”. */
+  function memText(core) {
+    const mm = (core && core.mem) || {};
+    if (mm.model === 'flash') return `flash, ${mm.ws} WS${mm.art ? ' z ART' : ' bez ART'}`;
+    return mm.model === 'tcm' ? 'pamięć TCM' : mm.model === 'cache' ? 'pamięć z cache' : 'pamięć bez opóźnień';
+  }
   function sweepHtml(pts, m) {
     const ok = pts.filter((p) => !p.error);
     if (!ok.length) return `<p class="err">${esc(pts[0].error || 'błąd')}</p>`;
@@ -413,7 +434,7 @@
       )
       .join(
         '',
-      )}</tbody></table></div><p class="note">Bieżący model buildu: ${esc(m.core.mem.model === 'ideal' ? 'pamięć bez opóźnień' : m.core.mem.model + ', ' + m.core.mem.ws + ' WS')} przy ${m.mhz} MHz. Model pamięci zmienisz w Ustawieniach.</p>`;
+      )}</tbody></table></div><p class="note">Bieżący model buildu: ${esc(memText(m.core))} przy ${m.mhz} MHz. Model pamięci zmienisz w Ustawieniach.</p>`;
   }
 
   function varHtml(vr) {
@@ -424,11 +445,11 @@
       .slice(0, 40)
       .map(
         (r, i) =>
-          `<i style="height:${Math.max(4, (100 * r.cycles) / max).toFixed(1)}%" data-tip="pomiar ${i + 1}: ${U.fmt(r.cycles)} cykli, ${U.fmt(r.ins)} instrukcji"></i>`,
+          `<i style="height:${Math.max(4, (100 * r.cycles) / max).toFixed(1)}%" data-tip="pomiar ${i + 1}: ${cyc(r.cycles)}, ${U.pl(r.ins, 'instrukcja', 'instrukcje', 'instrukcji')}"></i>`,
       )
       .join('');
     return `<p class="sub">${vr.kind === 'repeat' ? 'To samo wywołanie powtórzone na tych samych danych: pierwszy pomiar ma zimny potok i cache.' : 'Pomiary na różnych danych: liczba instrukcji się zmienia, czas zależy od danych.'}</p>
       <div class="kpis small"><div class="kpi"><span>min</span><b>${U.fmt(vr.min)}</b></div><div class="kpi"><span>średnio</span><b>${U.fmt(vr.avg, 0)}</b></div><div class="kpi"><span>max</span><b>${U.fmt(vr.max)}</b></div>${vr.kind === 'repeat' ? `<div class="kpi"><span>pierwszy (zimny)</span><b>${U.fmt(vr.cold)}</b><small>+${U.fmt(vr.coldPct, 1)} %</small></div>` : `<div class="kpi"><span>rozrzut</span><b>${U.fmt(vr.spread, 1)} %</b></div>`}</div>
-      <div class="runs" role="img" aria-label="Czas kolejnych pomiarów">${runs}</div><p class="note">${vr.reps} pomiarów; słupek to czas jednego pomiaru.</p>`;
+      <div class="runs" role="img" aria-label="Czas kolejnych pomiarów">${runs}</div><p class="note">${U.pl(vr.reps, 'pomiar', 'pomiary', 'pomiarów')}; słupek to czas jednego pomiaru.</p>`;
   }
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

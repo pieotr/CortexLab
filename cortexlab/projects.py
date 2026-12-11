@@ -13,16 +13,15 @@ the link command (if found), the linker script and the detected core.
 from __future__ import annotations
 
 import json
-import os
 import re
 from pathlib import Path
 
-from .build import build_bench, make_stubs
+from .build import build_bench, cxx_link, is_cxx, make_stubs
 from .cores import CPU_TO_CORE
 from .flags import OPT_RE, cpu_flags, filter_project_flags, opt_flags
 from .jobs import POOL, Job
 from .paths import WORK_DIR
-from .procs import run, sanitize_name, split_cmd
+from .procs import run, sanitize_name, sanitize_names, split_cmd
 from .toolchains import get as get_toolchain
 
 _CC_PATTERNS = [
@@ -35,13 +34,37 @@ _CC_PATTERNS = [
     "cmake-build-*/compile_commands.json",
 ]
 _MCU_KEYS = ("-mcpu=", "-mfpu=", "-mfloat-abi=")
+#: Compiler launchers (CMAKE_<LANG>_COMPILER_LAUNCHER) that come before the real compiler in a command.
+_LAUNCHERS = {"ccache", "sccache", "distcc", "icecc", "buildcache"}
+
+
+def _rel(file: Path, root: Path) -> str:
+    """``file`` relative to the project root (with ``/``), or the full path when it lies outside."""
+    try:
+        return file.relative_to(root).as_posix()
+    except ValueError:
+        return str(file)
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 # --------------------------------------------------------------------------- CMake
 def find_compile_commands(root: Path) -> list[Path]:
-    """``compile_commands.json`` files under ``root``, newest first."""
-    found = {p for pattern in _CC_PATTERNS for p in root.glob(pattern)}
-    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+    """``compile_commands.json`` files under ``root``, newest first (broken links are skipped)."""
+    found = {p for pattern in _CC_PATTERNS for p in root.glob(pattern) if p.is_file()}
+    return sorted(found, key=_mtime, reverse=True)
+
+
+def strip_launcher(args: list[str]) -> list[str]:
+    """Drop ``ccache``/``sccache``/``distcc`` in front of the compiler (also several of them)."""
+    while len(args) > 1 and re.sub(r"\.exe$", "", re.split(r"[\\/]", args[0])[-1].lower()) in _LAUNCHERS:
+        args = args[1:]
+    return args
 
 
 def _ninja_unescape(text: str) -> str:
@@ -129,7 +152,7 @@ def scan_cmake(root: Path, cc_file: Path) -> dict:
     link = parse_ninja_link(build_dir) or parse_make_link(build_dir)
     sources, compiler = [], None
     for entry in entries:
-        args = entry.get("arguments") or split_cmd(entry.get("command", ""))
+        args = strip_launcher(entry.get("arguments") or split_cmd(entry.get("command", "")))
         if not args:
             continue
         compiler = compiler or args[0]
@@ -146,7 +169,7 @@ def scan_cmake(root: Path, cc_file: Path) -> dict:
             except OSError:
                 return False
 
-        rel = os.path.relpath(file, root) if str(file).startswith(str(root)) else str(file)
+        rel = _rel(file, root)
         sources.append(
             {
                 "file": str(file),
@@ -289,7 +312,8 @@ def _strip_dep_args(args: list[str], source: str) -> list[str]:
     return out
 
 
-def _cubeide_sources(build_dir: Path) -> list[dict]:
+def _cubeide_sources(build_dir: Path, root: Path | None = None) -> list[dict]:
+    root = root or build_dir.parent
     sources = []
     for subdir_mk in sorted(build_dir.rglob("subdir.mk")):
         text = subdir_mk.read_text(encoding="utf-8", errors="replace")
@@ -297,7 +321,8 @@ def _cubeide_sources(build_dir: Path) -> list[dict]:
         lines = re.sub(r"\\\r?\n", " ", text).splitlines()
         rules = []  # (object dir, source dir, extension, recipe)
         for i, line in enumerate(lines):
-            m = re.match(r"^(\S+)/%\.o(?:\s+\S+)*\s*:\s*(\S+)/%\.(c|cpp|cc|s|S)\b", line)
+            # the rule's colon is followed by a space; "C:/Users/…" (Windows) has a colon without one
+            m = re.match(r"^(\S+)/%\.o(?:\s+\S+)*?\s*:\s+(\S+)/%\.(c|cpp|cc|s|S)\b", line)
             if m and i + 1 < len(lines) and lines[i + 1].startswith("\t"):
                 rules.append((m.group(1), m.group(2), m.group(3), lines[i + 1].strip()))
         files = [
@@ -312,13 +337,14 @@ def _cubeide_sources(build_dir: Path) -> list[dict]:
                 cmd = recipe.replace('"$<"', f'"{f}"').replace("$<", f).replace('"$@"', f'"{obj}"').replace("$@", obj)
                 args = split_cmd(re.sub(r'-MF"?\$\([^)]*\)"?', "", cmd))
                 if args:
+                    file = (build_dir / f).resolve()
                     sources.append(
                         {
-                            "file": str((build_dir / f).resolve()),
+                            "file": str(file),
                             "dir": str(build_dir),
                             "args": _strip_dep_args(args[1:], f),
                             "obj": str((build_dir / obj).resolve()),
-                            "rel": f.lstrip("./"),
+                            "rel": _rel(file, root),
                         }
                     )
                 break
@@ -363,7 +389,7 @@ def scan_cubeide(root: Path) -> dict | None:
     if not configs:
         return None
     build_dir = max(configs, key=lambda d: (d.name != "Release", (d / "objects.list").stat().st_mtime))
-    sources = _cubeide_sources(build_dir)
+    sources = _cubeide_sources(build_dir, root)
     link = _cubeide_link(build_dir)
     if link:
         linked = set(link["objects"])
@@ -467,9 +493,12 @@ def _link_project(
         flags = ["--target=arm-none-eabi", "-fuse-ld=lld"] + flags
     build_dir = Path(info["build_dir"])
     libs = [a if a.startswith("-") or Path(a).is_absolute() else str((build_dir / a).resolve()) for a in link["libs"]]
+    driver, cxx_libs = tc["path"], []
+    if tc["kind"] == "gcc" and any(is_cxx(s["file"]) for s in info["sources"]):
+        driver, cxx_libs = cxx_link(tc)  # C++ firmware: the project itself links with g++
     elf = out_dir / "firmware.elf"
     cmd = [
-        tc["path"],
+        driver,
         *flags,
         *opt_flags(cfg, tc),
         *objs,
@@ -478,6 +507,7 @@ def _link_project(
         f"-Wl,-Map={out_dir / 'firmware.map'}",
         *link["link_path"],
         *libs,
+        *cxx_libs,
     ]
     code, out, _ = run(cmd, cwd=info["build_dir"])
     return code, out, elf
@@ -567,8 +597,10 @@ def project_bench(job: Job, req: dict) -> dict:
     gen_dir = root / "gen"
     gen_dir.mkdir(parents=True, exist_ok=True)
     generated = []
-    for fname, code in (req.get("shared") or {}).items():
-        path = gen_dir / sanitize_name(fname)
+    shared = req.get("shared") or {}
+    names = sanitize_names(shared, limit=120)
+    for fname, code in shared.items():
+        path = gen_dir / names[fname]
         path.write_text(code, encoding="utf-8")
         if path.suffix in (".c", ".cpp"):
             generated.append(path)

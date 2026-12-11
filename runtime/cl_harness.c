@@ -52,6 +52,7 @@ CL_NOINLINE void cl__check_arr(uint32_t line, const char *expr, int bad, int fir
 void cl_run_tests(const cl_test_t *tests, int n)
 {
   for (int i = 0; i < n; i++) {
+    if (!tests[i].fn) continue;   /* test wyłączony przez #if w testy.c: słaba deklaracja bez definicji */
     cl__cur_failed = 0;
     CL__SIM1(0x40, tests[i].name);
     tests[i].fn();

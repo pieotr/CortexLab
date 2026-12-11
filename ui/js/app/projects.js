@@ -460,6 +460,26 @@
       }
       ok.push({ name, code: (await f.text()).replace(/\r\n?/g, '\n') });
     }
+    // nazwy plików, które CortexLab generuje sam (testy.c, cl_main.c…): import pod inną nazwą, z poprawionymi #include
+    const renamedFiles = [];
+    for (const f of ok)
+      if (CL.Harness.RESERVED_RE.test(f.name)) {
+        let n = 'user_' + f.name;
+        while (ok.some((x) => x.name === n)) n = 'user_' + n;
+        renamedFiles.push([f.name, n]);
+        f.name = n;
+      }
+    for (const [from, to] of renamedFiles)
+      for (const f of ok)
+        f.code = f.code.replace(
+          new RegExp(`(#\\s*include\\s*")((?:[^"]*/)?)${from.replace(/\./g, '\\.')}"`, 'g'),
+          (m, a, dir) => `${a}${dir}${to}"`,
+        );
+    if (renamedFiles.length)
+      U.toast(
+        `Nazwy zajęte przez pliki generowane: ${renamedFiles.map(([a, b]) => `${a} → ${b}`).join(', ')}.`,
+        'warn',
+      );
     if (!ok.length) {
       U.toast(
         skipped.length
