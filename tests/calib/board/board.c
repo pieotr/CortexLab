@@ -106,8 +106,11 @@ _Static_assert(sizeof(cb_header_t) == 176, "nagłówek bloku: 176 bajtów (board
 _Static_assert(CB_NPASS <= CB_MAXPASS, "za dużo przebiegów");
 
 __attribute__((section(".calib_mbox"), used)) volatile cb_mbox_t calib_mbox;
-__attribute__((section(".calib_result"), used, aligned(8)))
-volatile uint32_t calib_result[CB_HDR_WORDS + CB_NPASS * CB_NREPS * CAL_NCASES];
+/* program NUCLEO-G474RE (g474.c dołącza ten plik) potrzebuje większego bloku: CB_RESULT_WORDS */
+#ifndef CB_RESULT_WORDS
+#  define CB_RESULT_WORDS (CB_HDR_WORDS + CB_NPASS * CB_NREPS * CAL_NCASES)
+#endif
+__attribute__((section(".calib_result"), used, aligned(8))) volatile uint32_t calib_result[CB_RESULT_WORDS];
 #define HDR ((volatile cb_header_t *)calib_result)
 
 /* gdb (board.py --gdb) stawia tu pułapkę sprzętową: wywoływana po zakończeniu i po błędzie */
@@ -137,20 +140,28 @@ static void cb_header_init(void)
 
 /* skrzynka od hosta: najpierw zegar (obniżenie częstotliwości), potem wait-state'y (RM: przy zmniejszaniu
  * częstotliwości najpierw zegar, potem LATENCY), na końcu odczyt kontrolny */
-static void cb_apply_mbox(void)
+/* skrzynka poprawna (magic, wersja, suma kontrolna)? Zapisuje stan skrzynki i rodzinę w nagłówku. */
+static int cb_mbox_check(void)
 {
   volatile cb_mbox_t *m = &calib_mbox;
-  if (m->magic != MB_MAGIC) return; /* MB_NONE: uruchomiony bez hosta (np. z debuggera) */
+  if (m->magic != MB_MAGIC) return 0; /* MB_NONE: uruchomiony bez hosta (np. z debuggera) */
   const volatile uint32_t *w = (const volatile uint32_t *)m;
   uint32_t sum = 0;
   for (int i = 0; i < 15; i++) sum += w[i];
   if (m->version != MB_VERSION || m->check != ~sum) {
     HDR->mbox_status = MB_BAD;
-    return;
+    return 0;
   }
   HDR->mbox_status = MB_OK;
   HDR->features |= CB_F_MBOX;
   HDR->family = m->family;
+  return 1;
+}
+
+static void cb_apply_mbox(void)
+{
+  volatile cb_mbox_t *m = &calib_mbox;
+  if (!cb_mbox_check()) return;
   int clk_ok = 1;
   if (m->clk_addr) {
     volatile uint32_t *clk = (volatile uint32_t *)(uintptr_t)m->clk_addr;
@@ -215,11 +226,17 @@ static __attribute__((noinline)) uint32_t cb_timer_check(void)
 #endif
 }
 
+/* g474.c: wypisanie błędu na UART i szybkie miganie diodą (bez powrotu) */
+#ifndef CB_ERROR_HOOK
+#  define CB_ERROR_HOOK(code) ((void)(code))
+#endif
+
 static void cb_error(uint32_t code)
 {
   HDR->error = code;
   HDR->state = CB_ERROR;
   calib_board_done();
+  CB_ERROR_HOOK(code);
   for (;;) {
   }
 }
@@ -332,6 +349,7 @@ __attribute__((naked, used)) void cb_fault_entry(void)
                  ".ltorg");
 }
 
+#ifndef CB_G474 /* g474.c ma własny Reset_Handler i pełną tablicę wektorów (przerwania fazy G) */
 extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
 __attribute__((noreturn, used)) void Reset_Handler(void)
 {
@@ -364,3 +382,4 @@ __attribute__((section(".isr_vector"), used)) void (*const cb_vectors[16])(void)
     cb_fault_entry, /* PendSV */
     cb_fault_entry, /* SysTick */
 };
+#endif /* CB_G474 */

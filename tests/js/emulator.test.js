@@ -330,13 +330,20 @@ function irqMachine(asm, vectors, opts = {}) {
   const timer = new CL.Timing.Timer({ id: opts.core || 'm4' });
   c.timer = timer;
   if (!timer.p.mve) c.noMve();
+  // as Machine.run: the core's instruction set, CCR and FPDSCR
+  c.isa = CL.Thumb.isaOf(timer.p);
+  c.resetCcr();
   const exc = new CL.NVIC.Exc(c, timer, { nIrq: 32, vtor: VT, window: 'all' });
   c.exc = exc;
   mem.sysRead = (a) => {
     const v = exc.read(a);
-    return v === null ? 0 : v;
+    return v !== null ? v : a === 0xe000ed14 ? c.ccr : a === 0xe000ef3c ? c.fpdscr : 0;
   };
-  mem.sysWrite = (a, v, size) => exc.write(a, v, size);
+  mem.sysWrite = (a, v, size) => {
+    if (exc.write(a, v, size)) return;
+    if (a === 0xe000ed14) c.writeCcr(v);
+    else if (a === 0xe000ef3c) c.writeFpdscr(v);
+  };
   for (const [n, off] of Object.entries(vectors)) mem.w32(VT + 4 * n, (0x08000000 + off) | 1);
   c.pc = 0x08000000;
   c.r[13] = opts.sp || 0x20008000;
@@ -352,6 +359,8 @@ function irqMachine(asm, vectors, opts = {}) {
 // pends IRQ n (exception 16 + n) through NVIC_ISER0 / NVIC_ISPR0
 // (MOV, not MOVS: the flags of the interrupted code stay as they are)
 const PEND = (n) => `ldr r6, =0xe000e100\nmov r7, #${1 << n}\nstr r7, [r6]\nldr r6, =0xe000e200\nstr r7, [r6]`;
+// the same with 16-bit instructions only (Armv6-M; MOVS changes the flags)
+const PEND16 = (n) => `ldr r6, =0xe000e100\nmovs r7, #${1 << n}\nstr r7, [r6]\nldr r6, =0xe000e200\nstr r7, [r6]`;
 
 test(
   'exception entry: 8-word frame, 8-byte alignment (xPSR bit 9), EXC_RETURN, return restores state',
@@ -491,4 +500,256 @@ test('priorities: preemption by group priority (AIRCR.PRIGROUP), BASEPRI, tail-c
   assert.deepEqual([k.r[4], k.r[5]], [0, 0], 'BASEPRI = 0x20 masks both');
   const w = run(0x00000600);
   assert.equal(w.r[4], 1, 'AIRCR write without VECTKEY is ignored');
+});
+
+// ---- interworking, fault traps, privilege, FP context (Armv7-M A2.3.1, B1.5, B3.2.8, B5.2; Armv8-M pseudocode)
+
+test(
+  'BX, BLX, POP, LDM and LDR to an even address: INVSTATE (UsageFault, HardFault on Armv6-M)',
+  { skip: skipAsm },
+  () => {
+    const run = (asm, core, target = '0x08000080') => {
+      const m = irqMachine(`ldr r1, =${target}\nmov r2, r1\n${asm}\nbkpt #1\n.ltorg\n.org 0x80\nbkpt #2`, {}, { core });
+      m.c.run(100);
+      return m;
+    };
+    const forms = [
+      'bx r1',
+      'blx r1',
+      'push {r1}\npop {pc}',
+      'push {r1, r2}\nldmia.w sp!, {r3, pc}',
+      'push {r1}\nldr pc, [sp], #4',
+    ];
+    for (const asm of forms) {
+      const m = run(asm, 'm4');
+      assert.equal(m.c.halted.kind, 'fault', asm);
+      assert.match(m.c.halted.msg, /^UsageFault \(INVSTATE\): skok pod adres 0x8000080 /, asm);
+      const br = m.list.find((i) => /^(bx|blx|pop|ldm|ldr)/.test(i.mn) && i.br);
+      assert.equal(m.c.halted.pc, br.addr, `${asm}: reported at the branch`);
+      assert.equal(run(asm, 'm4', '0x08000081').c.halted.imm, 2, `${asm}: bit 0 = 1 is a Thumb address`);
+    }
+    assert.match(run('bx r1', 'm0').c.halted.msg, /^HardFault: skok pod adres/);
+    assert.match(run('push {r1}\npop {pc}', 'm0').c.halted.msg, /^HardFault: /);
+  },
+);
+
+test('Armv8-M EXC_RETURN without the Security Extension: S = 0, DCRS = 1, ES = 0', { skip: skipAsm }, () => {
+  const lr = (core, pre = '', psp = false) => {
+    const sp = psp ? 'ldr r0, =0x20004000\nmsr psp, r0\nmovs r0, #2\nmsr control, r0\nisb\n' : '';
+    const m = irqMachine(
+      `${sp}${pre}\n${PEND16(0)}\nnop\nbkpt #1\n.ltorg\n.org 0x100\nmov r9, lr\nbx lr`,
+      { 16: 0x100 },
+      {
+        core,
+      },
+    );
+    assert.equal(m.go(), 1, core);
+    return m.c.r[9] >>> 0;
+  };
+  assert.equal(lr('m33'), 0xffffffb8, 'Thread mode, main stack');
+  assert.equal(lr('m33', '', true), 0xffffffbc, 'Thread mode, process stack');
+  assert.equal(lr('m33', 'vmov s0, r0'), 0xffffffa8, 'FP context (FType = 0)');
+  assert.equal(lr('m55', 'vmov s0, r0', true), 0xffffffac);
+  assert.equal(lr('m4'), 0xfffffff9, 'Armv7-M keeps 0xFFFFFFF9');
+  assert.equal(lr('m0'), 0xfffffff9);
+  // nested: Handler mode
+  const m = irqMachine(
+    `ldr r0, =0xe000e400\nldr r1, =0x2040\nstr r1, [r0]\n${PEND(0)}\nnop\nbkpt #1\n.ltorg\n` +
+      `.org 0x100\n${PEND(1)}\nnop\nbx lr\n.ltorg\n.org 0x180\nmov r9, lr\nbx lr`,
+    { 16: 0x100, 17: 0x180 },
+    { core: 'm33' },
+  );
+  assert.equal(m.go(), 1);
+  assert.equal(m.c.r[9] >>> 0, 0xffffffb0);
+});
+
+test('EXC_RETURN keeps bit 0: 0xFFFFFFF8 is INVPC on Armv7-M (EXC_RETURN<3:0> = 1000)', { skip: skipAsm }, () => {
+  const ret = (core, v) => {
+    const m = irqMachine(
+      `${PEND16(0)}\nnop\nbkpt #1\n.ltorg\n.org 0x100\nldr r0, =${v}\nbx r0\n.ltorg`,
+      { 16: 0x100 },
+      {
+        core,
+      },
+    );
+    m.c.run(5000);
+    return m.c.halted;
+  };
+  assert.match(ret('m4', '0xfffffff8').msg, /^UsageFault \(INVPC\): niepoprawna wartość EXC_RETURN 0xfffffff8$/);
+  assert.match(ret('m0', '0xfffffff8').msg, /^HardFault: /);
+  assert.equal(ret('m4', '0xfffffff9').imm, 1);
+  assert.equal(ret('m33', '0xffffffb8').imm, 1, 'Armv8-M: bit 0 is ES (0 without the Security Extension)');
+});
+
+test('exception return clears FAULTMASK; MSR/CPS set it only above priority -1', { skip: skipAsm }, () => {
+  for (const core of ['m4', 'm33']) {
+    const m = irqMachine(
+      `${PEND(0)}\nnop\nmrs r7, faultmask\ncpsid f\nmrs r6, faultmask\nmovs r0, #0\nmsr faultmask, r0\nmrs r5, faultmask\nbkpt #1\n.ltorg\n` +
+        '.org 0x100\ncpsid f\nmrs r8, faultmask\nbx lr',
+      { 16: 0x100 },
+      { core },
+    );
+    assert.equal(m.go(), 1);
+    assert.deepEqual([m.c.r[8], m.c.r[7]], [1, 0], `${core}: set in the handler, cleared by its return`);
+    assert.deepEqual([m.c.r[6], m.c.r[5]], [1, 0], `${core}: CPSID f in Thread mode, MSR clears it`);
+  }
+});
+
+test(
+  'unprivileged Thread mode: MSR and CPS are ignored, MRS of the masks reads 0 (Cortex-M0: no nPRIV)',
+  { skip: skipAsm },
+  () => {
+    const src =
+      'movs r0, #1\nmsr control, r0\nisb\nmrs r1, control\nmsr primask, r0\ncpsid i\nmrs r2, primask\n' +
+      'ldr r0, =0x20001000\nmsr msp, r0\nmov r3, sp\nmovs r0, #0\nmsr control, r0\nmrs r4, control\nbkpt #1\n.ltorg';
+    const m = irqMachine(src, {});
+    assert.equal(m.go(), 1);
+    assert.deepEqual([m.c.r[1], m.c.r[2], m.c.r[3], m.c.r[4]], [1, 0, 0x20008000, 1]);
+    assert.equal(m.c.primask, 0);
+    // privileged code (a handler) may clear nPRIV again
+    const s = irqMachine(
+      'movs r0, #1\nmsr control, r0\nsvc #0\nmrs r4, control\nbkpt #1\n.org 0x100\nmovs r0, #0\nmsr control, r0\nbx lr',
+      { 11: 0x100 },
+    );
+    assert.equal(s.go(), 1);
+    assert.equal(s.c.r[4], 0);
+    const m0 = irqMachine(src, {}, { core: 'm0' });
+    assert.equal(m0.go(), 1);
+    assert.deepEqual([m0.c.r[1], m0.c.r[2]], [0, 1], 'CONTROL.nPRIV is RAZ/WI on Cortex-M0');
+  },
+);
+
+test('CCR: DIV_0_TRP and UNALIGN_TRP trap, reset values per architecture', { skip: skipAsm }, () => {
+  const run = (asm, core = 'm4') => {
+    const m = irqMachine(`ldr r6, =0xe000ed14\nldr r7, [r6]\n${asm}\nbkpt #1\n.ltorg`, {}, { core });
+    m.c.r[0] = 7;
+    m.c.r[1] = 0;
+    m.c.r[2] = 0x20000001;
+    m.c.run(200);
+    return m.c;
+  };
+  const div = 'udiv r3, r0, r1\nsdiv r4, r0, r1';
+  const off = run(div);
+  assert.deepEqual([off.halted.imm, off.r[3], off.r[4], off.r[7]], [1, 0, 0, 0x200], 'x / 0 = 0, STKALIGN = 1');
+  const trap = run(`movs r5, #0x10\nstr r5, [r6]\n${div}`);
+  assert.match(trap.halted.msg, /^UsageFault \(DIVBYZERO\): /);
+  const ld = 'ldr r3, [r2]\nldrh r4, [r2]';
+  assert.equal(run(ld).halted.imm, 1, 'unaligned LDR/LDRH allowed by default');
+  const ua = run(`movs r5, #8\nstr r5, [r6]\n${ld}`);
+  assert.match(
+    ua.halted.msg,
+    /^UsageFault \(UNALIGNED\): niewyrównany dostęp 4-bajtowy @0x20000001 \(CCR\.UNALIGN_TRP = 1\)/,
+  );
+  assert.equal(run('ldr r5, [r6]', 'm33').r[5], 0x201, 'Armv8-M: STKALIGN and bit 0 are RES1');
+  const m0 = run('movs r5, #0\nstr r5, [r6]\nldr r5, [r6]\nldr r3, [r2]', 'm0');
+  assert.equal(m0.r[5], 0x208, 'Armv6-M: read-only, UNALIGN_TRP reads as one');
+  assert.match(m0.halted.msg, /^HardFault: niewyrównany dostęp 4-bajtowy .*ARMv6-M/);
+});
+
+test(
+  'SDIV/UDIV: the timing model gets the dividend even when Rd = Rn; INT_MIN / -1 = INT_MIN',
+  { skip: skipAsm },
+  () => {
+    const m = irqMachine('sdiv r0, r0, r1\nmov r4, r0\nsdiv r2, r2, r3\nbkpt #1', {});
+    m.c.r[0] = 1000;
+    m.c.r[1] = 3;
+    m.c.r[2] = 0x80000000;
+    m.c.r[3] = 0xffffffff;
+    m.c.pc = 0x08000000;
+    m.c.step();
+    assert.deepEqual([m.c.r[0], m.c.divA, m.c.divB], [333, 1000, 3]);
+    assert.equal(m.go(), 1);
+    assert.equal(m.c.r[2], 0x80000000);
+  },
+);
+
+test(
+  'ExecuteFPCheck: a new FP context takes FPSCR from FPDSCR; FPCCR.ASPEN = 0 leaves CONTROL.FPCA alone',
+  { skip: skipAsm },
+  () => {
+    // Thread mode: FPSCR RMode = RM; the handler's first FP instruction starts a new context with FPDSCR (RMode = RP)
+    const src = (aspen) =>
+      `ldr r0, =0xe000ef3c\nldr r1, =0x00400000\nstr r1, [r0]\nldr r0, =0xe000ef34\nldr r1, =${aspen}\nstr r1, [r0]\n` +
+      `ldr r1, =0x00800000\nvmsr fpscr, r1\nmrs r11, control\n${PEND(0)}\nnop\nvmrs r3, fpscr\nbkpt #1\n.ltorg\n` +
+      '.org 0x100\nmrs r8, control\nvmov s0, r0\nvmrs r9, fpscr\nmrs r10, control\nbx lr';
+    for (const core of ['m4', 'm33', 'm55']) {
+      const m = irqMachine(src(0xc0000000), { 16: 0x100 }, { core });
+      assert.equal(m.go(), 1);
+      const c = m.c;
+      assert.deepEqual([c.r[11], c.r[8], c.r[10]], [4, 0, 4], `${core}: FPCA set by VMSR, cleared on entry, set again`);
+      assert.equal((c.r[9] >>> 22) & 3, 1, `${core}: handler FPSCR.RMode from FPDSCR`);
+      assert.equal((c.r[3] >>> 22) & 3, 2, `${core}: Thread FPSCR restored from the frame`);
+      const n = irqMachine(src(0x40000000), { 16: 0x100 }, { core });
+      assert.equal(n.go(), 1);
+      assert.deepEqual([n.c.r[11], n.c.r[8], n.c.r[10]], [0, 0, 0], `${core}: ASPEN = 0: FPCA stays 0`);
+      assert.equal((n.c.r[9] >>> 22) & 3, 2, `${core}: no new context, FPSCR unchanged`);
+    }
+  },
+);
+
+test('Armv8.1-M: a handler interrupting a tail-predicated loop sees LTPSIZE = 4 and VPR = 0', { skip: skipAsm }, () => {
+  // Thread: DLSTP.32 (LTPSIZE = 2), VPR.P0 set; the IRQ handler runs a plain LE loop and a vector add with LR = 1
+  const m = irqMachine(
+    `movs r1, #8\nvmsr p0, r2\ndlstp.32 lr, r1\n${PEND(0)}\nnop\nvmrs r4, fpscr\nvmrs r5, p0\nlctp\nbkpt #1\n.ltorg\n` +
+      '.org 0x100\npush {lr}\nmovs r0, #3\ndls lr, r0\n1: adds r3, #1\nle lr, 1b\nmov r11, r3\nmovs r0, #1\nmov lr, r0\n' +
+      'vadd.i32 q0, q1, q2\nvmov r9, s1\nvmov r10, s3\nvmrs r6, fpscr\nvmrs r8, p0\npop {pc}',
+    { 16: 0x100 },
+    { core: 'm55' },
+  );
+  const c = m.c;
+  c.r[2] = 0x00ff;
+  for (let i = 0; i < 4; i++) {
+    c.s[4 + i] = i + 1;
+    c.s[8 + i] = 16;
+  }
+  assert.equal(m.go(), 1, JSON.stringify(c.halted));
+  assert.equal(c.r[11], 3, 'LE loop in the handler: no INVSTATE');
+  assert.deepEqual([c.r[9], c.r[10]], [18, 20], 'no tail predication in the handler (LR = 1)');
+  assert.deepEqual([(c.r[6] >>> 16) & 7, c.r[8]], [4, 0], 'new FP context: LTPSIZE = 4, VPR = 0');
+  assert.deepEqual([(c.r[4] >>> 16) & 7, c.r[5]], [2, 0xff], 'Thread state restored from the frame');
+});
+
+test('VRINTR and VRINTX round with FPSCR.RMode, VRINTZ toward zero', { skip: skipAsm }, () => {
+  const m = irqMachine(
+    'vmsr fpscr, r0\nvrintr.f32 s1, s0\nvrintx.f32 s2, s0\nvrintz.f32 s3, s0\nvrintr.f64 d2, d3\nbkpt #1',
+    {},
+    { core: 'm7' },
+  );
+  const out = [];
+  for (const [rm, x] of [
+    [0, 2.5],
+    [1, 2.25],
+    [2, -2.25],
+    [3, -2.75],
+  ]) {
+    const c = new CL.Thumb.CPU(m.mem);
+    Object.assign(c, { isa: m.c.isa, pc: 0x08000000 });
+    c.noMve();
+    c.r[0] = rm << 22;
+    c.f[0] = x;
+    c.d[3] = x;
+    c.run(100);
+    out.push([c.f[1], c.f[2], c.f[3], c.d[2]]);
+  }
+  assert.deepEqual(out, [
+    [2, 2, 2, 2],
+    [3, 3, 2, 3],
+    [-3, -3, -2, -3],
+    [-2, -2, -2, -2],
+  ]);
+});
+
+test('SVC that cannot preempt escalates to HardFault; an even vector is INVSTATE', { skip: skipAsm }, () => {
+  const svc = (pre) => {
+    const m = irqMachine(`${pre}\nsvc #3\nbkpt #1\n.org 0x100\nmov r9, lr\nbx lr`, { 11: 0x100 });
+    m.c.run(200);
+    return m.c.halted;
+  };
+  assert.equal(svc('').imm, 1);
+  assert.match(svc('cpsid i').msg, /^HardFault: SVC #3 nie może wywłaszczyć/);
+  // a handler address without the Thumb bit
+  const m = irqMachine(`${PEND(0)}\nnop\nbkpt #1\n.ltorg\n.org 0x100\nbx lr`, {});
+  m.mem.w32(VT + 4 * 16, 0x08000100);
+  m.c.run(200);
+  assert.match(m.c.halted.msg, /^UsageFault \(INVSTATE\): wektor IRQ0 = 0x8000100 ma bit 0 = 0/);
 });

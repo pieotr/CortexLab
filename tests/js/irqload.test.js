@@ -164,3 +164,180 @@ irq0_handler:
     assert.equal(h.tail, n - 1, 'every software pend chained into the next handler');
   },
 );
+
+// ---- exception timing (TRM M3 100165 / M4 100166 3.9.2, TRM M3 r2p0 DDI0337G ch. 5, Armv7-M ARM B1.5.11-12,
+// AN298): entry, return, tail-chaining, late arrival, pop pre-emption, lazy FP stacking --------------------------
+
+const skipMc = !HAVE_LLVM_MC && 'llvm-mc not available';
+const { assemble } = require('./helpers.js');
+const VT = 0x20000000;
+/**
+ * Runs Thread code at 0x08000000 (handlers placed with .org; vectors: {exception: code offset}) with simulated
+ * sources until BKPT; returns the CPU, the NVIC model and its timeline (one [t0, t1, exception, kind] per event).
+ */
+function irqRig(asm, vectors, coreId, sources, setup) {
+  const list = assemble(asm, coreId === 'm3' ? 'v7m' : 'v7em');
+  const bytes = [];
+  for (const i of list) {
+    if (i.size === 4) bytes.push((i.raw >>> 16) & 255, (i.raw >>> 24) & 255, i.raw & 255, (i.raw >>> 8) & 255);
+    else bytes.push(i.raw & 255, (i.raw >>> 8) & 255);
+  }
+  const mem = new CL.Thumb.Memory();
+  mem.add(0x08000000, 0x2000, 'flash', false);
+  mem.add(0x20000000, 0x10000, 'ram', false);
+  mem.load(0x08000000, Uint8Array.from(bytes));
+  const c = new CL.Thumb.CPU(mem);
+  const timer = new CL.Timing.Timer({ id: coreId });
+  c.timer = timer;
+  if (!timer.p.mve) c.noMve();
+  const exc = new CL.NVIC.Exc(c, timer, { nIrq: 32, vtor: VT, window: 'all' });
+  c.exc = exc;
+  mem.sysRead = (a) => {
+    const v = exc.read(a);
+    return v === null ? 0 : v;
+  };
+  mem.sysWrite = (a, v, size) => exc.write(a, v, size);
+  for (const [n, off] of Object.entries(vectors)) mem.w32(VT + 4 * n, (0x08000000 + off) | 1);
+  if (setup) setup(exc);
+  for (const s of sources) exc.addSource(Object.assign({ period: 1e6, count: 1 }, s));
+  c.pc = 0x08000000;
+  c.r[13] = 0x20008000;
+  c.run(20000);
+  assert.equal(c.halted && c.halted.kind, 'bkpt', JSON.stringify(c.halted));
+  const ev = (kind, num) => exc.timeline.filter((e) => e[3] === kind && (num === undefined || e[2] === num));
+  return { c, exc, timer, ev, stat: (num) => exc.stats.get(num) };
+}
+const THREAD = (pre = '') => `${pre}\n.rept 400\nnop\n.endr\nbkpt #1\n`;
+const cost = (e) => e[1] - e[0];
+
+test('return from an interrupt: M3 12, M4 10 cycles; tail-chaining 6 (TRM 3.9.2)', { skip: skipMc }, () => {
+  for (const [core, exit] of [
+    ['m3', 12],
+    ['m4', 10],
+  ]) {
+    const r = irqRig(`${THREAD()}.org 0x400\nbx lr\n`, { 16: 0x400, 17: 0x400 }, core, [
+      { num: 16, first: 100, prio: 1 },
+      { num: 17, first: 105, prio: 2 },
+    ]);
+    assert.deepEqual(r.ev('entry').map(cost), [12], `${core}: one entry`);
+    assert.deepEqual(r.ev('tail').map(cost), [6], `${core}: IRQ1 pending at the return of IRQ0: tail-chain`);
+    assert.deepEqual(r.ev('exit').map(cost), [exit], `${core}: return`);
+    assert.equal(r.exc.report(r.timer.now()).overhead.total, r.timer.irqCycles);
+  }
+  assert.equal(CL.Timing.provenance('m4', 'irqExit').key, 'trm');
+  assert.equal(CL.Timing.provenance('m3', 'irqExit').key, 'trm');
+  assert.equal(CL.Timing.provenance('m0', 'irqExit').key, 'model');
+});
+
+test(
+  'FP context: entry 29 without lazy stacking, return 27, lazy save 17 (TRM M4 3.9.2, AN298)',
+  { skip: skipMc },
+  () => {
+    const asm = `${THREAD('vmov s0, r0')}.org 0x400\nvadd.f32 s1, s1, s1\nbx lr\n`;
+    const lazy = irqRig(asm, { 16: 0x400 }, 'm4', [{ num: 16, first: 100, prio: 1 }]);
+    assert.deepEqual(
+      ['entry', 'lazy', 'exit'].map((k) => lazy.ev(k).map(cost).join()),
+      ['12', '17', '27'],
+      'LSPEN = 1 (default): stacking of S0-S15, FPSCR at the first FP instruction of the handler',
+    );
+    // LSPEN = 0, ASPEN = 1: the FP context is stacked at entry
+    const eager = irqRig(asm, { 16: 0x400 }, 'm4', [{ num: 16, first: 100, prio: 1 }], (exc) =>
+      exc.write(0xe000ef34, 0x80000000),
+    );
+    assert.deepEqual(
+      ['entry', 'lazy', 'exit'].map((k) => eager.ev(k).map(cost).join()),
+      ['29', '', '27'],
+    );
+    // the overhead counts the FP stacking once (it was added to both the entry and the FPU share)
+    const ov = eager.exc.report(eager.timer.now()).overhead;
+    assert.deepEqual([ov.entry, ov.exit, ov.lazy, ov.total], [12, 10, 34, 56]);
+    assert.equal(ov.total, eager.timer.irqCycles);
+  },
+);
+
+test(
+  'late arrival: a higher priority interrupt during the stacking uses the same entry (Armv7-M ARM B1.5.11)',
+  { skip: skipMc },
+  () => {
+    for (const [at, start] of [
+      [105, 112], // stacking ends at 112
+      [110, 116], // vector fetch and refill irqTail = 6 cycles after it arrived (model)
+    ]) {
+      const r = irqRig(`${THREAD()}.org 0x400\nbx lr\n.org 0x420\nbx lr\n`, { 16: 0x400, 17: 0x420 }, 'm4', [
+        { num: 16, first: 100, prio: 2 },
+        { num: 17, first: at, prio: 1 },
+      ]);
+      assert.deepEqual(
+        r.ev('entry').map((e) => [e[0], e[1], e[2]]),
+        [[100, start, 17]],
+        `IRQ1 at ${at}: one stacking`,
+      );
+      assert.equal(r.exc.over.late, 1);
+      assert.equal(r.stat(17).lat[2], start - at, 'latency of the late-arriving interrupt');
+      assert.equal(r.stat(17).nested, 0, 'not a nested preemption');
+      assert.equal(r.ev('tail', 16).length, 1, 'the original interrupt is tail-chained after it');
+      assert.equal(r.ev('exit').length, 1);
+    }
+  },
+);
+
+test(
+  'pop pre-emption: an interrupt during the unstacking is tail-chained (TRM M3 r2p0 5.8.1)',
+  { skip: skipMc },
+  () => {
+    const run = (at) =>
+      irqRig(`${THREAD()}.org 0x400\nbx lr\n.org 0x420\nbx lr\n`, { 16: 0x400, 17: 0x420 }, 'm4', [
+        { num: 16, first: 100, prio: 1 },
+        { num: 17, first: at, prio: 1 },
+      ]);
+    // IRQ0: entry 100-112, BX LR 112-114, return 114-124 (M4: 10)
+    const p = run(118);
+    assert.deepEqual(
+      p.ev('tail').map((e) => [e[0], e[1], e[2]]),
+      [[114, 124, 17]],
+      '4 cycles of unstacking + 6',
+    );
+    assert.equal(p.exc.over.popPre, 1);
+    assert.equal(p.stat(17).lat[2], 6);
+    assert.equal(p.ev('exit').length, 1, 'one return (from IRQ1)');
+    const q = run(124);
+    assert.equal(q.exc.over.popPre, 0, 'arrives when the return has ended: a new entry');
+    assert.deepEqual(
+      q.ev('entry').map((e) => e[0]),
+      [100, 124],
+    );
+  },
+);
+
+test(
+  'lazy FP stacking from a preempting handler; tail-chaining clears CONTROL.FPCA (AN298, Armv7-M ARM B1.5.12)',
+  { skip: skipMc },
+  () => {
+    // Thread uses the FPU; IRQ0 does not, IRQ1 preempts it and executes VADD: S0-S15 and FPSCR of Thread go to the
+    // space reserved in the frame of IRQ0 (LSPACT), so the return from IRQ0 restores them (27 cycles)
+    const r = irqRig(
+      `${THREAD('vmov s0, r0')}.org 0x400\n.rept 30\nnop\n.endr\nbx lr\n.org 0x480\nvadd.f32 s1, s1, s1\nbx lr\n`,
+      { 16: 0x400, 17: 0x480 },
+      'm4',
+      [
+        { num: 16, first: 100, prio: 2 },
+        { num: 17, first: 130, prio: 1 },
+      ],
+    );
+    assert.deepEqual(r.ev('lazy').map(cost), [17]);
+    assert.deepEqual(r.ev('exit', 17).map(cost), [10], 'IRQ1: basic frame');
+    assert.deepEqual(r.ev('exit', 16).map(cost), [27], 'IRQ0: FP context restored');
+    // a handler that used the FPU tail-chains into one that reads CONTROL: FPCA = 0 there
+    const t = irqRig(
+      `${THREAD()}.org 0x400\nvadd.f32 s1, s1, s1\nbx lr\n.org 0x420\nmrs r8, control\nbkpt #2\n`,
+      { 16: 0x400, 17: 0x420 },
+      'm4',
+      [
+        { num: 16, first: 100, prio: 1 },
+        { num: 17, first: 105, prio: 2 },
+      ],
+    );
+    assert.equal(t.c.halted.imm, 2);
+    assert.equal(t.c.r[8] & 4, 0, 'CONTROL.FPCA');
+  },
+);

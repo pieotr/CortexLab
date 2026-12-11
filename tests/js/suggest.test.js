@@ -245,3 +245,121 @@ test('every suggested rewrite compiles for Cortex-M4', { skip: !HAVE_CLANG && 'c
   }
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// ---------------------------------------------------------------- rewrites keep the results of the original code
+const KEEP = `#include <stdint.h>
+int total;
+void acc_global(const int *x, int n)
+{
+    for (int i = 0; i < n; i++) total += x[i] * 1000003;
+}
+int outer_i(const int *x, int *y, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) y[i] = x[i] * 3;
+    return i;
+}
+int32_t dotu(const int16_t *a, const int16_t *b, int n)
+{
+    int32_t s = 0;
+    for (int i = 0; i < n; i++) s += (uint16_t)a[i] * (uint16_t)b[i];
+    return s;
+}
+void shrink(int *y, int n)
+{
+    for (int i = 0; i < n; i++) {
+        y[i] = n;
+        n--;
+    }
+}
+`;
+const KEEP_MAIN = `
+#include <stdio.h>
+int main(void)
+{
+    int x[23], y[23] = {0};
+    int16_t a[23], b[23];
+    for (int k = 0; k < 23; k++) { x[k] = 7 * k - 40; a[k] = (int16_t)(k * 3001 - 30000); b[k] = (int16_t)(-k * 977); }
+    acc_global(x, 23);
+    int r = outer_i(x, y, 21);
+    int32_t d = dotu(a, b, 23);
+    int z[23] = {0};
+    shrink(z, 23);
+    int zs = 0;
+    for (int k = 0; k < 23; k++) zs = zs * 31 + z[k];
+    printf("%d %d %d %ld %d\\n", total, r, y[20], (long)d, zs);
+    return 0;
+}
+`;
+test('rewrites keep the types and values of the original code (static checks)', () => {
+  const out = run(KEEP, 'm4');
+  const acc = out.find((s) => s.rule === 'acc' && s.fn === 'acc_global');
+  assert.ok(acc, 'global accumulator found');
+  assert.match(acc.code, /\bint total1 = 0, total2 = 0, total3 = 0;/, 'partial sums of an int are int, not float');
+  const un = out.find((s) => s.rule === 'unroll' && s.fn === 'outer_i');
+  const body = un ? un.code.split('outer_i')[1].split('dotu')[0] : '';
+  assert.ok(un && /\bi = 0;/.test(body) && !/\bint i = 0;/.test(body), 'no second "i" hiding the one returned');
+  assert.ok(!out.some((s) => s.rule === 'smlad' && s.fn === 'dotu'), 'unsigned products are not SMLAD');
+  assert.ok(!out.some((s) => s.fn === 'shrink' && /^(unroll|acc)$/.test(s.rule)), 'the limit changes in the body');
+});
+
+const HOST_CC = spawnSync('cc', ['--version'], { stdio: 'ignore' }).status === 0 ? 'cc' : HAVE_CLANG ? 'clang' : '';
+test('rewrites keep the results: original and rewritten code give the same output', { skip: !HOST_CC }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-keep-'));
+  const exec = (code, tag) => {
+    const src = path.join(dir, tag + '.c'),
+      exe = path.join(dir, tag);
+    fs.writeFileSync(src, code + KEEP_MAIN);
+    const c = spawnSync(HOST_CC, ['-O1', '-fwrapv', '-o', exe, src], { encoding: 'utf8' });
+    assert.equal(c.status, 0, tag + ': ' + c.stderr);
+    return spawnSync(exe, [], { encoding: 'utf8' }).stdout;
+  };
+  const ref = exec(KEEP, 'ref');
+  let n = 0;
+  for (const core of ['m4', 'm7', 'm33'])
+    for (const s of run(KEEP, core)) {
+      if (!s.code || /restrict/.test(s.rule)) continue;
+      // the SMLAD rewrite uses the DSP intrinsic, not host code
+      if (/__SMLAD/.test(s.code)) continue;
+      assert.equal(exec(s.code, `${core}_${s.rule}_${n++}`), ref, `${core} ${s.rule} ${s.fn}`);
+    }
+  assert.ok(n >= 2, `sprawdzono ${n} przepisań`);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('CMSIS-DSP replacements only for a function that is just the loop', () => {
+  load(['app/optimizer.js']);
+  const cand = (code) => CL.Optimizer.cmsisCandidates({ files: [{ name: 'k.c', code }] }).map((c) => c.fn);
+  const pure = `float dot(const float *x, const float *y, int n)
+{
+    float s = 0.0f;
+    for (int i = 0; i < n; i++) s += x[i] * y[i];
+    return s;
+}
+void sc(const float *x, float *y, int n)
+{
+    for (int i = 0; i < n; i++) y[i] = x[i] * 0.5f;
+}
+`;
+  assert.deepEqual(cand(pure), ['dot', 'sc']);
+  const more = `float dot(const float *x, const float *y, int n)
+{
+    float s = 0.5f;
+    for (int i = 0; i < n; i++) s += x[i] * y[i];
+    return s;
+}
+float dot2(const float *x, const float *y, int n)
+{
+    float s = 0;
+    for (int i = 0; i < n; i++) s += x[i] * y[i];
+    return s * 2.0f;
+}
+void sc(const float *x, float *y, int n)
+{
+    y[0] = 1.0f;
+    for (int i = 0; i < n; i++) y[i] = x[i] * 0.5f;
+    y[n] = 2.0f;
+}
+`;
+  assert.deepEqual(cand(more), [], 'another start value, a scaled result or other statements would be lost');
+});

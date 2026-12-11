@@ -22,7 +22,15 @@
   // Paths are matched lower-case with forward slashes. Order matters: the first rule that matches wins.
   const PATH_RULES = [
     {
-      re: /(^|\/)runtime\/(clang\/)?cl_[^/]*$|(^|\/)cl_(harness|startup|main|libc_min|softfloat_min)\.c$/,
+      // stand-ins for compiler-rt and the C library in CortexLab's clang builds (clang ships neither): the program
+      // needs them as a GCC build needs libgcc and newlib, so they are library code, not the test harness
+      re: /(^|\/)cl_(libc_min|softfloat_min)\.c$/,
+      cat: 'lib',
+      sub: 'rt',
+      why: 'runtime CortexLab dla clang (zamiast compiler-rt i biblioteki C)',
+    },
+    {
+      re: /(^|\/)runtime\/(clang\/)?cl_[^/]*$|(^|\/)cl_(harness|startup|main)\.c$/,
       cat: 'harness',
       why: 'plik harnessu CortexLab',
     },
@@ -61,7 +69,8 @@
       why: 'runtime kompilatora (libgcc)',
     },
     {
-      re: /newlib|picolibc|\/libc\/|\/libm\/|\/musl\//,
+      // folders of the library sources (newlib-cygwin/newlib/libc/…); a user file such as t_newlib.c is not one
+      re: /newlib[^/]*\/|picolibc[^/]*\/|(^|\/)newlib_lock_glue\.c$|\/libc\/|\/libm\/|\/musl\//,
       cat: 'lib',
       sub: 'libc',
       why: 'biblioteka C (newlib, picolibc)',
@@ -177,6 +186,25 @@
     return { file: elf.lineFiles[r[1]] || '?', line: r[2], unit: r[3] };
   }
 
+  /** A function is defined in the own source of its compile unit or in a header. A row of another .c file at its entry
+   *  is code inlined across units (LTO; clang keeps one unit per source), so the first row of the function in the
+   *  unit's own source names its file. */
+  function ownRow(elf, fn, lf) {
+    const SRC = /\.(c|cc|cpp|cxx)$/i;
+    const src = ELF.unitSource(elf, lf.unit);
+    if (!src || !SRC.test(src) || !SRC.test(lf.file) || baseFile(src) === baseFile(lf.file)) return lf;
+    const own = baseFile(src);
+    const r = (elf.lines || []).find(
+      (x) =>
+        x[0] >= fn.addr &&
+        x[0] < fn.addr + fn.size &&
+        x[1] >= 0 &&
+        x[3] === lf.unit &&
+        baseFile(elf.lineFiles[x[1]] || '') === own,
+    );
+    return r ? { file: elf.lineFiles[r[1]], line: r[2], unit: r[3] } : { file: src, line: 0, unit: lf.unit };
+  }
+
   /** Category, source and build options of every function. overrides: {path or 'fn:name' → category id} */
   function classify(elf, overrides) {
     overrides = overrides || {};
@@ -184,7 +212,8 @@
     const hasDebug = !!(elf.lines && elf.lines.length);
     const out = elf.funcs.map((fn, i) => {
       const names = [fn.name].concat(fn.aliases || []);
-      const lf = entryLine(elf, fn.addr);
+      const e = entryLine(elf, fn.addr);
+      const lf = e ? ownRow(elf, fn, e) : null;
       const unit = lf ? ELF.unitAt(elf, fn.addr) : null;
       const path = lf ? normPath(lf.file) : '';
       const pinfo = producerInfo(unit);
@@ -2700,11 +2729,17 @@
   }
 
   // ================================================================ sugestie: wzorce
+  // floating-point helpers of the run-time ABI (RTABI32, "The floating-point helper functions"), incl. the compares
+  // that return flags (__aeabi_cdcmple, __aeabi_cfcmpeq…), and their libgcc/compiler-rt names
   const SOFT_D =
-    /^__aeabi_(d(add|sub|rsub|mul|div|cmp\w*|2\w+)|[iul]2d|ui2d|ul2d|f2d)$|^__(add|sub|mul|div|neg|cmp|eq|ne|lt|le|gt|ge|unord)df[23]$|^__(fix|fixuns)df\w+$|^__float\w*df$|^__extendsfdf2$|^__truncdfsf2$/;
+    /^__aeabi_(d(add|sub|rsub|mul|div|cmp\w*|2\w+)|cdr?cmp(eq|le)|[iul]2d|ui2d|ul2d|f2d)$|^__(add|sub|mul|div|neg|cmp|eq|ne|lt|le|gt|ge|unord)df[23]$|^__(fix|fixuns)df\w+$|^__float\w*df$|^__extendsfdf2$|^__truncdfsf2$/;
   const SOFT_F =
-    /^__aeabi_(f(add|sub|rsub|mul|div|cmp\w*|2(iz|uiz|lz|ulz))|[iul]2f|ui2f|ul2f)$|^__(add|sub|mul|div|neg|cmp|eq|ne|lt|le|gt|ge|unord)sf[23]$|^__(fix|fixuns)sf\w+$|^__float\w*sf$/;
+    /^__aeabi_(f(add|sub|rsub|mul|div|cmp\w*|2(iz|uiz|lz|ulz))|cfr?cmp(eq|le)|[iul]2f|ui2f|ul2f)$|^__(add|sub|mul|div|neg|cmp|eq|ne|lt|le|gt|ge|unord)sf[23]$|^__(fix|fixuns)sf\w+$|^__float\w*sf$/;
   const SOFT_DIV = /^__aeabi_(u?idiv(mod)?|u?ldivmod)$|^__(u?divsi3|u?modsi3|u?divdi3|u?moddi3|udivmoddi4)$/;
+  // conversions between 64-bit integers and float/double are calls also with an FPU: VCVT converts only 32-bit
+  // integers (Armv7-M ARM DDI 0403E A7.7.225, Armv8-M ARM DDI 0553 "VCVT (between floating-point and integer)");
+  // GCC 14 and clang 23 call __aeabi_l2f, __aeabi_d2lz… on M4, M7 (FPv5-D16) and M55 alike
+  const SOFT_CVT64 = /^__aeabi_(u?l2[fd]|[fd]2u?lz)$|^__float(un)?di[sd]f$|^__fix(uns)?[sd]fdi$/;
   /** Typical operands of a soft-float helper, from r0 (1.5 and 2.5, an integer 1000 for conversions), or null. */
   function softTypical(f) {
     const names = [f.base || f.name, f.name].concat(f.aliases || []);
@@ -3796,16 +3831,26 @@
   }
 
   // ================================================================ reguły sugestii
-  function hasFPU(elf, core) {
-    return (elf.attrs && elf.attrs.fp > 0) || !!(core && core.hasFPU);
+  /** How the build uses the FPU: from the ELF's build attributes (Tag_FP_arch, Tag_ABI_HardFP_use 1 = single
+   *  precision only), else from the timing model. fpu: float on the FPU; dp: double on the FPU; soft: the ELF has
+   *  no FP instructions (-mfloat-abi=soft) although the core model has an FPU. */
+  function fpUse(elf, core) {
+    const at = elf.attrs || {};
+    if (at.arch) {
+      const fpu = at.fp > 0;
+      return { fpu, dp: fpu && at.fpUse !== 1, soft: !fpu && !!(core && core.hasFPU) };
+    }
+    return { fpu: !!(core && core.hasFPU), dp: !!(core && core.hasDP), soft: false };
   }
   function arch(elf) {
     return (elf.attrs && elf.attrs.arch) || '';
   }
+  /** DSP instructions (SMLAD, QADD16…): part of Armv7E-M; in Armv8-M Mainline and Armv8.1-M an option that the build
+   *  records in Tag_DSP_extension (GCC and clang leave it out for -mcpu=cortex-m33+nodsp). */
   function dspCore(elf, core) {
-    const a = arch(elf);
-    if (a) return /7E-M|8-M\.main|8\.1-M/.test(a);
-    return !!(core && core.arch && core.arch !== 'v6m' && core.id !== 'm3');
+    const at = elf.attrs || {};
+    if (at.arch) return at.arch === 'v7E-M' || (/^v8(\.1)?-M\.main$/.test(at.arch) && at.dsp === 1);
+    return !!(core && core.hasDSP);
   }
   const KB = (b) => (b >= 1024 ? (b / 1024).toFixed(b >= 10240 ? 0 : 1).replace('.', ',') + ' KiB' : b + ' B');
 
@@ -3826,7 +3871,8 @@
     };
     const loopCost = (L) => (A.dynamic ? L.incl : L.est);
     const share = (L) => (A.dynamic && total ? L.incl / total : 0);
-    const fpu = hasFPU(elf, A.core);
+    const F = fpUse(elf, A.core);
+    const fpu = F.fpu || F.soft; // the core has an FPU (maybe unused by this build)
     // code without optimisation: -O0 recorded by GCC; clang records no options, so DWARF decides (every variable
     // lives in memory for the whole function, no location lists), and without DWARF the share of stack accesses
     for (const f of A.fns) {
@@ -3841,7 +3887,7 @@
     const plural = (n, one, few, many) =>
       n === 1 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? few : many;
     /** Values kept on the stack instead of registers in one loop (its own instructions, without nested loops). */
-    const stackRule = (L, f, calls, loopTxt, pct, at, asmRow, insCyc, v6m) => {
+    const stackRule = (L, f, calls, loopTxt, pct, at, asmRow, insCyc, v6base) => {
       // the soft-float/division rules are about loops that call those helpers; spills there are a side effect
       if (calls.some((c) => SOFT_D.test(c.name) || SOFT_F.test(c.name) || SOFT_DIV.test(c.name))) return null;
       const nested = new Set();
@@ -3907,7 +3953,7 @@
       const callNames = uniq(calls.map((c) => c.name).filter(Boolean)).slice(0, 3);
       const cause = calls.length
         ? `Pętla wywołuje ${callNames.length ? `<code>${esc(callNames.join(', '))}</code>` : 'inne funkcje'}: wywołanie niszczy rejestry r0–r3, r12 i lr, więc wartości potrzebne po powrocie kompilator trzyma w r4–r11, a gdy tych brakuje, na stosie. Pomaga wstawienie funkcji (<code>static inline</code>, <code>-flto</code>) albo mniej wartości potrzebnych po wywołaniu.`
-        : `Kompilator robi tak, gdy w pętli jest jednocześnie potrzebnych więcej wartości, niż ma wolnych rejestrów${v6m ? ' (na Cortex-M0/M0+ większość instrukcji widzi tylko r0–r7)' : ''}. Pomaga mniej jednocześnie żywych wartości: jeden indeks zamiast kilku wskaźników i liczników, krótsze ciało pętli (podział na dwie pętle) albo mniejsze rozwinięcie (mniej akumulatorów, <code>#pragma GCC unroll 2</code>).`;
+        : `Kompilator robi tak, gdy w pętli jest jednocześnie potrzebnych więcej wartości, niż ma wolnych rejestrów${v6base ? ' (na Cortex-M0/M0+ i M23 większość instrukcji widzi tylko r0–r7)' : ''}. Pomaga mniej jednocześnie żywych wartości: jeden indeks zamiast kilku wskaźników i liczników, krótsze ciało pętli (podział na dwie pętle) albo mniejsze rozwinięcie (mniej akumulatorów, <code>#pragma GCC unroll 2</code>).`;
       const OTHER = {
         arg: 'przekazywanie argumentów na stosie',
         array: 'lokalna tablica albo struktura',
@@ -4005,7 +4051,11 @@
       tagFrom = out.length;
     };
     const v6m = arch(elf) === 'v6-M' || arch(elf) === 'v6S-M' || (!arch(elf) && A.core && A.core.arch === 'v6m');
-    const dpFpu = (elf.attrs && elf.attrs.fp >= 7 && elf.attrs.fpUse !== 1) || !!(A.core && A.core.hasDP);
+    // Armv8-M Baseline (Cortex-M23) has hardware division, but like Armv6-M no IT, SSAT/USAT, LDRD and mostly
+    // r0-r7 (DDI 0553: these instructions belong to the Main Extension)
+    const v6base = v6m || arch(elf) === 'v8-M.base';
+    const dpFpu = F.dp;
+    const m7like = (A.core && A.core.id === 'm7') || /M(7|85)$/.test(detectCore(elf).name);
     for (const L of A.loops) {
       const f = L.fn;
       tag();
@@ -4025,14 +4075,18 @@
       const soft = (re) => calls.filter((c) => re.test(c.name));
       const callRows = (cs) => cs.map((c) => asmRow(c.i, c.name ? '→ ' + c.name : ''));
       const sdLib = calls.filter((c) => DOUBLE_LIBM.test(c.name));
-      const sd = soft(SOFT_D).concat(dpFpu ? [] : sdLib);
+      // with an FPU in use, int64 <-> float/double conversions get their own rule (they are calls on every core)
+      const cv = F.fpu ? soft(SOFT_CVT64) : [];
+      const sd = soft(SOFT_D)
+        .filter((c) => !cv.includes(c))
+        .concat(dpFpu ? [] : sdLib);
       if (sd.length)
         out.push({
           rule: 'loop-soft-double',
           kind: 'cykle',
           impact: impactOf(sh, 'duży'),
           title: 'Arytmetyka double liczona programowo w pętli',
-          why: `${loopTxt}${pct} wywołuje <code>${esc(uniq(sd.map((c) => c.name)).join(', '))}</code>. ${fpu ? 'FPU tego rdzenia liczy tylko float, więc' : 'Rdzeń nie ma FPU, więc'} każda operacja na double to wywołanie funkcji (kilkadziesiąt cykli). Dopisz <code>f</code> do stałych (<code>0.5f</code>), użyj <code>sqrtf</code>/<code>sinf</code> zamiast <code>sqrt</code>/<code>sin</code> i zmiennych <code>float</code>.`,
+          why: `${loopTxt}${pct} wywołuje <code>${esc(uniq(sd.map((c) => c.name)).join(', '))}</code>. ${F.fpu ? 'FPU w tym buildzie liczy tylko float, więc' : F.soft ? 'Build nie używa FPU (<code>-mfloat-abi=soft</code>), więc' : 'Rdzeń nie ma FPU, więc'} każda operacja na double to wywołanie funkcji (kilkadziesiąt cykli). Dopisz <code>f</code> do stałych (<code>0.5f</code>), użyj <code>sqrtf</code>/<code>sinf</code> zamiast <code>sqrt</code>/<code>sin</code> i zmiennych <code>float</code>.`,
           ...at,
           asm: callRows(sd),
           cost: loopCost(L),
@@ -4048,7 +4102,18 @@
           asm: callRows(sdLib),
           cost: loopCost(L),
         });
-      const sf = soft(SOFT_F);
+      const sf = soft(SOFT_F).filter((c) => !cv.includes(c));
+      if (cv.length)
+        out.push({
+          rule: 'loop-cvt64',
+          kind: 'cykle',
+          impact: impactOf(sh, 'średni'),
+          title: 'Konwersja long long ↔ float/double w pętli',
+          why: `${loopTxt}${pct} wywołuje <code>${esc(uniq(cv.map((c) => c.name)).join(', '))}</code>. FPU zamienia na float i double tylko liczby 32-bitowe (<code>VCVT</code>), więc konwersja z <code>int64_t</code>/<code>uint64_t</code> albo do nich to wywołanie funkcji, także na rdzeniu z FPU. Jeśli zakres wartości na to pozwala, konwertuj liczbę 32-bitową (<code>int32_t</code>).`,
+          ...at,
+          asm: callRows(cv),
+          cost: loopCost(L),
+        });
       if (sf.length)
         out.push({
           rule: 'loop-soft-float',
@@ -4070,7 +4135,7 @@
           what.push(
             `<code>VDIV</code> (${A.core && A.core.hasFPU ? `${A.core.fpDivOcc ?? 14} cykli na ${esc(A.core.short)}` : '14 cykli na M4'}, blokuje FPU)`,
           );
-        if (idiv) what.push('<code>SDIV/UDIV</code> (2–12 cykli, zależnie od wartości)');
+        if (idiv) what.push('<code>SDIV/UDIV</code> (czas zależy od wartości, na M3/M4 2–12 cykli)');
         out.push({
           rule: 'loop-div',
           kind: 'cykle',
@@ -4103,7 +4168,7 @@
       if (f.o0like) continue;
       // with a profile, a loop under 1% of the run is not worth register or pipeline tuning
       if (A.dynamic && sh < 0.01) continue;
-      const st = stackRule(L, f, calls, loopTxt, pct, at, asmRow, insCyc, v6m);
+      const st = stackRule(L, f, calls, loopTxt, pct, at, asmRow, insCyc, v6base);
       if (st) out.push(st);
       if (!L.inner || !L.perIter) continue;
       // stall shares: from the emulator run when the loop ran, else from 4 simulated iterations
@@ -4136,7 +4201,7 @@
           kind: 'cykle',
           impact: impactOf(sh * ldS, 'średni'),
           title: 'Pętla czeka na dane z pamięci',
-          why: `${loopTxt}${pct}: ${Math.round(100 * ldS)}% czasu iteracji to przestoje „dane z pamięci” i „adres z poprzedniej instrukcji” (${iterTxt}). Ładuj dane wcześniej (rozwinięcie pętli ×2–4, kilka loadów obok siebie), używaj postinkrementacji wskaźnika (<code>*p++</code>)${v6m ? ' albo <code>LDM</code>' : ' albo <code>LDRD</code>/<code>LDM</code>'}.`,
+          why: `${loopTxt}${pct}: ${Math.round(100 * ldS)}% czasu iteracji to przestoje „dane z pamięci” i „adres z poprzedniej instrukcji” (${iterTxt}). Ładuj dane wcześniej (rozwinięcie pętli ×2–4, kilka loadów obok siebie), używaj postinkrementacji wskaźnika (<code>*p++</code>)${v6base ? ' albo <code>LDM</code>' : ' albo <code>LDRD</code>/<code>LDM</code>'}.`,
           ...at,
           cost: loopCost(L),
         });
@@ -4185,13 +4250,13 @@
           cost: loopCost(L),
         });
       const ifs = L.ifBranches || [];
-      if (ifs.length && L.ins.length <= 40 && !/M(7|85)$/.test(detectCore(elf).name))
+      if (ifs.length && L.ins.length <= 40 && !m7like)
         out.push({
           rule: 'loop-branchy',
           kind: 'cykle',
           impact: impactOf(sh * (brS || 0), 'mały'),
           title: 'Rozgałęzienie wewnątrz pętli',
-          why: `${loopTxt}${pct} zawiera warunek (<code>if</code>) sprawdzany w każdej iteracji. Każdy wykonany skok opróżnia potok. ${v6m ? 'Cortex-M0/M0+ nie ma instrukcji warunkowych (<code>IT</code>) ani nasycania, więc pomaga raczej wyciągnięcie warunku przed pętlę (dwie osobne pętle) albo arytmetyka bez warunku (maski, <code>min</code>/<code>max</code> z przesunięć).' : 'Spróbuj wersji bez skoków: wyrażenie warunkowe, które kompilator zamieni na <code>IT</code>, <code>MIN</code>/<code>MAX</code>, nasycanie <code>__SSAT</code>/<code>__USAT</code>, albo wyciągnij warunek przed pętlę.'}`,
+          why: `${loopTxt}${pct} zawiera warunek (<code>if</code>) sprawdzany w każdej iteracji. Każdy wykonany skok opróżnia potok. ${v6base ? 'Armv6-M (Cortex-M0/M0+) i Armv8-M Baseline (M23) nie mają instrukcji warunkowych (<code>IT</code>) ani nasycania, więc pomaga raczej wyciągnięcie warunku przed pętlę (dwie osobne pętle) albo arytmetyka bez warunku (maski, <code>min</code>/<code>max</code> z przesunięć).' : 'Spróbuj wersji bez skoków: wyrażenie warunkowe, które kompilator zamieni na <code>IT</code>, <code>MIN</code>/<code>MAX</code>, nasycanie <code>__SSAT</code>/<code>__USAT</code>, albo wyciągnij warunek przed pętlę.'}`,
           ...at,
           asm: ifs.map((i) => asmRow(i, '')),
           cost: loopCost(L),
@@ -4243,7 +4308,7 @@
     // ---- gorące funkcje biblioteczne (tylko z profilem). Liczą się funkcje wywoływane wprost z Twojego kodu, razem
     //      z funkcjami, które same wywołują (np. __aeabi_fmul → __aeabi_lmul, sinf → __kernel_sinf): pomocnicza funkcja
     //      biblioteki to nie miejsce, które możesz zmienić, a kod harnessu (start, testy) nie jest Twój.
-    const loopFp = out.some((s) => s.rule === 'loop-soft-double' || s.rule === 'loop-soft-float');
+    const loopFp = out.some((s) => /^loop-(soft-double|soft-float|cvt64)$/.test(s.rule));
     if (A.dynamic && total) {
       const lib = (f) => !userish(f) && f.cat !== 'harness';
       const entries = new Map(); // library function called from user code → its share of the time of each helper
@@ -4318,12 +4383,15 @@
         const sharePct = pctS(incl / total) + (withKids ? ' (z funkcjami, które wywołuje)' : '');
         if (SOFT_D.test(f.name) || SOFT_F.test(f.name) || f.aliases.some((a) => SOFT_D.test(a) || SOFT_F.test(a))) {
           if (loopFp) continue; // the loop that calls it is already reported
+          const cvt64 = F.fpu && [f.name, ...f.aliases].some((n) => SOFT_CVT64.test(n));
           out.push({
             rule: 'hot-soft-fp',
             kind: 'cykle',
             impact: impactOf(incl / total, 'duży'),
             title: `${pctS(incl / total)} czasu w programowej arytmetyce: ${f.name}`,
-            why: `Funkcja <code>${esc(f.name)}</code> liczy zmiennoprzecinkowo bez FPU: ${sharePct} cykli przebiegu. Szukaj stałych bez <code>f</code>, <code>double</code> i funkcji <code>sqrt</code>/<code>sin</code> zamiast <code>sqrtf</code>/<code>sinf</code>${fpu ? '' : ', albo przejdź na q15/q31'}.`,
+            why: cvt64
+              ? `Funkcja <code>${esc(f.name)}</code> zamienia liczbę 64-bitową na float/double albo odwrotnie: ${sharePct} cykli przebiegu. FPU (<code>VCVT</code>) zamienia tylko liczby 32-bitowe; jeśli zakres wartości na to pozwala, konwertuj <code>int32_t</code>.`
+              : `Funkcja <code>${esc(f.name)}</code> liczy zmiennoprzecinkowo bez FPU: ${sharePct} cykli przebiegu. Szukaj stałych bez <code>f</code>, <code>double</code> i funkcji <code>sqrt</code>/<code>sin</code> zamiast <code>sqrtf</code>/<code>sinf</code>${fpu ? '' : ', albo przejdź na q15/q31'}.`,
             ...atCalls(f),
             cost: incl,
           });
@@ -4380,7 +4448,13 @@
         line: pf[0].line,
         cost: pfSize,
       });
-    const sd = A.fns.filter((f) => f.cat === 'lib' && (SOFT_D.test(f.name) || f.aliases.some((a) => SOFT_D.test(a))));
+    // with double on the FPU only the int64 conversions remain as calls: they are not "a double library"
+    const sd = A.fns.filter(
+      (f) =>
+        f.cat === 'lib' &&
+        [f.name, ...f.aliases].some((a) => SOFT_D.test(a)) &&
+        !(dpFpu && [f.name, ...f.aliases].some((a) => SOFT_CVT64.test(a))),
+    );
     const sdSize = sd.reduce((a, f) => a + f.size, 0);
     const sdCallers = A.fns.filter((f) => !sd.includes(f) && f.calls.some((c) => sd.some((d) => d.addr === c.target)));
     const users = sdCallers.filter(userish),
@@ -4555,6 +4629,8 @@
     'v8-M.main': ['m33', 'Armv8-M Mainline (M33, M35P)'],
     'v8.1-M.main': ['m55', 'Armv8.1-M Mainline (M52, M55, M85)'],
   };
+  /** Timing models that fit an architecture recorded without a core name. */
+  const ARCH_CORES = { 'v6-M': ['m0', 'm0p'], 'v6S-M': ['m0', 'm0p'], 'v7E-M': ['m4', 'm7'] };
   const ARCH_LABEL = {
     'v6-M': 'Armv6-M',
     'v6S-M': 'Armv6S-M',
@@ -4603,12 +4679,29 @@
       res.exact = false;
       res.why =
         'to nie jest Cortex-M (profil ' + at.profile + '): ani model cykli, ani emulator nie obsługują tego rdzenia';
+    } else if (at.arch === 'v7E-M' && at.fp >= 7) {
+      // GCC 14 records only the architecture ("7E-M"); FPv5 (Tag_FP_arch 7/8) on Armv7E-M is the Cortex-M7 FPU,
+      // the Cortex-M4 FPU is FPv4-SP (Cortex-M4 TRM 100166, ch. 7; Cortex-M7 TRM DDI 0489, FPU chapter)
+      res.name = 'Cortex-M7';
+      res.model = 'm7';
+      res.exact = true;
+      res.why = 'ELF podaje architekturę Armv7E-M i FPU FPv5: taki zestaw ma Cortex-M7';
     } else if (ARCH_FALLBACK[at.arch]) {
       const [m, which] = ARCH_FALLBACK[at.arch];
+      // the core chosen in the settings, when the architecture fits it (M4 or M7 for Armv7E-M without FPv5…)
+      const fits =
+        fallback &&
+        fallback !== m &&
+        (ARCH_CORES[at.arch] || []).includes(fallback) &&
+        !(fallback === 'm7' && at.fp > 0 && at.fp < 7);
       res.name = raw && !/^\d/.test(raw) ? raw : which;
-      res.model = m;
+      res.model = fits ? fallback : m;
       res.exact = false;
-      res.why = 'ELF podaje tylko architekturę ' + which + ', bez nazwy rdzenia';
+      res.why =
+        'ELF podaje tylko architekturę ' +
+        which +
+        ', bez nazwy rdzenia' +
+        (fits ? '; liczę na rdzeniu z ustawień' : '');
     } else {
       res.model = fallback || 'm4';
       res.why = 'ELF nie zapisał rdzenia (brak sekcji .ARM.attributes)';
@@ -4667,5 +4760,6 @@
     normPath,
     baseFile,
     overrideKey,
+    SOFT: { D: SOFT_D, F: SOFT_F, DIV: SOFT_DIV, CVT64: SOFT_CVT64 },
   };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

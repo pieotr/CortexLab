@@ -306,9 +306,9 @@
     loadSegments(elf, mem, !!opts.initData || !!opts.call);
     const cpu = new T.CPU(mem);
     const timer = new TM.Timer(opts.core);
-    cpu.strict = timer.p.arch === 'v6m';
     if (!timer.p.mve) cpu.noMve();
     cpu.isa = T.isaOf(timer.p); // encodings the core does not implement are UNDEFINED
+    cpu.resetCcr(); // Armv6-M: every unaligned LDR/STR(H) faults (CCR.UNALIGN_TRP reads as one)
     const vtBase = vectorBase(elf);
     const hmap = NV ? NV.handlerMap(elf, mem, vtBase || 0, 16 + 128) : { byName: {}, names: {} };
     const irqOpts = opts.irq || {};
@@ -545,6 +545,10 @@
           return sys.demcr;
         case 0xe000ed88:
           return sys.cpacr;
+        case 0xe000ed14:
+          return cpu.ccr;
+        case 0xe000ef3c:
+          return cpu.isa.fp ? cpu.fpdscr : 0;
         case 0xe000ed00:
           return CPUID[timer.p.id] || 0x410fc241;
         default:
@@ -562,6 +566,12 @@
           break;
         case 0xe000ed88:
           sys.cpacr = v;
+          break;
+        case 0xe000ed14:
+          cpu.writeCcr(v);
+          break;
+        case 0xe000ef3c:
+          if (cpu.isa.fp) cpu.writeFpdscr(v);
           break;
         default:
           break;

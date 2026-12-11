@@ -77,16 +77,36 @@ test('Cortex-M4/M33 FPU transfers (TRM M4 tab. 7-1, GCC f_mrc/f_mcr)', { skip },
 test('Cortex-M3 multiplier (TRM)', { skip }, () => {
   assert.equal(straight('mla r0,r1,r2,r0', 'm3'), 2, 'MLA 2 cycles');
   assert.equal(straight('mul r0,r1,r2', 'm3'), 1, 'MUL 1 cycle');
-  // TRM M3 tab. 3-1: UMULL/SMULL 3-5, UMLAL/SMLAL 4-7, early termination on the size of the source values
-  // (model: operands within +-2^16 take the minimum). The operands are those of the multiply itself.
+  // TRM M3 tab. 3-1: UMULL/SMULL 3-5, UMLAL/SMLAL 4-7, early termination on the size of the source values;
+  // r2p0 (DDI0337G) tab. 18-1 note c: "ABS(inputs) < 64K terminates early", "For MLAL, the signed version is one
+  // cycle longer than the unsigned" (model: minimum when both operands are small). The operands are those of the
+  // multiply itself.
   const small = { mulA: 100, mulB: 7 },
     big = { mulA: 1 << 20, mulB: 1 << 20 };
   assert.equal(run('umull r0,r1,r2,r3', 'm3', small), 3, 'UMULL small operands: 3');
   assert.equal(run('umull r0,r1,r2,r3', 'm3', big), 5, 'UMULL large operands: 5');
   assert.equal(run('smull r0,r1,r2,r3', 'm3', { mulA: -5, mulB: 7 }), 3, 'SMULL small negative operand: 3');
-  assert.equal(run('smlal r0,r1,r2,r3', 'm3', small), 4, 'SMLAL small operands: 4');
+  assert.equal(run('smull r0,r1,r2,r3', 'm3', { mulA: -65535, mulB: 7 }), 3, 'SMULL |a| < 64K: 3');
+  assert.equal(run('smull r0,r1,r2,r3', 'm3', { mulA: -65536, mulB: 7 }), 5, 'SMULL |a| = 64K: 5');
+  assert.equal(run('umlal r0,r1,r2,r3', 'm3', small), 4, 'UMLAL small operands: 4');
+  assert.equal(run('umlal r0,r1,r2,r3', 'm3', big), 6, 'UMLAL large operands: 6');
+  assert.equal(run('smlal r0,r1,r2,r3', 'm3', small), 5, 'SMLAL small operands: 5 (signed +1)');
   assert.equal(run('smlal r0,r1,r2,r3', 'm3', { mulA: -(1 << 20), mulB: 7 }), 7, 'SMLAL large operands: 7');
   assert.equal(run('umull r0,r1,r2,r3', 'm4', big), 1, 'M4: UMULL always 1');
+  assert.equal(run('smlal r0,r1,r2,r3', 'm4', big), 1, 'M4: SMLAL always 1');
+  assert.equal(run('umlal r0,r1,r2,r3', 'm4', small), 1, 'M4: UMLAL always 1');
+});
+
+test('M3/M4 divide: 2 to 12 cycles, minimum for a divisor of zero or larger than the dividend (TRM)', { skip }, () => {
+  // TRM M3 r2p0 (DDI0337G) tab. 18-1 note e: "Minimum time is for cases of divisor larger than dividend and divisor of
+  // zero"; between the extremes the model takes 2 + ceil(b/4), b = difference of the operand lengths in bits
+  for (const id of ['m3', 'm4']) {
+    assert.equal(run('udiv r0,r1,r2', id, { divA: 0xffffffff, divB: 0 }), 2, `${id}: UDIV by zero`);
+    assert.equal(run('sdiv r0,r1,r2', id, { divA: -(2 ** 31), divB: 0 }), 2, `${id}: SDIV by zero`);
+    assert.equal(run('udiv r0,r1,r2', id, { divA: 7, divB: 1000 }), 2, `${id}: divisor larger`);
+    assert.equal(run('udiv r0,r1,r2', id, { divA: 0xffffffff, divB: 1 }), 10, `${id}: 2 + ceil(31/4)`);
+    assert.equal(run('udiv r0,r1,r2', id, { divA: 1000, divB: 7 }), 4, `${id}: calib udiv_small`);
+  }
 });
 
 test('Cortex-M3 long multiply ignores the operands of the last division (regression)', { skip }, () => {
@@ -252,6 +272,17 @@ test('interrupt entry latency (ARM)', () => {
     [16, 15, 12, 12, 12, 12, 12],
   );
   assert.equal(C.m3.irqTail, 6, 'TRM: tail-chaining 6');
+  assert.equal(C.m4.irqTail, 6, 'TRM: tail-chaining 6');
+  // TRM M3 (100165) 3.9.2: "Returns from interrupts similarly take twelve cycles"; TRM M4 (100166) 3.9.2: "ten
+  // cycles", 27 with an FP context in the frame; entry 29 with an FP context and lazy stacking disabled
+  assert.equal(C.m3.irqExit, 12);
+  assert.equal(C.m4.irqExit, 10);
+  assert.equal(C.m4.irqEntry + C.m4.irqLazyFp, 29);
+  assert.equal(C.m4.irqExit + C.m4.irqLazyFp, 27);
+  // TRM M0+ (DDI0484C) 3.6.1: worst case latency 15 cycles
+  assert.equal(CL.Timing.provenance('m0p', 'irqEntry').key, 'trm');
+  assert.equal(CL.Timing.provenance('m4', 'irqLazyFp').key, 'trm');
+  assert.equal(CL.Timing.provenance('m0p', 'irqExit').key, 'model', 'no Arm figure for the M0/M0+ return');
 });
 
 test('every editable parameter has a provenance label', () => {
@@ -493,4 +524,197 @@ test('M3/M4 cycle notes in the ISA reference agree with the model (P, VFMA)', ()
   }
   assert.match(cy('VFMA').m4, /^3 .*akumulator 3, wynik jako mnożna 4/);
   assert.match(cy('VMLA').m4, /^3 /);
+});
+
+// ---- Cortex-M7 / M33 / M55 audit (Arm TRMs, SOG, measurements) ------------------------------------------------
+//   TRM-M7  = Cortex-M7 TRM r1p2 (DDI 0489F): 3.2.? tab. 3-3 ACTLR (DISDI), 5.9 L1 caches
+//   TRM-M55 = Cortex-M55 TRM r1p1 (101051_0101_03) 10.9; SOG = Cortex-M55 SOG (102692_0101_03)
+//   MEAS    = quinapalus.com/cm7cycles.html (STM32H730); MEAS-L7 = modm delay_ns loop, "CM7 tested on F767 / H743
+//             in ITCM": 4 cycles per loop (src/modm/platform/core/stm32/module.lb, cortex/delay_ns.cpp.in)
+
+test('Cortex-M7: every quinapalus.com measurement is reproduced (MEAS)', { skip }, () => {
+  // [sequence, cycles]: (14 copies − 4 copies) / 10, as measured; all 90 rows of the page
+  const rows = [
+    ['eor r0,r1,r2 ; eor r3,r4,r5', 1],
+    ['adc r0,r1,r2 ; adc r3,r4,r5', 1],
+    ['eor r0,r1,r2 ; eor r1,r2,r0', 2],
+    ['adc r0,r1,r2 ; adc r1,r2,r0', 2],
+    ['adcs r0,r1,r2 ; adcs r3,r4,r5', 2],
+    ['eor r0,r1,r2 ; eor r3,r4,r5,ror#7', 1],
+    ['adc r0,r1,r2 ; adc r3,r4,r5,ror#7', 1],
+    ['adc r0,r1,r2,ror#7 ; adc r3,r4,r5', 1],
+    ['eor r0,r1,r2,ror#3 ; eor r3,r4,r5,ror#7', 2],
+    ['adc r0,r1,r2,ror#3 ; adc r3,r4,r5,ror#7', 2],
+    ['adc r0,r1,#2 ; adc r3,r4,r5,ror#7', 1],
+    ['adc r0,r1,#0x124 ; adc r3,r4,r5,ror#7', 2],
+    ['adc r0,r1,#0x124 ; adc r3,r4,#2', 1],
+    ['adc r0,r1,#0x124 ; adc r3,r4,#0x238', 2],
+    ['eor r0,r1,r2,ror#3 ; eor r1,r2,r0,ror#7', 3],
+    ['eor r0,r1,r2,ror#3 ; eor r2,r1,r0,ror#7', 4],
+    ['mul r0,r1,r2 ; eor r3,r4,r5', 1],
+    ['mul r0,r1,r2 ; adc r3,r4,r5', 1],
+    ['mul r0,r1,r2 ; adc r3,r4,r5,ror#7', 1],
+    ['mul r0,r1,r2 ; mul r3,r4,r5', 2],
+    ['mul r0,r1,r2 ; adc r3,r4,r0', 2],
+    ['mul r0,r1,r2 ; adc r1,r4,r0', 3],
+    ['mla r0,r1,r2,r3 ; eor r4,r5,r6', 1],
+    ['mla r0,r1,r2,r3 ; adc r4,r5,r6', 1],
+    ['mla r0,r1,r2,r3 ; adc r4,r5,r6,ror#7', 1],
+    ['mla r0,r1,r2,r0', 1],
+    ['mla r0,r1,r0,r2', 2],
+    ['mla r0,r1,r2,r3 ; adc r1,r4,r0', 3],
+    ['umull r0,r1,r2,r3', 1],
+    ['umull r0,r1,r2,r3 ; adc r4,r5,r6', 1],
+    ['umull r0,r1,r0,r2', 2],
+    ['umlal r0,r1,r2,r3', 1],
+    ['umlal r0,r1,r2,r3 ; umlal r2,r3,r0,r1', 4],
+    ['umlal r0,r1,r2,r3 ; adc r4,r5,r6', 1],
+    ['ldr r1,[r0]', 1],
+    ['ldr r2,[r0] ; ldr r3,[r1]', 2],
+    ['ldr r1,[r0] ; adc r2,#1', 1],
+    ['ldr r1,[r0] ; mul r2,r3,r4', 1],
+    ['ldr r1,[r0] ; mla r2,r3,r4,r2', 1],
+    ['ldr r1,[r0,#4]! ; mla r2,r3,r4,r2', 1],
+    ['ldr r1,[r0] ; mla r2,r1,r3,r2', 2],
+    ['ldr r1,[r0] ; add r0,r1', 3],
+    ['ldr r1,[r0,r2] ; add r0,r1', 3],
+    ['ldm r0,{r1-r2}', 1],
+    ['ldm r0,{r1-r3}', 2],
+    ['ldm r0,{r1-r4}', 2],
+    ['ldm r0,{r1-r5}', 3],
+    ['ldm r0,{r1-r6}', 3],
+    ['ldm r0,{r1-r7}', 4],
+    ['ldm r0,{r1-r8}', 4],
+    ['ldm r0,{r1-r2} ; adc r3,#1', 2],
+    ['ldm r0,{r1-r2} ; mul r3,r4,r5', 2],
+    ['vadd.f32 s0,s1,s2', 1],
+    ['vadd.f32 s0,s1,s0', 3],
+    ['vadd.f32 s0,s1,s2 ; vadd.f32 s3,s4,s5', 2],
+    ['vadd.f32 s0,s1,s2 ; vmul.f32 s3,s4,s5', 2],
+    ['vadd.f32 s0,s1,s2 ; ldr r1,[r0]', 1],
+    ['vadd.f32 s0,s1,s2 ; ldm r0,{r1-r2}', 2],
+    ['vadd.f32 s0,s1,s2 ; vldr s3,[r0]', 1],
+    ['vadd.f32 s0,s1,s2 ; vldr s0,[r0]', 2],
+    ['vmul.f32 s0,s1,s2', 1],
+    ['vmul.f32 s0,s1,s0', 3],
+    ['vdiv.f32 s0,s1,s2', 16],
+    ['vdiv.f32 s0,s1,s0', 18],
+    ['vdiv.f32 s0,s0,s1', 18],
+    ['vsqrt.f32 s0,s1', 14],
+    ['vsqrt.f32 s0,s0', 16],
+    ['vmla.f32 s0,s1,s2', 3],
+    ['vmla.f32 s0,s1,s0', 6],
+    ['vfma.f32 s0,s1,s2', 3],
+    ['vfma.f32 s0,s1,s0', 5],
+    ['vadd.f64 d0,d1,d2', 2],
+    ['vadd.f64 d0,d1,d0', 4],
+    ['vadd.f64 d0,d1,d2 ; vadd.f64 d3,d4,d5', 4],
+    ['vadd.f64 d0,d1,d2 ; vmul.f64 d3,d4,d5', 7],
+    ['vadd.f64 d0,d1,d2 ; ldr r1,[r0]', 2],
+    ['vadd.f64 d0,d1,d2 ; ldm r0,{r1-r2}', 3],
+    ['vadd.f64 d0,d1,d2 ; vldr d3,[r0]', 3],
+    ['vadd.f64 d0,d1,d2 ; vldr d0,[r0]', 3],
+    ['vmul.f64 d0,d1,d2', 5],
+    ['vmul.f64 d0,d1,d0', 7],
+    ['vdiv.f64 d0,d1,d2', 30],
+    ['vdiv.f64 d0,d1,d0', 32],
+    ['vdiv.f64 d0,d0,d1', 32],
+    ['vsqrt.f64 d0,d1', 28],
+    ['vsqrt.f64 d0,d0', 30],
+    ['vmla.f64 d0,d1,d2', 11],
+    ['vmla.f64 d0,d1,d0', 11],
+    ['vfma.f64 d0,d1,d2', 10],
+    ['vfma.f64 d0,d1,d0', 10],
+  ];
+  for (const [seq, cycles] of rows) {
+    const body = seq.split(';').map((s) => s.trim());
+    const rep = (n) => Array(n).fill(body.join('\n')).join('\n');
+    assert.equal((straight(rep(14), 'm7') - straight(rep(4), 'm7')) / 10, cycles, seq);
+  }
+  // PROVENANCE: the measured double-precision occupancies are labelled as measurements, the FPU latencies taken
+  // from cortex_m7_fpalu (GCC) as GCC; the assumptions stay "model"
+  for (const k of ['dpAddOcc', 'dpMulOcc', 'dpDivOcc', 'dpSqrtOcc', 'dpSqrtLat'])
+    assert.equal(CL.Timing.provenance('m7', k).key, 'meas', k);
+  for (const k of ['fpArithLat', 'fpCvtLat', 'fpCmpLat']) assert.equal(CL.Timing.provenance('m7', k).key, 'gcc', k);
+  for (const k of ['fpMovLat', 'ldAguPenalty', 'bpFirst']) assert.equal(CL.Timing.provenance('m7', k).key, 'model', k);
+});
+
+test('Cortex-M7: modm delay loop and not-taken branches in channel 0 (MEAS-L7, TRM-M7 tab. 3-3)', { skip }, () => {
+  // modm delay_ns on M7: SUBS + 6 NOPs + BPL = 4 cycles per loop (NOPs pair, the predicted BPL pairs as 2nd)
+  assert.equal(loop('1: subs r0, r0, r2\nnop\nnop\nnop\nnop\nnop\nnop\nbpl 1b', 'm7'), 4);
+  // ACTLR.DISDI[16] "Nothing can be dual-issued when this instruction type [direct branch] is in channel 0":
+  // normally a correctly predicted not-taken branch pairs with the next instruction
+  assert.equal(straight('cmp r0,r1\nbne 1f\nadds r2,#1\n1:', 'm7'), 2, 'BNE not taken + ADDS in one cycle');
+  assert.equal(straight('cbz r0,1f\nadds r2,#1\n1:', 'm7'), 1, 'CBZ not taken + ADDS');
+  const [bne, add] = assemble('bne 1f\n1: adds r2,#1', 'v7em');
+  assert.ok(CL.Timing.pairOK(bne, add), 'B<c> in channel 0 pairs (when not taken)');
+  // BL and TBB/TBH always redirect the fetch: they never pair as the first instruction
+  assert.ok(!CL.Timing.pairOK(assemble('bl 1f\n1: adds r2,#1', 'v7em')[0], add), 'BL + ADDS');
+});
+
+test('Cortex-M7/M55 caches: I 2-way, D 4-way, 32-byte lines (TRM-M7 5.9, TRM-M55 10.9)', { skip }, () => {
+  const ld = assemble('ldr r0,[r1]', 'v7em')[0];
+  ld.addr = 0; // code in ITCM (not cached): only data-cache misses are counted
+  const timer = (coreId) =>
+    new CL.Timing.Timer(Object.assign({}, CL.Timing.CORES[coreId], { mem: { model: 'cache' } }));
+  /** Data-cache misses when `addrs` are loaded round-robin 8 times (16 KB D-cache: 128 sets, 4 KB per way). */
+  const misses = (coreId, addrs) => {
+    const t = timer(coreId);
+    for (let i = 0; i < 8; i++) for (const a of addrs) t.account(ld, true, { inIT: false, taken: false, ea: a });
+    return t.memCycles / t.p.mem.miss;
+  };
+  const AXI = 0x24000000;
+  for (const id of ['m7', 'm55']) {
+    assert.equal(CL.Timing.CORES[id].mem.dcWays, 4, `${id} D-cache ways`);
+    assert.equal(CL.Timing.CORES[id].mem.icWays, 2, `${id} I-cache ways`);
+    const same = (n) => Array.from({ length: n }, (_, k) => AXI + k * 4096);
+    assert.equal(misses(id, same(4)), 4, `${id}: 4 lines in one set fit (compulsory misses only)`);
+    assert.equal(misses(id, same(5)), 40, `${id}: 5 lines in one 4-way set thrash (LRU)`);
+    assert.equal(misses(id, [AXI, AXI + 32, AXI + 64, AXI + 96, AXI + 128]), 5, `${id}: 5 lines in different sets`);
+    // 16 KB 2-way I-cache: 256 sets, 8 KB per way
+    const ic = (n) => {
+      const t = timer(id);
+      let m = 0;
+      for (let i = 0; i < 4; i++) for (let k = 0; k < n; k++) m += t.ic.touch(0x08000000 + k * 8192) ? 0 : 1;
+      return m;
+    };
+    assert.equal(ic(2), 2, `${id}: 2 code lines in one I-cache set fit`);
+    assert.equal(ic(3), 12, `${id}: 3 code lines in one 2-way set thrash`);
+  }
+});
+
+test('Cortex-M55: SOG values, 5-stage EPU pipeline, PROVENANCE (SOG tab. 3-1…3-15, 2.2)', { skip }, () => {
+  const T = { taken: true };
+  assert.equal(straight('mov pc, r1', 'm55', T), 4, 'tab. 3-6: MOV PC 4');
+  assert.equal(straight('bx r1', 'm55', T), 3, 'tab. 3-2: BX Rm 3');
+  assert.equal(straight('blx r1', 'm55', T), 3, 'tab. 3-2: BLX 3');
+  // straight() also accounts the skipped NOP (1 cycle)
+  assert.equal(straight('cbz r0, 1f\nnop\n1:', 'm55', T), 3 + 1, 'tab. 3-2: CBZ 3');
+  assert.equal(straight('wls lr, r0, 1f\nnop\n1:', 'm55', T), 3 + 1, 'tab. 3-1 note 3: WLS skipping the loop 3');
+  assert.equal(straight('wls lr, r0, 1f\n1:', 'm55'), 1, 'tab. 3-1: WLS entering the loop 1');
+  assert.equal(steady('clrm {r1,r2,r3,r4}', 'm55'), 2, 'tab. 3-13 note 2: CLRM 2 registers per cycle');
+  assert.equal(steady('stmia r0!, {r1,r2,r3,r4,r5}', 'm55'), 3, 'tab. 3-11: STM floor((5+1)/2)');
+  for (const ins of ['umull r0,r1,r2,r3', 'smlad r0,r1,r2,r3', 'pkhbt r0,r1,r2', 'tt r0,r1', 'ssat16 r0,#8,r1'])
+    assert.equal(straight(`${ins}\nadds.w r3,r0,#1`, 'm55'), 3, `latency 2: ${ins}`);
+  assert.equal(steady('vdiv.f16 s0,s1,s2', 'm55'), 8, 'tab. 3-15: VDIV.F16 1/8');
+  assert.equal(steady('vsqrt.f64 d0,d1', 'm55'), 28, 'tab. 3-15: VSQRT.F64 1/28');
+  assert.equal(straight('vsqrt.f32 s0,s1\nvadd.f32 s3,s0,s0', 'm55'), 17, 'tab. 3-15: VSQRT.F32 latency 16');
+  assert.equal(steady('vmul.f64 d0,d0,d1', 'm55'), 21, 'tab. 3-15: VMUL.F64 21');
+  assert.equal(steady('vmla.f64 d0,d1,d2', 'm55'), 36, 'tab. 3-15: VMLA.F64 36');
+  assert.equal(steady('vcvt.f64.f32 d0,s0', 'm55'), 2, 'tab. 3-15: VCVT between precisions 2');
+  assert.equal(steady('vldmia r0, {s0-s7}', 'm55'), 5, 'tab. 3-15: VLDM 8 words: 4 + 1');
+  // "bez potoku": 4 stages for integer instructions, 5 for FP and MVE (SOG 2.2)
+  const np = (asm) => {
+    const t = new CL.Timing.Timer(CL.Timing.CORES.m55);
+    for (const ins of assemble(asm, 'v81m')) t.account(ins, true, { inIT: false, taken: false, ea: 0x20000000 });
+    return t.nonPipe;
+  };
+  assert.equal(np('adds r0, #1'), 3 + 1, 'integer: 4 stages');
+  assert.equal(np('vadd.f32 s0, s1, s2'), 4 + 1, 'scalar FP: 5 stages');
+  assert.equal(np('vadd.i32 q0, q1, q2'), 4 + 2, 'MVE: 5 stages, 2 ticks');
+  // PROVENANCE: SOG values one by one; inherited parameters the M55 path does not use are not "ARM"
+  for (const k of ['mveLdLat', 'fpXferLat', 'tcmBank', 'gatherFwd', 'cxLat', 'leFirst', 'hpDivOcc'])
+    assert.equal(CL.Timing.provenance('m55', k).key, 'arm', k);
+  for (const k of ['ldPcP', 'popPcP', 'alignP', 'shiftLat', 'fpMacAccLat', 'bpFirst', 'irqEntry', 'hasDP'])
+    assert.equal(CL.Timing.provenance('m55', k).key, 'model', k);
 });

@@ -21,6 +21,8 @@
     14: 'PendSV',
     15: 'SysTick',
   };
+  /** Armv8-M Mainline / Armv8.1-M core (EXC_RETURN format, FAULTMASK on return). */
+  const isV8 = (p) => p.arch === 'v8mm' || p.arch === 'v81m';
 
   class Exc {
     constructor(cpu, timer, opts) {
@@ -51,7 +53,8 @@
       this.stats = new Map();
       this.timeline = [];
       this.tlLimit = this.opts.timelineLimit || 3000;
-      this.over = { entry: 0, exit: 0, tail: 0, lazy: 0, n: 0, tails: 0, preempt: 0 };
+      // late: late-arrival preemptions, popPre: pop pre-emptions (both also counted in n; popPre in tails)
+      this.over = { entry: 0, exit: 0, tail: 0, lazy: 0, n: 0, tails: 0, preempt: 0, late: 0, popPre: 0 };
       this.names = this.opts.names || {};
       for (let i = 0; i < 16; i++) this.enabled[i] = 1;
       this.mask = (0xff << (8 - (this.p.prioBits || 4))) & 0xff;
@@ -173,7 +176,9 @@
       if (this.st.next < n) n = this.st.next;
       this.next = n;
     }
-    fire(t) {
+    /** Pends the source and SysTick events due at time t (before t when `before` is set). */
+    fire(t, before) {
+      if (before) t -= 1e-9;
       for (const s of this.sources) {
         while (s.at <= t && s.left > 0) {
           this.pend(s.num, s.at, true);
@@ -207,16 +212,32 @@
       this.tl(this.now(), this.now(), 0, 'sleep');
       this.poll(cpu);
     }
-    svc(cpu) {
+    svc(cpu, imm) {
+      // SVCall is synchronous: when it cannot preempt at once (group priority not above the execution priority, e.g.
+      // PRIMASK = 1 or inside a handler of the same or higher priority) it escalates to HardFault (Armv7-M B1.5.4)
+      if (this.group(this.prioOf(11)) >= this.execPrio()) {
+        cpu.halted = {
+          kind: 'fault',
+          msg:
+            'HardFault: SVC #' +
+            (imm | 0) +
+            ' nie może wywłaszczyć bieżącego kodu (priorytet SVCall nie wyższy niż priorytet wykonania, np. PRIMASK = 1) – eskalacja do HardFault',
+          pc: cpu.pc,
+        };
+        return;
+      }
       this.pend(11);
     }
     // ---- wejście --------------------------------------------------------------
-    enter(cpu, num, tail) {
+    /**
+     * Exception entry (tail = false: stacking; tail = true: tail-chaining, `delay` = cycles of an abandoned unstacking
+     * before it, see ret()).
+     */
+    enter(cpu, num, tail, delay) {
       const mem = this.mem,
         P = this.p;
-      const s = this.st_(num);
-      const pendT = this.pendAt[num] >= 0 ? this.pendAt[num] : this.now();
-      const fromSrc = this.srcPend[num];
+      let pendT = this.pendAt[num] >= 0 ? this.pendAt[num] : this.now();
+      let fromSrc = this.srcPend[num];
       this.pending[num] = 0;
       this.pendAt[num] = -1;
       this.srcPend[num] = 0;
@@ -262,14 +283,46 @@
         } else cpu.r[13] = sp;
         cpu.control &= ~2;
         const handlerMode = this.active.length > 0;
-        cpu.r[14] = ((fpFrame ? 0xffffffe1 : 0xfffffff1) | (handlerMode ? 0 : 0x8) | (onPsp ? 0x4 : 0)) >>> 0;
+        // Armv8-M without the Security Extension (PushStack, ExceptionTaken): S = 0, DCRS = 1, ES = 0 (0xFFFFFFB8…)
+        cpu.r[14] =
+          (((fpFrame ? 0xffffffe1 : 0xfffffff1) & (isV8(P) ? 0xffffffb0 : ~0)) |
+            (handlerMode ? 0 : 0x8) |
+            (onPsp ? 0x4 : 0)) >>>
+          0;
         frame = { sp, fpFrame, lazy: fpFrame && this.lspen, fpSaved: fpFrame && !this.lspen };
         cpu.fpca = 0;
       } else {
         frame = this.retFrame;
         cpu.r[14] = this.retLR;
+        // ExceptionTaken also clears CONTROL.FPCA when tail-chaining (Armv7-M ARM B1.5.6, B1.5.12 TailChain)
+        cpu.fpca = 0;
       }
       cpu.it = 0;
+      let cost = (tail ? P.irqTail : P.irqEntry) + (delay || 0);
+      if (!tail && frame.fpSaved) cost += P.irqLazyFp;
+      // Late arrival (Armv6-M/Armv7-M ARM B1.5.11-12, TRM M3 r2p0 5.7): an exception of higher group priority than
+      // `num` that arrives before the first instruction of the handler is taken instead, with the same stacking (no
+      // second frame); `num` stays pending and is tail-chained after it. Its handler starts when the stacking is done,
+      // but not earlier than irqTail cycles after it arrived (new vector fetch and pipeline fill, like a tail-chain:
+      // an assumption of the model, Arm gives no number).
+      const t0 = this.now();
+      while (this.next < t0 + cost) {
+        this.fire(t0 + cost, true);
+        const b = this.best();
+        if (!b || this.group(b.prio) >= this.group(this.prioOf(num))) break;
+        this.pending[num] = 1;
+        this.pendAt[num] = pendT;
+        this.srcPend[num] = fromSrc;
+        num = b.num;
+        pendT = this.pendAt[num];
+        fromSrc = this.srcPend[num];
+        this.pending[num] = 0;
+        this.pendAt[num] = -1;
+        this.srcPend[num] = 0;
+        cost = Math.max(cost, pendT - t0 + P.irqTail);
+        this.over.late++;
+      }
+      const s = this.st_(num);
       // wywłaszczenie
       if (!tail && this.active.length) {
         const top = this.active[this.active.length - 1];
@@ -278,10 +331,8 @@
         s.nested++;
         this.over.preempt++;
       }
-      let cost = tail ? P.irqTail : P.irqEntry;
-      if (!tail && frame.fpSaved) cost += P.irqLazyFp;
       const kind = tail ? 'tail' : 'entry';
-      const t0 = this.timer.excEvent(kind, cost, (tail ? 'tail-chain → ' : 'wejście → ') + this.name(num));
+      this.timer.excEvent(kind, cost, (tail ? 'tail-chain → ' : 'wejście → ') + this.name(num));
       if (tail) {
         this.over.tail += cost;
         this.over.tails++;
@@ -290,7 +341,7 @@
         // counted only while every source still firing is periodic without a count limit (the load cannot drop)
         this.chainSrc = fromSrc && this.periodic() ? this.chainSrc + 1 : 0;
       } else {
-        this.over.entry += cost;
+        this.over.entry += cost - (frame.fpSaved ? P.irqLazyFp : 0);
         if (frame.fpSaved) this.over.lazy += P.irqLazyFp;
       }
       this.over.n++;
@@ -306,6 +357,21 @@
         cpu.halted = {
           kind: 'fault',
           msg: 'Brak procedury obsługi dla ' + this.name(num) + ' w tablicy wektorów (VTOR=' + T.hx(this.vtor) + ')',
+          pc: cpu.pc,
+        };
+        return;
+      }
+      if (!(h & 1)) {
+        // ExceptionTaken: EPSR.T = vector bit 0, so an even handler address faults on its first instruction
+        cpu.halted = {
+          kind: 'fault',
+          msg:
+            (cpu.ufName ? cpu.ufName('INVSTATE') : 'UsageFault (INVSTATE)') +
+            ': wektor ' +
+            this.name(num) +
+            ' = ' +
+            T.hx(h) +
+            ' ma bit 0 = 0 (adres procedury obsługi w kodzie Thumb musi mieć bit 0 = 1)',
           pc: cpu.pc,
         };
         return;
@@ -341,20 +407,28 @@
       return true;
     }
     fpUse(cpu) {
-      // pierwsza instrukcja FP w ISR przy leniwym odkładaniu
+      // First FP instruction with CONTROL.FPCA = 0 in a handler. When lazy state preservation is pending
+      // (FPCCR.LSPACT), S0–S15 and FPSCR go to the space reserved in the most recent extended frame, also when that
+      // frame belongs to a handler preempted by this one (AN298 sec. 2 and sec. 3 fig. 5: FPCAR still points to the
+      // space reserved in the first frame, and the higher-priority handler's first FP instruction triggers the save).
       if (!this.active.length) return;
       const top = this.active[this.active.length - 1];
-      if (top.frame && top.frame.lazy && !top.frame.fpSaved) {
-        top.frame.fpSaved = true;
-        const t0 = this.timer.excEvent('lazy', this.p.irqLazyFp, 'lazy stacking FPU (' + this.name(top.num) + ')');
-        this.over.lazy += this.p.irqLazyFp;
-        this.tl(t0, t0 + this.p.irqLazyFp, top.num, 'lazy');
+      for (let i = this.active.length - 1; i >= 0; i--) {
+        const f = this.active[i].frame;
+        if (!f || !f.fpFrame) continue;
+        if (f.lazy && !f.fpSaved) {
+          f.fpSaved = true;
+          const t0 = this.timer.excEvent('lazy', this.p.irqLazyFp, 'lazy stacking FPU (' + this.name(top.num) + ')');
+          this.over.lazy += this.p.irqLazyFp;
+          this.tl(t0, t0 + this.p.irqLazyFp, top.num, 'lazy');
+        }
+        break;
       }
     }
     // ---- powrót z wyjątku --------------------------------------------------------
-    ret(cpu) {
-      // BX/POP/LDR to PC clear bit 0 of the EXC_RETURN value; it is 1 in every Armv7-M EXC_RETURN
-      const excRet = (cpu.pc | 1) >>> 0,
+    ret(cpu, er) {
+      // EXC_RETURN as loaded by BX/POP/LDM/LDR (CPU.step); bit 0 must be 1 on Armv7-M, it is ES on Armv8-M
+      const excRet = (er === undefined ? cpu.pc | 1 : er) >>> 0,
         P = this.p,
         mem = this.mem;
       const top = this.active.pop();
@@ -366,18 +440,27 @@
       // ExceptionReturn: EXC_RETURN<3> = return to Thread mode, <2> = process stack, <4> = 0: extended FP frame
       const toThread = (excRet >>> 3) & 1,
         usePsp = (excRet >>> 2) & 1;
-      if (excRet & 2 || (usePsp && !toThread) || !toThread !== this.active.length > 0) {
+      // Armv7-M ExceptionReturn: EXC_RETURN<3:0> other than 0001, 1001, 1101 is INVPC (bit 1 is 0 on Armv8-M too)
+      const badBits = excRet & 2 || (!(excRet & 1) && !isV8(P)) || (usePsp && !toThread);
+      if (badBits || !toThread !== this.active.length > 0) {
         this.active.push(top);
         cpu.halted = {
           kind: 'fault',
           msg:
-            'UsageFault (INVPC): niepoprawna wartość EXC_RETURN ' +
+            (P.arch === 'v6m' ? 'HardFault' : 'UsageFault (INVPC)') +
+            ': niepoprawna wartość EXC_RETURN ' +
             T.hx(excRet) +
-            (toThread ? ' (powrót do trybu wątku przy aktywnym innym wyjątku)' : ' (powrót do trybu obsługi)'),
+            (badBits
+              ? ''
+              : toThread
+                ? ' (powrót do trybu wątku przy aktywnym innym wyjątku)'
+                : ' (powrót do trybu obsługi)'),
           pc: cpu.pc,
         };
         return;
       }
+      // DeActivate: FAULTMASK is cleared on every return except from NMI (Armv7-M), from priority < 0 (Armv8-M)
+      if (P.arch !== 'v6m' && (isV8(P) ? top.prio >= 0 : top.num !== 2)) cpu.faultmask = 0;
       const end = this.now(),
         s = this.st_(top.num);
       const incl = end - top.start,
@@ -391,18 +474,37 @@
       this.tl(top.start, end, top.num, 'body');
       // tail-chaining: oczekujący wyjątek o priorytecie wyższym niż kontekst, do którego wracamy
       if (this.next <= end) this.fire(end);
-      const b = this.best();
-      if (b && this.group(b.prio) < this.execPrio()) {
+      const fr = top.frame;
+      let cost = P.irqExit;
+      if (fr.fpFrame && fr.fpSaved) cost += P.irqLazyFp;
+      let b = this.best(),
+        delay = 0;
+      if (!(b && this.group(b.prio) < this.execPrio())) {
+        b = null;
+        // Pop pre-emption (TRM M3 r2p0 5.8.1: "If a higher priority exception occurs during the stack pop, the
+        // processor abandons the stack pop, rewinds the stack pointer, and services the exception as a tail-chain
+        // case"; Armv6-M/Armv7-M ARM B1.5.12: the exception "might arrive during the exception return"): tail-chain
+        // irqTail cycles after it arrives (model).
+        if (this.next < end + cost) {
+          this.fire(end + cost, true);
+          const p = this.best();
+          if (p && this.group(p.prio) < this.execPrio()) {
+            b = p;
+            delay = Math.max(0, this.pendAt[p.num] - end);
+            this.over.popPre++;
+          }
+        }
+      }
+      if (b) {
         this.retFrame = top.frame;
         this.retLR = excRet;
         this.retChainStart = top.chainStart;
-        this.enter(cpu, b.num, true);
+        this.enter(cpu, b.num, true, delay);
         return;
       }
       this.chain = 0;
       this.chainSrc = 0;
       // zdjęcie ramki ze stosu wskazanego przez EXC_RETURN (PopStack)
-      const fr = top.frame;
       const fpFrame = !((excRet >>> 4) & 1) && !!P.hasFPU;
       const fsp = (usePsp ? cpu.psp : cpu.r[13]) >>> 0;
       let w;
@@ -446,10 +548,8 @@
       else cpu.r[13] = nsp;
       cpu.pc = (w[6] & ~1) >>> 0;
       cpu.fpca = fpFrame ? 1 : 0;
-      let cost = P.irqExit;
-      if (fr.fpFrame && fr.fpSaved) cost += P.irqLazyFp;
       const t0 = this.timer.excEvent('exit', cost, 'wyjście ← ' + this.name(top.num));
-      this.over.exit += cost;
+      this.over.exit += cost - (fr.fpFrame && fr.fpSaved ? P.irqLazyFp : 0);
       if (fr.fpFrame && fr.fpSaved) this.over.lazy += P.irqLazyFp;
       this.tl(t0, t0 + cost, top.num, 'exit');
       const parent = this.active[this.active.length - 1];

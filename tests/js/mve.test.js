@@ -186,3 +186,62 @@ test('FPSCR.LTPSIZE: VMSR/VMRS, DLS keeps it, LETP resets it to 4, LE needs 4', 
   });
   assert.match(f.halted.msg, /INVSTATE/, 'QEMU raises SIGILL (UsageFault INVSTATE)');
 });
+
+// ---- regression tests against the Arm v8-M ARM (DDI0553B.z) pseudocode and its machine-readable pseudocode release
+
+test('VLD2/VLD4/VST2/VST4 need only element alignment (B7.6 RCWNS, VLD2/VLD4 pseudocode)', { skip }, () => {
+  const fill = (mem) => {
+    for (let i = 0; i < 80; i++) mem.w8(0x20000100 + i, i);
+  };
+  // .8 at an odd address: byte accesses, deinterleaved as VLD20 + VLD21
+  const c = run('vld20.8 {q0, q1}, [r0]\nvld21.8 {q0, q1}, [r0]!', (c, mem) => {
+    c.r[0] = 0x20000101;
+    fill(mem);
+  });
+  assert.equal(c.halted.kind, 'bkpt', c.halted.msg);
+  const even = Array.from({ length: 16 }, (_, i) => 1 + 2 * i),
+    odd = Array.from({ length: 16 }, (_, i) => 2 + 2 * i);
+  const bytes = (n) => Array.from({ length: 16 }, (_, i) => (c.s[4 * n + (i >> 2)] >>> (8 * (i & 3))) & 255);
+  assert.deepEqual(bytes(0), even);
+  assert.deepEqual(bytes(1), odd);
+  assert.equal(c.r[0], 0x20000121, 'write-back adds 32');
+  // .16 at an address that is halfword- but not word-aligned
+  const h = run(
+    'vld40.16 {q0, q1, q2, q3}, [r0]\nvld41.16 {q0, q1, q2, q3}, [r0]\nvld42.16 {q0, q1, q2, q3}, [r0]\nvld43.16 {q0, q1, q2, q3}, [r0]',
+    (c, mem) => {
+      c.r[0] = 0x20000102;
+      fill(mem);
+    },
+  );
+  assert.equal(h.halted.kind, 'bkpt', h.halted.msg);
+  const half = (n, i) => (h.s[4 * n + (i >> 1)] >>> (16 * (i & 1))) & 0xffff;
+  for (let r = 0; r < 4; r++)
+    for (let i = 0; i < 8; i++) {
+      const a = 2 + 2 * (4 * i + r);
+      assert.equal(half(r, i), a | ((a + 1) << 8), `q${r}[${i}]`);
+    }
+  // VST2.8 to an odd address writes the interleaved bytes
+  const s = run('vst20.8 {q0, q1}, [r0]\nvst21.8 {q0, q1}, [r0]', (c) => {
+    c.r[0] = 0x20000201;
+    setQ(c, 0, [0x03020100, 0x07060504, 0x0b0a0908, 0x0f0e0d0c]);
+    setQ(c, 1, [0x13121110, 0x17161514, 0x1b1a1918, 0x1f1e1d1c]);
+  });
+  assert.equal(s.halted.kind, 'bkpt', s.halted.msg);
+  const st = Array.from({ length: 32 }, (_, i) => s.mem.r8(0x20000201 + i));
+  assert.deepEqual(
+    st,
+    Array.from({ length: 32 }, (_, i) => (i & 1 ? 0x10 : 0) + (i >> 1)),
+  );
+  // the element size still has to be aligned
+  const f16 = run('vld20.16 {q0, q1}, [r0]', (c) => (c.r[0] = 0x20000101));
+  assert.match(f16.halted.msg, /niewyrównany/);
+  const f32 = run('vld20.32 {q0, q1}, [r0]', (c) => (c.r[0] = 0x20000102));
+  assert.match(f32.halted.msg, /niewyrównany/);
+});
+
+test('VCTP: bit 0 is fixed to 1 (DDI0553B.z VCTP T1); with bit 0 = 0 the word is UNDEFINED', () => {
+  assert.equal(CL.MVE.lookup(0xf010e800), null);
+  assert.equal(CL.Thumb.d32(0xf010, 0xe800, 0x08000000, false).cls, 'undef');
+  const ok = CL.Thumb.d32(0xf010, 0xe801, 0x08000000, false);
+  assert.equal(CL.Thumb.insText(ok), 'vctp.16 r0');
+});

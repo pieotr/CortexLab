@@ -172,22 +172,17 @@
   // ================================================================ biblioteki wywoływane z Twojego kodu
   const LIBM =
     'a?(sin|cos|tan)h?|atan2|exp(2|m1)?|log(2|10|1p)?|pow|sqrt|cbrt|hypot|fmod|floor|ceil|l?l?round|trunc|fabs|fmin|fmax|fma';
+  // helper names as in the ELF analysis (run-time ABI helpers and their libgcc/compiler-rt names)
   const FAMILIES = [
     {
-      id: 'softd',
-      re: /^__aeabi_(d[a-z]\w*|[iul]2d|ui2d|ul2d|f2d)$|^__(add|sub|mul|div|neg|cmp|eq|ne|lt|le|gt|ge|unord)df[23]$|^__(fix|fixuns)df\w+$|^__float\w*df$|^__extendsfdf2$|^__truncdfsf2$/,
-      label: 'programowa arytmetyka double',
+      // before the float/double families: these are calls also with an FPU (VCVT converts only 32-bit integers)
+      id: 'softcvt',
+      re: EA.SOFT.CVT64,
+      label: 'konwersja long long ↔ float/double, funkcja także z FPU',
     },
-    {
-      id: 'softf',
-      re: /^__aeabi_(f(add|sub|rsub|mul|div|cmp\w*|2\w+)|[iul]2f|ui2f|ul2f)$|^__(add|sub|mul|div|neg|cmp|eq|ne|lt|le|gt|ge|unord)sf[23]$|^__(fix|fixuns)sf\w+$|^__float\w*sf$/,
-      label: 'programowy float, bez FPU',
-    },
-    {
-      id: 'div',
-      re: /^__aeabi_(u?idiv(mod)?|u?ldivmod)$|^__(u?divsi3|u?modsi3|u?divdi3|u?moddi3|udivmoddi4)$/,
-      label: 'programowe dzielenie',
-    },
+    { id: 'softd', re: EA.SOFT.D, label: 'programowa arytmetyka double' },
+    { id: 'softf', re: EA.SOFT.F, label: 'programowy float, bez FPU' },
+    { id: 'div', re: EA.SOFT.DIV, label: 'programowe dzielenie' },
     {
       id: 'mem',
       re: /^(memcpy|memset|memmove|__aeabi_mem(cpy|set|move|clr)\d*)$/,

@@ -14,7 +14,8 @@
  *   narzutu od drugiej iteracji), Helium (MVE): 2 takty na instrukcję, potoki LS/I/F/SY, nakładanie taktu 1
  *   starszej instrukcji z taktem 0 nowszej, gdy używają różnych potoków (rozdz. 4.1 SOG).
  * Przerwania: wejście według ARM (M0 16, M0+ 15, M3/M4/M33 12, M7 12–14 cykli), tail-chaining 6 według TRM
- *   M3/M4; wyjście, tail-chaining pozostałych rdzeni i koszt odkładania FPU to założenia modelu.
+ *   M3/M4, wyjście M3 12 i M4 10, kontekst FPU M4 17 (TRM M4: wejście 29, wyjście 27); wyjście i tail-chaining
+ *   pozostałych rdzeni oraz koszt odkładania FPU na M33/M7/M55 to założenia modelu.
  * Źródło każdej wartości domyślnej opisuje PROVENANCE (pokazywane w Ustawieniach).
  *
  * Każdy przebieg liczy też: "bez potoku" (instrukcja przechodzi wszystkie etapy, zanim ruszy następna),
@@ -23,7 +24,19 @@
 (function (CL) {
   'use strict';
 
-  const MEM_DEF = { model: 'ideal', ws: 5, art: true, artLines: 64, dLines: 8, icKB: 16, dcKB: 16, line: 32, miss: 10 };
+  const MEM_DEF = {
+    model: 'ideal',
+    ws: 5,
+    art: true,
+    artLines: 64,
+    dLines: 8,
+    icKB: 16,
+    dcKB: 16,
+    line: 32,
+    icWays: 2,
+    dcWays: 4,
+    miss: 10,
+  };
   const BASE = {
     clockMHz: 168,
     stages: 3,
@@ -101,11 +114,14 @@
   // Taken branches on M3/M4 (and M33 by assumption) cost 1+P, P = 1…3 "depending on the alignment and width of the
   // target instruction, and whether the processor manages to speculate the address early" (TRM M3/M4 tab. 3-1).
   // Branch forwarding (TRM M3 r2p0, 1.4–1.5): B, B<c>, CBZ, BL (PC + immediate) and BX LR present the target address in
-  // decode, a cycle before execute: P = 1 (measured by modm: SUBS + taken BPL = 3 cycles on M4 with code on the ICode
+  // decode, a cycle before execute: P = 1 (TRM M3 r2p0 tab. 18-1 note a: "Taken branches with an immediate are
+  // normally 1 cycle of pipeline reload"; measured by modm: SUBS + taken BPL = 3 cycles on M4 with code on the ICode
   // bus, STM32F303/G476, and on M33; 4 with code fetched over the System bus, e.g. STM32F4 SRAM, not modelled).
-  // ALU branches (MOV/ADD PC, BX/BLX Rm) are not forwarded: P = 2. A target that is a 32-bit instruction at a
-  // halfword address needs a second fetch: +1 (alignP), P at most 3. Branches through a load (LDR PC, TBB, POP/LDM
-  // with PC) reload the pipeline in 3 cycles (TRM M3 3.3.2, M4 3.3.3: LDR PC = 2 + 3).
+  // ALU branches (MOV/ADD PC, BX/BLX Rm) are not forwarded: P = 2 (note a: "with register operand are normally 2
+  // cycles of pipeline reload"). A target that is a 32-bit instruction at a halfword address needs a second fetch
+  // (note a: "Pipeline reload is longer when branching to unaligned 32-bit instructions"): +1 (alignP, the amount is
+  // the model's), P at most 3. Branches through a load (LDR PC, TBB, POP/LDM with PC) reload the pipeline in 3 cycles
+  // (TRM M3 3.3.2, M4 3.3.3: LDR PC = 2 + 3).
   const V7BR = { branchP: 1, blP: 1, bxP: 2, popPcP: 3, alignP: 1 };
   function core(over) {
     const c = Object.assign({}, BASE, over);
@@ -206,6 +222,9 @@
       short: 'M4F',
       family: 'STM32F3 / F4 / G4 / L4 / WB',
       clockMHz: 168,
+      // TRM M4 r0p1 (100166) 3.9.2: "Returns from interrupts similarly take ten cycles" (M3: twelve); with an active
+      // FP context in the frame 27 = 10 + irqLazyFp, entry without lazy stacking 29 = 12 + irqLazyFp
+      irqExit: 10,
       gcc: { cpu: 'cortex-m4', fpu: 'fpv4-sp-d16' },
     }),
     m33: core({
@@ -356,6 +375,7 @@
       ldCycles: 'trm',
       ldPipelined: 'trm',
       stImmCycles: 'trm',
+      stRegCycles: 'trm',
       mulCycles: 'trm',
       sysCycles: 'trm',
       barrierCycles: 'trm',
@@ -363,14 +383,17 @@
       ioPort: 'trm',
       irqEntry: 'arm',
     };
-    // branchP: P = 1 for forwarded branches (TRM M3 1.5) confirmed by measurements (SUBS + BNE loop: 3 cycles);
-    // popPcP: POP/LDM with PC reloads like LDR PC (2 + 3, TRM 3.3.2), an assumption for POP; alignP: the TRM names
-    // the alignment of the target as a factor of P, the +1 for a 32-bit target at a halfword address is the model's;
-    // aguPenalty: TRM M4 3.3.3 "Any load or store that generates an address dependent on the result of a preceding
-    // data processing operation stalls the pipeline for an additional cycle"
+    // branchP: P = 1 for forwarded branches (TRM M3 1.5, r2p0 tab. 18-1 note a) confirmed by measurements on M4
+    // (SUBS + BNE loop: 3 cycles); popPcP: POP/LDM with PC reloads like LDR PC (2 + 3, TRM 3.3.2), an assumption for
+    // POP; alignP: the TRM names the alignment of the target as a factor of P ("longer when branching to unaligned
+    // 32-bit instructions"), the +1 for a 32-bit target at a halfword address is the model's; aguPenalty: TRM M3 3.3.2,
+    // M4 3.3.3 "Any load or store that generates an address dependent on the result of a preceding data processing
+    // operation stalls the pipeline for an additional cycle"; irqExit: TRM M3 3.9.2 twelve, M4 3.9.2 ten cycles
     const v7 = {
       clockMHz: 'typ',
       branchP: 'meas',
+      mulCycles: 'trm',
+      itFold: 'trm',
       blP: 'trm',
       bxP: 'trm',
       ldCycles: 'trm',
@@ -391,31 +414,47 @@
       longMacFast: 'trm',
       longMacSlow: 'trm',
       irqEntry: 'arm',
+      irqExit: 'trm',
       irqTail: 'trm',
     };
+    // TRM M4 tab. 7-1: 1 cycle (VADD, VMUL, VCVT), 3 (VMLA/VFMA), 14 (VDIV/VSQRT); note 2 "take one cycle longer if
+    // their result is consumed by the following instruction" gives latencies 2, 4 and 15, note 3 (addend read one cycle
+    // later) the accumulator chain of 3; GCC cortex-m4-fpu.md has the same numbers. irqLazyFp: TRM M4 3.9.2, entry 29
+    // instead of 12 and return 27 instead of 10 with an FP context in the frame.
     const fp4 = {
-      fpAddLat: 'gcc',
-      fpMulLat: 'gcc',
+      fpAddLat: 'trm',
+      fpMulLat: 'trm',
+      fpArithLat: 'gcc',
+      fpMovLat: 'trm',
+      fpCvtLat: 'trm',
+      fpCmpLat: 'gcc',
       fpMacOcc: 'trm',
-      fpMacLat: 'gcc',
-      fpMacAccLat: 'gcc',
+      fpMacLat: 'trm',
+      fpMacAccLat: 'trm',
       fpOoo: 'trm',
       fpDivOcc: 'trm',
-      fpDivLat: 'gcc',
+      fpDivLat: 'trm',
       fpXferCycles: 'trm',
       fpXferHalfCycles: 'trm',
       fpXfer2Cycles: 'trm',
       fpLdCycles: 'trm',
       fpLdDCycles: 'trm',
       fpStCycles: 'gcc',
+      irqLazyFp: 'trm',
     };
     return {
       m0: v6,
-      m0p: v6,
-      m3: v7,
+      // TRM M0+ (DDI0484C) 3.6.1: "The worst case interrupt latency ... in a zero wait-state system ... is 15 cycles"
+      m0p: Object.assign({}, v6, { irqEntry: 'trm' }),
+      // TRM M3 r2p0 (DDI0337G) tab. 18-1 note a: taken branches with an immediate: 1 cycle of pipeline reload
+      m3: Object.assign({}, v7, { branchP: 'trm' }),
       m4: Object.assign({}, v7, fp4),
       // M33: only the taken-branch cost is measured (modm delay loop: SUBS + BPL = 3 cycles on H5/L5/U5)
       m33: { clockMHz: 'typ', irqEntry: 'arm', branchP: 'meas' },
+      // meas = quinapalus.com/cm7cycles.html (STM32H730): "vadd.d d0,d1,d2" 2 (occupancy), "vmul.d" 5, "vdiv.d" 30,
+      // "vsqrt.d" 28 / 30 with a dependency; gcc = gcc/config/arm/cortex-m7.md (cortex_m7_fpalu: VABS/VNEG, VCVT,
+      // VCMP latency 3; fmacs/fmacd FPU occupancy). VMOV Sd,Sm (fpMovLat 1), bpMispredict, bpFirst and
+      // ldAguPenalty are model assumptions.
       m7: {
         clockMHz: 'typ',
         irqEntry: 'arm',
@@ -425,6 +464,9 @@
         shiftLat: 'meas',
         fpAddLat: 'meas',
         fpMulLat: 'meas',
+        fpArithLat: 'gcc',
+        fpCvtLat: 'gcc',
+        fpCmpLat: 'gcc',
         fpMacLat: 'meas',
         fpMlaLat: 'meas',
         fpMacAccLat: 'meas',
@@ -433,17 +475,71 @@
         fpDivLat: 'meas',
         fpSqrtOcc: 'meas',
         fpSqrtLat: 'meas',
+        dpAddOcc: 'meas',
         dpAddLat: 'meas',
+        dpMulOcc: 'meas',
         dpMulLat: 'meas',
+        dpDivOcc: 'meas',
         dpDivLat: 'meas',
+        dpSqrtOcc: 'meas',
+        dpSqrtLat: 'meas',
         dpMacLat: 'meas',
         dpMlaLat: 'meas',
         dpMacOcc: 'gcc',
       },
-      // arm = Cortex-M55 Software Optimization Guide; kary skoków przez LDR PC / POP {PC} i przerwania: założenia
+      // arm = Cortex-M55 Software Optimization Guide (102692_0101_03) tab. 3-1…3-21 and 4.1.3, listed one by one:
+      // parameters inherited from BASE that the M55 path does not use (popPcP, alignP, shiftLat, fpMacAccLat…) are
+      // not sourced from the SOG. Branch through a load (ldPcP), interrupt costs: model assumptions.
       m55: Object.fromEntries(
-        Object.keys(CORES.m55)
-          .filter((k) => /(Lat|Occ|P$|First|Skip|Fwd|Bank)/.test(k) && k !== 'ldPcP')
+        [
+          'branchP',
+          'blP',
+          'retP',
+          'bxP',
+          'cbP',
+          'leFirst',
+          'wlsSkip',
+          'aluLat',
+          'cxLat',
+          'mulLat',
+          'ldLat',
+          'fpAddLat',
+          'fpMulLat',
+          'fpArithLat',
+          'fpMovLat',
+          'fpCvtLat',
+          'fpCmpLat',
+          'fpXferLat',
+          'fpMacLat',
+          'fpMacOcc',
+          'fpMlaLat',
+          'fpMlaOcc',
+          'fpDivLat',
+          'fpDivOcc',
+          'hpDivLat',
+          'hpDivOcc',
+          'dpAddLat',
+          'dpAddOcc',
+          'dpMulLat',
+          'dpMulOcc',
+          'dpMacLat',
+          'dpMacOcc',
+          'dpMlaLat',
+          'dpMlaOcc',
+          'dpDivLat',
+          'dpDivOcc',
+          'fpLdLat',
+          'mveIntLat',
+          'mveMulLat',
+          'mveLdLat',
+          'mveIlLat',
+          'mveRedLat',
+          'mveRedAccLat',
+          'mveCmpLat',
+          'mveFpCmpLat',
+          'gatherFwd',
+          'tcmBank',
+        ]
           .map((k) => [k, 'arm'])
           .concat([['clockMHz', 'typ']]),
       ),
@@ -474,29 +570,38 @@
     vpr: 'czeka na predykat VPR (VPT/VCMP/VCTP)',
   };
 
+  // Set-associative cache with LRU replacement inside a set (the replacement policy is a model assumption). Cortex-M7
+  // and Cortex-M55: instruction cache 2-way, data cache 4-way, 32-byte lines (TRM DDI0489F 5.9 "The data cache is
+  // four-way set-associative, the instruction cache is two-way set-associative. Both caches use a line-length of
+  // 32-bytes"; TRM 101051_0101_03 10.9). ways = 0: fully associative.
   class Cache {
-    constructor(kb, line) {
+    constructor(kb, line, ways) {
       this.line = line || 32;
-      this.cap = Math.max(1, Math.floor(((kb || 16) * 1024) / this.line));
-      this.m = new Map();
+      const lines = Math.max(1, Math.floor(((kb || 16) * 1024) / this.line));
+      this.ways = ways > 0 && ways < lines ? ways : lines;
+      this.nSets = Math.max(1, Math.floor(lines / this.ways));
+      this.sets = new Map();
       this.t = 0;
     }
     touch(addr) {
       const l = Math.floor(addr / this.line);
-      if (this.m.has(l)) {
-        this.m.set(l, ++this.t);
+      const si = l % this.nSets;
+      let m = this.sets.get(si);
+      if (!m) this.sets.set(si, (m = new Map()));
+      if (m.has(l)) {
+        m.set(l, ++this.t);
         return true;
       }
-      this.m.set(l, ++this.t);
-      if (this.m.size > this.cap) {
+      m.set(l, ++this.t);
+      if (m.size > this.ways) {
         let o = -1,
           ot = Infinity;
-        for (const [k, v] of this.m)
+        for (const [k, v] of m)
           if (v < ot) {
             ot = v;
             o = k;
           }
-        this.m.delete(o);
+        m.delete(o);
       }
       return false;
     }
@@ -551,7 +656,11 @@
     return ins.size === 4 && ((r >>> 16) & 0xfa00) === 0xf000 && (r & 0x8000) === 0 && (r & 0x04004000) !== 0;
   }
   // Reguły parowania Cortex-M7 (dual-issue): dwie instrukcje z jednego cyklu nie mogą być zależne,
-  // nie mogą obie dostępować do pamięci, obie mnożyć, obie liczyć FP, obie przesuwać; skok tylko jako druga.
+  // nie mogą obie dostępować do pamięci, obie mnożyć, obie liczyć FP, obie przesuwać.
+  // Skoki: TRM DDI0489F tab. 3-3, ACTLR.DISDI[17:16] "Nothing can be dual-issued when this instruction type is in
+  // channel 0" (direct / indirect branches) — normally a branch in channel 0 does pair. A taken (or mispredicted)
+  // branch redirects the fetch, so accountDual() never offers it as `a`; only a correctly predicted not-taken
+  // conditional branch (B<c>, CBZ/CBNZ) pairs with the next instruction. TBB/TBH always branch.
   function pairOK(a, b) {
     if (!a || !b) return false;
     const ca = a.cls,
@@ -566,7 +675,7 @@
       ca === 'it'
     )
       return false;
-    if (a.br || ca === 'branch' || ca === 'call' || ca === 'tb') return false;
+    if (ca === 'call' || ca === 'tb') return false;
     if (MEMCLS.has(ca) && MEMCLS.has(cb)) return false;
     if (MULCLS.has(ca) && MULCLS.has(cb)) return false;
     if (FPARITH.has(ca) && FPARITH.has(cb)) return false;
@@ -853,8 +962,8 @@
       this.lastLine = -1;
       this.lineStart = 0;
       const m = this.p.mem;
-      this.ic = new Cache(m.icKB, m.line);
-      this.dc = new Cache(m.dcKB, m.line);
+      this.ic = new Cache(m.icKB, m.line, m.icWays);
+      this.dc = new Cache(m.dcKB, m.line, m.dcWays);
       this.bpt = new Map();
       this.dpWarn = 0;
       // M7
@@ -1388,7 +1497,8 @@
       this.lastStart = start;
       this.lastCost = this.exFree - before;
       this.nIns++;
-      this.nonPipe += this.p.stages - 1 + Math.max(ex, 1) + fpen;
+      // SOG 2.2: 4 stages for integer instructions, 5 for floating-point and MVE instructions (EPU)
+      this.nonPipe += this.p.stages - (isFP ? 0 : 1) + Math.max(ex, 1) + fpen;
       this.ideal += paired ? 0 : de;
       if (isFP) {
         this.nFP++;
@@ -1531,20 +1641,33 @@
         case 'mul':
         case 'mac':
           if (ins.long) {
-            // M3: UMULL/SMULL/UMLAL/SMLAL terminate early for small source values (TRM; threshold 2^16: model).
+            // M3: UMULL/SMULL/UMLAL/SMLAL terminate early for small source values, "ABS(inputs) < 64K terminates
+            // early" (TRM M3 r2p0 tab. 18-1 note c; the model takes the minimum only when both inputs are small).
             // Static estimates without multiply operands use the typical division operands instead.
             const a = c.mulA === undefined ? c.divA : c.mulA,
               b = c.mulB === undefined ? c.divB : c.mulB;
-            const big = a >= 65536 || a < -65536 || b >= 65536 || b < -65536;
-            ex = cls === 'mac' ? (big ? P.longMacSlow : P.longMacFast) : big ? P.longMulSlow : P.longMulFast;
+            const big = Math.abs(a) >= 65536 || Math.abs(b) >= 65536;
+            if (cls === 'mac') {
+              // note c: "For MLAL, the signed version is one cycle longer than the unsigned": of the range 4 to 7
+              // (longMacFast…longMacSlow), UMLAL takes 4 to 6 and SMLAL 5 to 7
+              let lo = P.longMacFast,
+                hi = P.longMacSlow;
+              if (hi > lo) {
+                if (ins.mn.charCodeAt(0) === 115) lo++;
+                else hi--;
+              }
+              ex = big ? hi : lo;
+            } else ex = big ? P.longMulSlow : P.longMulFast;
           } else ex = ins.mla ? P.mlaCycles : P.mul32 && ins.size === 2 ? 32 : P.mulCycles;
           lat = Math.max(ex, P.mulLat);
           wcls = 'mul';
           break;
         case 'div': {
+          // 2 to 12 cycles; "Minimum time is for cases of divisor larger than dividend and divisor of zero" (TRM M3
+          // r2p0 tab. 18-1 note e); in between 2 + ceil(b/4), b = difference of the operand lengths in bits (model)
           const a = Math.abs(c.divA),
-            b = Math.abs(c.divB) || 1;
-          const bits = Math.max(0, 32 - Math.clz32(a) - (32 - Math.clz32(b)));
+            b = Math.abs(c.divB);
+          const bits = b ? Math.max(0, 32 - Math.clz32(a) - (32 - Math.clz32(b))) : 0;
           ex = Math.min(P.divMax, Math.max(P.divMin, 2 + Math.ceil(bits / 4)));
           lat = ex;
           wcls = 'div';

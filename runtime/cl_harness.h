@@ -145,7 +145,7 @@ static inline __attribute__((always_inline)) uint32_t __QADD16(uint32_t x, uint3
 static inline uint32_t __SMLAD(uint32_t x, uint32_t y, uint32_t acc)
 { return acc + (int32_t)(int16_t)x * (int16_t)y + (int32_t)(int16_t)(x >> 16) * (int16_t)(y >> 16); }
 static inline uint32_t __SMUAD(uint32_t x, uint32_t y)
-{ return (int32_t)(int16_t)x * (int16_t)y + (int32_t)(int16_t)(x >> 16) * (int16_t)(y >> 16); }
+{ return (uint32_t)((int32_t)(int16_t)x * (int16_t)y) + (uint32_t)((int32_t)(int16_t)(x >> 16) * (int16_t)(y >> 16)); } /* suma bez znaku: 0x8000*0x8000 dwa razy nie przepełnia int */
 static inline int32_t cl__sat16(int32_t v) { return v > 32767 ? 32767 : (v < -32768 ? -32768 : v); }
 static inline uint32_t __QADD16(uint32_t x, uint32_t y)
 { return ((uint32_t)(uint16_t)cl__sat16((int16_t)x + (int16_t)y)) | ((uint32_t)(uint16_t)cl__sat16((int16_t)(x >> 16) + (int16_t)(y >> 16)) << 16); }

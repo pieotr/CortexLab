@@ -1,5 +1,5 @@
 /* CortexLab — minimalny startup dla buildów benchmarkowych (bez HAL).
- * Włącza FPU, kopiuje .data, zeruje .bss, woła konstruktory, potem main(). */
+ * Włącza FPU (i bufor pętli LOB na Armv8.1-M), kopiuje .data, zeruje .bss, woła konstruktory, potem main(). */
 #include <stdint.h>
 #include "cl_harness.h"
 
@@ -38,8 +38,16 @@ void (* const cl_vector_table[16])(void) = {
 
 void Reset_Handler(void)
 {
-#if defined(__ARM_FP)
-  (*(volatile uint32_t *)0xE000ED88u) |= (0xFu << 20);   /* CPACR: CP10, CP11 full access */
+#if defined(__ARM_FP) || (defined(__ARM_FEATURE_MVE) && __ARM_FEATURE_MVE > 0)
+  (*(volatile uint32_t *)0xE000ED88u) |= (0xFu << 20);   /* CPACR: CP10, CP11 full access (FPU i Helium) */
+  __asm volatile ("dsb\n\tisb" ::: "memory");
+#endif
+#if defined(__ARM_ARCH_8_1M_MAIN__) || defined(CL_LOB)
+  /* Armv8.1-M (Cortex-M55): bufor pętli i skoków (LOB) jest po resecie wyłączony (M55 TRM 101051,
+   * rozdz. 5.6 „Enabling the branch cache”), a model czasów zakłada go włączonego. Tak samo robi
+   * SystemInit w CMSIS (system_ARMCM55.c): SCB->CCR |= SCB_CCR_LOB_Msk (bit 19), potem DSB i ISB.
+   * GCC 14 nie definiuje __ARM_ARCH_8_1M_MAIN__, więc CortexLab podaje -DCL_LOB=1 dla takich rdzeni. */
+  (*(volatile uint32_t *)0xE000ED14u) |= (1u << 19);     /* SCB->CCR.LOB */
   __asm volatile ("dsb\n\tisb" ::: "memory");
 #endif
   volatile uint32_t *src = &_sidata, *dst = &_sdata;

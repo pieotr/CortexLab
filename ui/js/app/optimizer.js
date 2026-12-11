@@ -160,6 +160,17 @@
           repl = `{\n    float32_t cl_r;\n    arm_accumulate_f32(${q[2]}, (uint32_t)(${n}), &cl_r);\n    return cl_r;\n}`;
         }
         if (!repl) continue;
+        // the call replaces the whole body: besides the loop it may only hold the zeroed accumulator and its return
+        // (float s = 0; … return s;), anything else (another start value, scaling of the result) would be lost
+        const rest = body
+          .replace(loop[0], '')
+          .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '')
+          .trim();
+        const acc = ret !== 'void' ? q[1] : '';
+        const accOk = new RegExp(
+          `^(?:float32_t|float)\\s+${acc}\\s*=\\s*(?:0+\\.?0*|\\.0+)f?\\s*;\\s*return\\s+${acc}\\s*;$`,
+        );
+        if (acc ? !accOk.test(rest) : rest !== '') continue;
         const start = m.index + m[1].length,
           end = m.index + m[0].length;
         let code = src.slice(0, start) + head.replace(/\{$/, '').trimEnd() + '\n' + repl + src.slice(end);

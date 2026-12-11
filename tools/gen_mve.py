@@ -37,6 +37,11 @@ EXTRA_NAMES = {
     "VCVTBHD", "VCVTBDH", "VCVTTHD", "VCVTTDH",
 }
 SKIP_NAMESPACES = {"NEONData", "v8NEON", "NEON", "Thumb2CDE"}
+# SoftFail ("Unpredictable") bits are left out of the mask: a word with a wrong (0)/(1) bit is CONSTRAINED
+# UNPREDICTABLE and decodes as the instruction, as in llvm-objdump. LLVM also marks bit 0 of VCTP that way, but the
+# Arm v8-M ARM (DDI0553B.z, C2.4 VCTP T1) fixes it to 1: with bit 0 = 0 the word is unallocated in "Branches and
+# miscellaneous control" (op6 = 0) and UNDEFINED, so these bits stay in the mask.
+SOFTFAIL_FIXED = {f"MVE_VCTP{n}": (0,) for n in (8, 16, 32, 64)}
 # Already decoded by thumb.js (lob32) or pseudo instructions.
 SKIP_NAMES = {"MVE_MEMCPYLOOPINST", "MVE_MEMSETLOOPINST"}
 
@@ -142,7 +147,9 @@ def collect(recs: dict) -> list:
 def entry(recs: dict, name: str) -> list:
     r = recs[name]
     inst = r["Inst"]
-    soft = r.get("SoftFail") or [0] * 32
+    soft = list(r.get("SoftFail") or [0] * 32)
+    for bit in SOFTFAIL_FIXED.get(name, ()):
+        soft[bit] = 0
     mask = value = 0
     fields: dict[str, dict[int, int]] = {}
     for bit, b in enumerate(inst):

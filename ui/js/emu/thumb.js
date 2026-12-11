@@ -20,8 +20,9 @@
     v = v >>> 0;
     return v < 1000 ? '#' + v : '#' + hx(v);
   }
+  // signed immediate offset; -0 (U = 0, imm = 0) keeps its sign like objdump
   function simms(v) {
-    return v < 0 ? '#-' + -v : '#' + v;
+    return v < 0 || Object.is(v, -0) ? '#-' + -v : '#' + v;
   }
   function sx(v, bits) {
     const s = 32 - bits;
@@ -528,9 +529,15 @@
     ins.mn = '.inst';
     ins.ops = hx(ins.raw) + (why ? ' ; ' + why : '');
     ins.cls = 'undef';
+    // coprocessor space (Armv7-M A5.3.18): without the coprocessor (no FPU, or not CP10/CP11 on a core without MVE)
+    // the fault is NOCP, otherwise UNDEFINSTR (Armv7-M A5.3.18, B3.2.20 CPACR)
+    const cop = ins.size === 4 && ((ins.raw >>> 16) & 0xec00) === 0xec00,
+      cp = (ins.raw >>> 8) & 15;
     ins.x = (c) => {
+      const nocp = cop && (!c.isa.fp || (!c.isa.mve && (cp & 0xe) !== 0xa));
       c.fault(
-        'Nieobsługiwana lub niezdefiniowana instrukcja ' +
+        c.ufName(nocp ? 'NOCP' : 'UNDEFINSTR') +
+          ': nieobsługiwana lub niezdefiniowana instrukcja ' +
           hx(ins.raw) +
           ' @' +
           hx(ins.addr) +
@@ -539,11 +546,34 @@
     };
     return ins;
   }
+  /** Register write; a write to PC from an ALU instruction is a plain branch (ALUWritePC: bit 0 ignored). */
   function W(c, d, v) {
     if (d === 15) {
       c.nextPC = (v & ~1) >>> 0;
       c.taken = true;
     } else c.r[d] = v >>> 0;
+  }
+  // Interworking branches (Armv7-M A2.3.1 BXWritePC, LoadWritePC; Armv8-M BranchReturn, BranchCall): BX and loads to
+  // PC (POP, LDM, LDR) in Handler mode with an EXC_RETURN value (bits 31:28 = 0xF on Armv6-M/Armv7-M, bits 31:24 =
+  // 0xFF on Armv8-M) return from the exception after the instruction (CPU.step). Otherwise bit 0 is EPSR.T: 0 selects
+  // the Arm state, which M-profile lacks, so the next instruction faults (INVSTATE).
+  function BXW(c, v) {
+    v >>>= 0;
+    if (c.ipsr && (c.isa.v8 ? v >>> 24 === 0xff : v >>> 28 === 0xf)) c.excRet = v;
+    else if (!(v & 1)) return c.invState(v);
+    c.nextPC = (v & ~1) >>> 0;
+    c.taken = true;
+  }
+  /** BLX (BLXWritePC): interworking, never an exception return. */
+  function BLXW(c, v) {
+    if (!(v & 1)) return c.invState(v);
+    c.nextPC = (v & ~1) >>> 0;
+    c.taken = true;
+  }
+  /** Load to a register: a load to PC is LoadWritePC. */
+  function LW(c, d, v) {
+    if (d === 15) BXW(c, v);
+    else c.r[d] = v >>> 0;
   }
   function regList(mask) {
     const out = [];
@@ -779,12 +809,15 @@
         ins.cls = L ? 'call' : 'branch';
         ins.br = L ? 'blxr' : m === 14 ? 'ret' : 'bx';
         if (L) ins.wi = [14];
-        ins.x = (c) => {
-          const t = c.r[m];
-          if (L) c.r[14] = (a + 2) | 1;
-          c.nextPC = (t & ~1) >>> 0;
-          c.taken = true;
-        };
+        ins.x = L
+          ? (c) => {
+              const t = c.r[m];
+              c.r[14] = (a + 2) | 1;
+              BLXW(c, t);
+            }
+          : (c) => {
+              BXW(c, c.r[m]);
+            };
         return ins;
       }
       case 9: {
@@ -1267,17 +1300,17 @@
         ins.cls = 'loadm';
       }
       ins.x = (c) => {
-        let ad = c.r[13];
+        let ad = c.r[13],
+          pc = null;
         c.ea = ad;
         for (let i = 0; i < cnt; i++) {
           const v = c.mem.r32(ad);
           ad = (ad + 4) >>> 0;
-          if (regs[i] === 15) {
-            c.nextPC = (v & ~1) >>> 0;
-            c.taken = true;
-          } else c.r[regs[i]] = v;
+          if (regs[i] !== 15) c.r[regs[i]] = v;
+          else pc = v;
         }
         c.r[13] = ad;
+        if (pc !== null) BXW(c, pc);
       };
       return ins;
     }
@@ -1289,9 +1322,11 @@
       ins.mn = dis ? 'cpsid' : 'cpsie';
       ins.ops = (I ? 'i' : '') + (F ? 'f' : '');
       ins.cls = 'alu';
+      // Armv7-M B5.2.1: ignored when unprivileged; CPSID f only below priority -1
       ins.x = (c) => {
+        if (!c.priv()) return;
         if (I) c.primask = dis;
-        if (F) c.faultmask = dis;
+        if (F && (!dis || c.fmOk())) c.faultmask = dis;
         if (c.exc) c.exc.dirty = true;
       };
       return ins;
@@ -1379,6 +1414,8 @@
     dp: true,
     fpv5: true,
     mve: true,
+    mvef: true,
+    npriv: true,
   });
   function isaOf(p) {
     if (!p) return ISA_FULL;
@@ -1392,6 +1429,11 @@
       dp: fp && !!p.hasDP,
       fpv5: fp && !!p.fpv5,
       mve: p.arch === 'v81m' && !!p.mve,
+      // MVE-F (floating-point lanes) requires the scalar Floating-point Extension (Armv8-M B1 ISLHH)
+      mvef: p.arch === 'v81m' && !!p.mve && fp,
+      // Unprivileged/Privileged Extension (CONTROL.nPRIV): Cortex-M0 has no unprivileged Thread mode, bit 0 is
+      // RAZ/WI (DDI0419E B1.4.4, DUI0497A table 2-8)
+      npriv: p.id !== 'm0',
     });
   }
   const NEED = {
@@ -1403,6 +1445,7 @@
     v8: 'instrukcja Armv8-M, brak w tym rdzeniu',
     v81: 'instrukcja Armv8.1-M, brak w tym rdzeniu',
     mve: 'Helium (MVE), brak w tym rdzeniu',
+    mvef: 'Helium zmiennoprzecinkowy (MVE-F) wymaga FPU',
     sec: 'wymaga rozszerzenia Security (TrustZone), którego emulator nie modeluje',
   };
   function gate(ins, keys, isa) {
@@ -1442,12 +1485,15 @@
       else if (/^VCVT[BT](HD|DH)$/.test(r)) k.push('fp', 'fpv5', 'dp');
       else k.push('t2', 'v81', r.startsWith('MVE_') ? 'mve' : 'fp');
       if (r.startsWith('t2')) k.pop();
+      else if (r.startsWith('MVE_') && /f(16|32)/.test(r)) k.push('mvef');
       return k;
     }
     const bl = (hw1 & 0xf800) === 0xf000 && (hw2 & 0xd000) === 0xd000,
       sysreg = ((hw1 & 0xffe0) === 0xf380 || (hw1 & 0xffe0) === 0xf3e0) && (hw2 & 0xd000) === 0x8000,
-      barrier = hw1 === 0xf3bf && (hw2 & 0xff00) === 0x8f00;
-    if (!bl && !sysreg && !barrier) k.push('t2');
+      barrier = hw1 === 0xf3bf && (hw2 & 0xff00) === 0x8f00 && ((hw2 >>> 4) & 15) >= 4 && ((hw2 >>> 4) & 15) <= 6,
+      udf = (hw1 & 0xfff0) === 0xf7f0 && (hw2 & 0xf000) === 0xa000;
+    // Armv6-M has only BL, MSR, MRS, DSB, DMB, ISB and UDF as 32-bit instructions (CLREX is Armv7-M)
+    if (!bl && !sysreg && !barrier && !udf) k.push('t2');
     if (sysreg) {
       const sysm = hw2 & 0xff;
       if ([0x88, 0x89, 0x8a, 0x8b, 0x90, 0x91, 0x93, 0x94, 0x98].includes(sysm))
@@ -1494,6 +1540,7 @@
       const m = M.decode(new Ins(a, 4, raw), raw, a);
       if (m) ins = m;
     }
+    if (ins.qOps && isa.mve) ins.ops = ins.qOps;
     return ins.cls === 'undef' ? ins : gate(ins, need32(ins, hw1, hw2), isa);
   }
   function d16(hw, a, inIT, isa) {
@@ -1534,6 +1581,7 @@
     const list = L ? hw2 & 0xdfff : hw2 & 0x5fff,
       regs = maskRegs(list),
       cnt = regs.length;
+    if (!list) return undef(ins, 'UNPREDICTABLE: pusta lista rejestrów');
     const ia = op === 1;
     ins.n = cnt;
     ins.ar = [n];
@@ -1551,19 +1599,19 @@
       ins.wi = regs.filter((r) => r !== 15).concat(W ? [n] : []);
       if (list & 0x8000) ins.br = 'ret';
       ins.x = (c) => {
-        let ad = ia ? c.r[n] : (c.r[n] - 4 * cnt) >>> 0;
+        let ad = ia ? c.r[n] : (c.r[n] - 4 * cnt) >>> 0,
+          pc = null;
         const start = ad;
         c.ea = ad;
         needAlign(c, ad, 4);
         for (let i = 0; i < cnt; i++) {
           const v = c.mem.r32(ad);
           ad = (ad + 4) >>> 0;
-          if (regs[i] === 15) {
-            c.nextPC = (v & ~1) >>> 0;
-            c.taken = true;
-          } else c.r[regs[i]] = v;
+          if (regs[i] !== 15) c.r[regs[i]] = v;
+          else pc = v;
         }
         if (W && !(list & (1 << n))) c.r[n] = ia ? ad : start;
+        if (pc !== null) BXW(c, pc);
       };
     } else {
       ins.cls = 'storem';
@@ -1675,7 +1723,7 @@
         REG[t2] +
         ', [' +
         REG[n] +
-        (P ? (imm ? ', ' + simms(off) : '') + ']' + (Wb ? '!' : '') : '], ' + simms(off));
+        (P ? (imm || !U ? ', ' + simms(off) : '') + ']' + (Wb ? '!' : '') : '], ' + simms(off));
       if (n === 15 && L) {
         const ad = (((a + 4) & ~3) + off) >>> 0;
         ins.lit = ad;
@@ -2455,9 +2503,17 @@
     c.ltp = sz < 4 ? 16 >>> sz : 0;
     if (c.mve) c.fpscr = ((c.fpscr & ~0x70000) | (sz << 16)) >>> 0;
   }
-  /** LE without tail predication requires FPSCR.LTPSIZE = 4, otherwise UsageFault (INVSTATE). */
+  /** ExecuteFPCheck of DLSTP/WLSTP/LETP/LCTP (they are not FP instructions for the timing model). */
+  function lobFpCheck(c) {
+    if (c.fpca) return;
+    c.fpCheck();
+    if (c.exc) c.exc.fpUse(c);
+  }
+  /** LE without tail predication requires LTPSIZE = 4, otherwise UsageFault (INVSTATE). LTPSIZE reads as 4 without
+   * an active FP context (Armv8.1-M LTPSIZE, ActiveFPState: CONTROL.FPCA = 0 with FPCCR.ASPEN = 1), e.g. in a
+   * handler that interrupted a tail-predicated loop and has not used the FPU yet. */
   function ltpBad(c) {
-    if (!c.mve || ((c.fpscr >>> 16) & 7) === 4) return false;
+    if (!c.mve || ((c.fpscr >>> 16) & 7) === 4 || (!c.fpca && !(c.exc && !c.exc.aspen))) return false;
     c.fault('UsageFault (INVSTATE): LE przy FPSCR.LTPSIZE ≠ 4 (pętla bez predykcji ogona) @' + hx(c.pc));
     return true;
   }
@@ -2475,6 +2531,7 @@
         ins.mn = 'lctp';
         ins.cls = 'nop';
         ins.x = (c) => {
+          lobFpCheck(c);
           setLtp(c, 4);
         };
         return ins;
@@ -2502,7 +2559,8 @@
       ins.ri = [14];
       ins.wi = [14];
       ins.x = (c) => {
-        if (!tp && ltpBad(c)) return;
+        if (tp) lobFpCheck(c);
+        else if (ltpBad(c)) return;
         const step = tp ? elems(c) : 1;
         if (c.r[14] > step) {
           c.r[14] = (c.r[14] - step) >>> 0;
@@ -2527,6 +2585,7 @@
       ins.x = tp
         ? (c) => {
             c.r[14] = c.r[n];
+            lobFpCheck(c);
             setLtp(c, size);
           }
         : (c) => {
@@ -2546,7 +2605,10 @@
         c.taken = true;
       } else {
         c.r[14] = c.r[n];
-        if (tp) setLtp(c, size);
+        if (tp) {
+          lobFpCheck(c);
+          setLtp(c, size);
+        }
       }
     };
     return ins;
@@ -2662,7 +2724,7 @@
       ins.lit = ad;
       ins.wi = [t];
       ins.x = (c) => {
-        W(c, t, ld(c, ad));
+        LW(c, t, ld(c, ad));
       };
       return ins;
     }
@@ -2676,7 +2738,7 @@
         ins.ri = [n];
         ins.wi = [t];
         ins.x = (c) => {
-          W(c, t, ld(c, (c.r[n] + imm) >>> 0));
+          LW(c, t, ld(c, (c.r[n] + imm) >>> 0));
         };
       } else {
         ins.ri = [t, n];
@@ -2687,12 +2749,13 @@
       return ins;
     }
     if (hw2 & 0x800) {
-      // imm8 with P/U/W
+      // imm8 with P/U/W; P = 0 with W = 0 is UNDEFINED
       const P = (hw2 >>> 10) & 1,
         U = (hw2 >>> 9) & 1,
         Wb = (hw2 >>> 8) & 1,
         imm = hw2 & 0xff,
         off = U ? imm : -imm;
+      if (!P && !Wb) return undef(ins);
       const T = P && U && !Wb;
       ins.mn = nm + (T ? 't' : '');
       ins.ar = [n];
@@ -2710,7 +2773,7 @@
             oa = (b + off) >>> 0;
           const v = ld(c, P ? oa : b);
           if (Wb) c.r[n] = oa;
-          W(c, t, v);
+          LW(c, t, v);
         };
       } else {
         ins.ri = [t, n];
@@ -2736,7 +2799,7 @@
         ins.ri = [n, m];
         ins.wi = [t];
         ins.x = (c) => {
-          W(c, t, ld(c, (c.r[n] + (c.r[m] << sh)) >>> 0));
+          LW(c, t, ld(c, (c.r[n] + (c.r[m] << sh)) >>> 0));
         };
       } else {
         ins.ri = [t, n, m];
@@ -3109,11 +3172,14 @@
       ins.cls = 'div';
       ins.ri = [n, m];
       ins.wi = [hi];
+      // operands for the timing model are taken before Rd is written (Rd may be Rn); INT_MIN / -1 = 0x80000000
       ins.x = (c) => {
-        const b = c.r[m] | 0;
-        c.r[hi] = b === 0 ? 0 : (((c.r[n] | 0) / b) | 0) >>> 0;
-        c.divA = c.r[n] | 0;
+        const a = c.r[n] | 0,
+          b = c.r[m] | 0;
+        if (b === 0 && c.ccr & 0x10) return c.div0();
+        c.divA = a;
         c.divB = b;
+        c.r[hi] = b === 0 ? 0 : ((a / b) | 0) >>> 0;
       };
       return ins;
     }
@@ -3124,10 +3190,12 @@
       ins.ri = [n, m];
       ins.wi = [hi];
       ins.x = (c) => {
-        const b = c.r[m];
-        c.r[hi] = b === 0 ? 0 : Math.floor(c.r[n] / b) >>> 0;
-        c.divA = c.r[n];
+        const a = c.r[n],
+          b = c.r[m];
+        if (b === 0 && c.ccr & 0x10) return c.div0();
+        c.divA = a;
         c.divB = b;
+        c.r[hi] = b === 0 ? 0 : Math.floor(a / b) >>> 0;
       };
       return ins;
     }
@@ -3361,8 +3429,11 @@
         si = dd * 2 + x;
       ins.mn = 'vmov.32';
       ins.cls = 'fpxfer';
+      // with MVE the lane is written as a Q register lane (llvm-objdump for Armv8.1-M), see d32
+      const ql = dd < 16 ? 'q' + (dd >>> 1) + '[' + (((dd & 1) << 1) | x) + ']' : null;
       if (L) {
         ins.ops = REG[t] + ', ' + dname(dd) + '[' + x + ']';
+        if (ql) ins.qOps = REG[t] + ', ' + ql;
         ins.rs = [si];
         ins.wi = [t];
         ins.x = (c) => {
@@ -3370,6 +3441,7 @@
         };
       } else {
         ins.ops = dname(dd) + '[' + x + '], ' + REG[t];
+        if (ql) ins.qOps = ql + ', ' + REG[t];
         ins.ri = [t];
         ins.ws = [si];
         ins.x = (c) => {
@@ -3398,7 +3470,7 @@
         off = U ? imm : -imm;
       const rn = sz ? dname((D << 4) | vd) : sname(first);
       ins.mn = L ? 'vldr' : 'vstr';
-      ins.ops = rn + ', [' + REG[n] + (imm ? ', ' + simms(off) : '') + ']';
+      ins.ops = rn + ', [' + REG[n] + (imm || !U ? ', ' + simms(off) : '') + ']';
       ins.cls = L ? (sz ? 'fploadd' : 'fpload') : sz ? 'fpstored' : 'fpstore';
       ins.mem = 'w';
       ins.dp = !!sz;
@@ -3621,12 +3693,12 @@
       ins.ws = sreg(dd);
       ins.x = sz
         ? (c) => {
-            const r = f(c.d[dm]);
+            const r = f(c.d[dm], c);
             if (!Number.isNaN(r)) c.d[dd] = r;
             else putD(c, dd, nanPick(NANF[64], [encD(c, dm)]));
           }
         : (c) => {
-            const r = f(c.f[dm]);
+            const r = f(c.f[dm], c);
             if (!Number.isNaN(r)) c.f[dd] = r;
             else c.s[dd] = Number(nanPick(NANF[32], [encS(c, dm)]));
           };
@@ -3691,10 +3763,11 @@
             };
         return ins;
       }
+      // VRINTR and VRINTX round as FPSCR.RMode says (FPRoundInt with FPSCR rounding), VRINTZ toward zero
       case 6:
-        return un(opc3 & 2 ? 'vrintz' : 'vrintr', 'fpcvt', opc3 & 2 ? Math.trunc : rintEven);
+        return un(opc3 & 2 ? 'vrintz' : 'vrintr', 'fpcvt', opc3 & 2 ? Math.trunc : rintFpscr);
       case 7:
-        if (opc3 === 1) return un('vrintx', 'fpcvt', rintEven);
+        if (opc3 === 1) return un('vrintx', 'fpcvt', rintFpscr);
         if (opc3 === 3) {
           // VCVT f64<->f32
           if (sz) {
@@ -3823,6 +3896,11 @@
     return r === 0 && x < 0 ? -0 : r;
   }
   const RINT = [rintAway, rintEven, Math.ceil, Math.floor];
+  // FPSCR.RMode: 0 to nearest (ties to even), 1 toward +inf, 2 toward -inf, 3 toward zero
+  const RMODE = [rintEven, Math.ceil, Math.floor, Math.trunc];
+  function rintFpscr(x, c) {
+    return RMODE[(c.fpscr >>> 22) & 3](x);
+  }
   function maxnm(a, b) {
     if (Number.isNaN(a)) return b;
     if (Number.isNaN(b)) return a;
@@ -3851,7 +3929,8 @@
       sreg = (i) => (sz ? [2 * i, 2 * i + 1] : [i]);
     ins.dp = !!sz;
     if (!(hw1 & 0x80)) {
-      // VSEL
+      // VSEL (hw2 bit 6 = 0)
+      if (hw2 & 0x40) return undef(ins);
       const cc = (hw1 >>> 4) & 3,
         cname = ['eq', 'vs', 'ge', 'gt'][cc];
       ins.mn = 'vsel' + cname + ty;
@@ -3898,7 +3977,8 @@
       const rm = hw1 & 3,
         suf = 'anpm'[rm];
       if ((vn & 0xc) === 0x8) {
-        // VRINT{A,N,P,M}
+        // VRINT{A,N,P,M} (hw2 bit 7 = 0)
+        if (hw2 & 0x80) return undef(ins);
         ins.mn = 'vrint' + suf + ty;
         ins.ops = nmR(dd) + ', ' + nmR(dm);
         ins.cls = 'fpcvt';
@@ -3954,7 +4034,8 @@
     if (ins._ann) return ins;
     ins._ann = true;
     const mn = ins.mn;
-    ins.fp = (ins.cls.charCodeAt(0) === 102 && ins.cls.charCodeAt(1) === 112) || !!ins.vec;
+    // FP or MVE instruction (ExecuteFPCheck: VMSR/VMRS P0 and VPR, VPST, VCTP count as well)
+    ins.fp = (ins.cls.charCodeAt(0) === 102 && ins.cls.charCodeAt(1) === 112) || !!ins.vec || ins.cls === 'vsys';
     ins.shift = SHIFT_RE.test(mn) || /, (lsl|lsr|asr|ror) #/.test(ins.ops) || /, rrx$/.test(ins.ops);
     ins.long = LONG_RE.test(mn);
     ins.mla = /^(mla|mls|smla[bt]|smlaw|smlad|smlsd|smmla|smmls)/.test(mn);
@@ -4142,6 +4223,8 @@
       this.mve = true;
       this.fpscrMask = 0xffcf009f;
       this.fpscr = 0x00040000;
+      // FPDSCR (0xE000EF3C): FPSCR defaults of a new FP context (AHP, DN, FZ, RMode; FZ16, LTPSIZE = 4 with MVE)
+      this.fpdscr = 0x00040000;
       this.excl = -1; // exclusive monitor: address tagged by LDREX/LDAEX (-1 = open)
       // MVE (Cortex-M55): VPR.P0 predicate (bit per byte lane), VPT block mask, FPSCR.LTPSIZE as elements per
       // vector (0 = LTPSIZE 4, no tail predication); setFpscr/setLtp keep both views in step
@@ -4168,6 +4251,7 @@
       this.itNew = -1;
       this.pc = 0;
       this.nextPC = 0;
+      this.excRet = 0; // EXC_RETURN loaded to PC in Handler mode by the current instruction (BXW)
       this.taken = false;
       this.ea = 0;
       this.halted = null;
@@ -4180,6 +4264,8 @@
       this.timer = null;
       this.divA = 0;
       this.divB = 1;
+      // CCR (0xE000ED14): UNALIGN_TRP (bit 3) and DIV_0_TRP (bit 4) act here; resetCcr() gives the core's reset value
+      this.ccr = 0x200;
       // operands of the last UMULL/SMULL/UMLAL/SMLAL (Cortex-M3 terminates long multiplies early)
       this.mulA = 0;
       this.mulB = 0;
@@ -4189,7 +4275,25 @@
       this.mve = false;
       this.fpscrMask = 0xf7c0009f;
       this.fpscr &= this.fpscrMask;
+      this.fpdscr = 0;
       this.ltp = 0;
+    }
+    /** FPDSCR write: AHP, DN, FZ, RMode (Armv7-M B3.2.23); with MVE also FZ16, LTPSIZE reads as 4 (Armv8-M D1.2.102). */
+    writeFpdscr(v) {
+      this.fpdscr = this.mve ? ((v & 0x07c80000) | 0x40000) >>> 0 : (v & 0x07c00000) >>> 0;
+    }
+    /** ExecuteFPCheck before an FP or MVE instruction while CONTROL.FPCA = 0. With FPCCR.ASPEN = 1 the instruction
+     * creates a new FP context: FPCA = 1 and FPSCR takes the FPDSCR defaults (Armv7-M B1.6.3: AHP, DN, FZ, RMode;
+     * Armv8-M ExecuteFPCheck: the whole FPSCR, and VPR = 0). The lazy save itself is costed by Exc.fpUse. */
+    fpCheck() {
+      if (this.exc && !this.exc.aspen) return;
+      this.fpca = 1;
+      if (!this.isa.v8) this.fpscr = ((this.fpscr & ~0x07c00000) | (this.fpdscr & 0x07c00000)) >>> 0;
+      else {
+        this.setFpscr(this.fpdscr);
+        this.p0 = 0;
+        this.vptMask = 0;
+      }
     }
     /** FPSCR write (VMSR, VLDR, exception return): only implemented bits change; LTPSIZE drives tail predication. */
     setFpscr(v) {
@@ -4207,15 +4311,47 @@
     fault(msg) {
       this.halted = { kind: 'fault', msg, pc: this.pc };
     }
+    /** A UsageFault of the Main Extension (UFSR bit `kind`); Armv6-M has none and takes HardFault instead. */
+    ufName(kind) {
+      return this.isa.t2 ? 'UsageFault (' + kind + ')' : 'HardFault';
+    }
+    /** CCR reset value (Armv6-M B3.2.8 read-only, Armv7-M B3.2.8, Armv8-M D1.2.9: STKALIGN = 1, traps off). */
+    resetCcr() {
+      this.ccr = !this.isa.t2 ? 0x208 : this.isa.v8 ? 0x201 : 0x200;
+      this.strict = !this.isa.t2;
+    }
+    /** CCR write: read-only on Armv6-M; UNALIGN_TRP makes every unaligned LDR/STR(H) fault. Cache, prediction and
+     * BusFault-ignore bits are kept for read-back only; STKALIGN stays 1 (and NONBASETHRDENA 0 on Armv7-M). */
+    writeCcr(v) {
+      if (!this.isa.t2) return;
+      this.ccr = this.isa.v8 ? ((v & 0xf051a) | 0x201) >>> 0 : ((v & 0x7011a) | 0x200) >>> 0;
+      this.strict = (this.ccr & 8) !== 0;
+    }
+    /** SDIV/UDIV by zero with CCR.DIV_0_TRP = 1. */
+    div0() {
+      this.fault(this.ufName('DIVBYZERO') + ': dzielenie przez zero (CCR.DIV_0_TRP = 1)');
+    }
+    /** EPSR.T = 0 after BX/BLX/POP/LDM/LDR to PC with an even address: the next instruction faults. */
+    invState(v) {
+      this.fault(
+        this.ufName('INVSTATE') +
+          ': skok pod adres ' +
+          hx(v) +
+          ' z bitem 0 = 0 (stan Arm, którego Cortex-M nie ma); adres kodu Thumb musi mieć bit 0 = 1',
+      );
+    }
     alignFault(a, n, always) {
       throw new MemFault(
-        'UsageFault: niewyrównany dostęp ' +
+        this.ufName('UNALIGNED') +
+          ': niewyrównany dostęp ' +
           n +
           '-bajtowy @' +
           hx(a) +
           (always
             ? ' (LDM/STM, LDRD/STRD, LDREX/STREX, VLDR/VSTR i ładowania wektorowe wymagają wyrównania na każdym Cortex-M)'
-            : ' (ARMv6-M nie obsługuje niewyrównanych dostępów)'),
+            : this.isa.t2
+              ? ' (CCR.UNALIGN_TRP = 1)'
+              : ' (ARMv6-M nie obsługuje niewyrównanych dostępów)'),
       );
     }
     /** Thread mode with CONTROL.SPSEL = 1: R13 is SP_process. */
@@ -4236,8 +4372,19 @@
         this.r[13] = this.mspB;
       }
     }
+    /** Privileged execution: Handler mode or CONTROL.nPRIV = 0. */
+    priv() {
+      return this.ipsr !== 0 || !(this.control & 1);
+    }
+    /** Execution priority is above -1 (no HardFault/NMI active, FAULTMASK clear): FAULTMASK can be set. */
+    fmOk() {
+      return !this.exc || this.exc.execPrio() > -1;
+    }
+    /** MSR to a special register other than APSR (Armv7-M B5.2.3, Armv8-M MSR): ignored in unprivileged Thread
+     * mode; FAULTMASK set only above priority -1; CONTROL.SPSEL only in Thread mode, CONTROL.FPCA only with an FPU. */
     msr(sysm, v) {
       v >>>= 0;
+      if (sysm < 8 || !this.priv()) return; // IPSR, EPSR: read-only
       switch (sysm) {
         case 8:
           if (this.onPsp()) this.mspB = v & ~3;
@@ -4251,26 +4398,31 @@
           this.primask = v & 1;
           break;
         case 17:
-          this.basepri = v & 0xff;
+          // priority bits the core does not implement read as zero
+          this.basepri = v & (this.exc ? this.exc.mask : 0xff);
           break;
         case 18:
-          if (v & 0xff && (!this.basepri || (v & 0xff) < this.basepri)) this.basepri = v & 0xff;
+          if (v & 0xff && (!this.basepri || (v & 0xff) < this.basepri))
+            this.basepri = v & (this.exc ? this.exc.mask : 0xff);
           break;
         case 19:
-          this.faultmask = v & 1;
+          // setting needs execution priority > -1, clearing is always allowed (Armv8-M MSR pseudocode)
+          if (!(v & 1) || this.fmOk()) this.faultmask = v & 1;
           break;
         case 20:
           // CONTROL: nPRIV (bit 0), SPSEL (bit 1, writable in Thread mode only), FPCA (bit 2)
-          this.control = (this.control & ~1) | (v & 1);
+          this.control = (this.control & ~1) | (this.isa.npriv ? v & 1 : 0);
           if (!this.ipsr) this.setSpsel(v & 2);
-          this.fpca = (v >>> 2) & 1;
+          if (this.isa.fp) this.fpca = (v >>> 2) & 1;
           break;
         default:
           this.sys[sysm] = v;
       }
       if (this.exc) this.exc.dirty = true;
     }
+    /** MRS of a special register other than xPSR: stack pointers and masks read as zero when unprivileged. */
     mrs(sysm) {
+      if (sysm !== 20 && !this.priv()) return 0;
       switch (sysm) {
         case 8:
           return this.onPsp() ? this.mspB : this.r[13];
@@ -4322,6 +4474,8 @@
       this.taken = false;
       let pass = true;
       if (inIT) pass = condOK(this, this.it >>> 4);
+      const fpNew = pass && ins.fp && !this.fpca;
+      if (fpNew) this.fpCheck();
       if (pass) ins.x(this);
       if (ins.isIT) {
         if (pass) this.it = this.itNew;
@@ -4329,11 +4483,12 @@
       if (this.timer) this.timer.account(ins, pass, this);
       this.icount++;
       this.pc = this.nextPC;
-      if (pass && ins.fp && !this.fpca) {
-        this.fpca = 1;
-        if (this.exc) this.exc.fpUse(this);
+      if (fpNew && this.exc) this.exc.fpUse(this);
+      if (this.excRet) {
+        const er = this.excRet;
+        this.excRet = 0;
+        if (this.exc) this.exc.ret(this, er);
       }
-      if (this.pc >= 0xffffff00 && this.ipsr && this.exc) this.exc.ret(this);
       return ins;
     }
     run(maxIns) {

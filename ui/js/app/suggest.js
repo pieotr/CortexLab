@@ -43,7 +43,9 @@
       edits.map((x) => ({ s: x.s, e: x.e, t: x.t })),
     ).slice(s, e + edits.reduce((a, x) => a + x.t.length - (x.e - x.s), 0));
   }
-  function declType(scan, src, fn, name) {
+  /** Declared type of a local variable, parameter or global (null when unknown, a pointer or volatile: a volatile
+   *  variable must keep its accesses). */
+  function declType(scan, src, fn, name, globals) {
     const T = scan.T;
     for (const p of fn.params) if (p.name === name) return p.ptr ? null : p.base;
     for (let k = fn.open; k <= fn.close; k++) {
@@ -51,6 +53,7 @@
         let j = k - 1;
         const ty = [];
         while (j > fn.open && T[j].t === 'id' && (C.TYPES.has(T[j].v) || C.QUAL.has(T[j].v) || /_t$/.test(T[j].v))) {
+          if (T[j].v === 'volatile') return null;
           if (!C.QUAL.has(T[j].v)) ty.unshift(T[j].v);
           j--;
         }
@@ -59,7 +62,10 @@
           let q = k;
           while (q > fn.open && T[q].v !== ';' && T[q].v !== '{' && T[q].v !== '}') q--;
           q++;
-          while (T[q] && C.QUAL.has(T[q].v)) q++;
+          while (T[q] && C.QUAL.has(T[q].v)) {
+            if (T[q].v === 'volatile') return null;
+            q++;
+          }
           if (T[q] && (C.TYPES.has(T[q].v) || /_t$/.test(T[q].v)))
             return T[q].v + (T[q + 1] && C.TYPES.has(T[q + 1].v) ? ' ' + T[q + 1].v : '');
           return null;
@@ -67,6 +73,10 @@
         return ty.join(' ');
       }
     }
+    // a global of the file (int total; … total += x[i])
+    const g = globals && (scan.globals || []).find((x) => x.name === name);
+    const head = g ? g.text.split('=')[0] : '';
+    if (g && g.base && !g.isArray && !g.isVolatile && !/\*/.test(head)) return g.base;
     return null;
   }
   const DOUBLE_FN = /^(sqrt|fabs|sin|cos|tan|exp|log|log10|pow|atan|atan2|floor|ceil|fmod|round)$/;
@@ -133,6 +143,14 @@
           C.has(T, bs, be, 'goto');
         const innerLoop = C.has(T, bs, be, 'for') || C.has(T, bs, be, 'while');
         const asg = C.assigned(T, bs, be);
+        // the rewrites test the limit once per 2 or 4 iterations: it must not change in the body and must not be a
+        // call (sizeof is a constant)
+        const limitOk =
+          canon &&
+          !/[A-Za-z_]\w*\s*\(/.test(canon.limit.replace(/\bsizeof\s*\(/g, '(')) &&
+          (canon.limit.match(/[A-Za-z_]\w*/g) || []).every((x) => !asg.has(x));
+        // a loop variable declared before the loop keeps its type and its final value (it may be used after the loop)
+        const initV = canon ? (canon.decl ? `${canon.decl} ` : '') + `${canon.v} = ${canon.start};` : '';
         const line = T[node.si].line;
         const forS = T[node.si].s,
           forE = T[node.ei].e;
@@ -141,7 +159,7 @@
           in2 = in1 + '    ';
         const stmts = node.body.type === 'block' ? node.body.items : [node.body];
         // --- (1) accumulation chain
-        if (canon && !hasJump && !innerLoop && !asg.has(canon.v)) {
+        if (canon && limitOk && !hasJump && !innerLoop && !asg.has(canon.v)) {
           const accs = [];
           for (const st of stmts) {
             if (st.type !== 'expr') continue;
@@ -160,7 +178,11 @@
               }
             return uses === asTarget;
           });
-          const types = okAcc.map((a) => declType(scan, src, fn, a));
+          // an accumulator of unknown type stays as it is (the copies of the body still add to it in order)
+          const typed = okAcc.map((a) => [a, declType(scan, src, fn, a, true)]).filter((x) => x[1]);
+          okAcc.length = 0;
+          okAcc.push(...typed.map((x) => x[0]));
+          const types = typed.map((x) => x[1]);
           const trip = tripOf(canon);
           // floating accumulators: float, or double on a core that computes double in hardware
           const dblAcc = types.some((t) => /\b(double|float64_t)\b/.test(t || ''));
@@ -183,7 +205,7 @@
             q15Pattern(T, stmts[0], canon.v, fn);
           if (isQ15Mac) {
             const { a, b, acc } = isQ15Mac;
-            const repl = `{   /* CortexLab: SMLAD — 2 mnożenia 16×16 + akumulacja w 1 instrukcji */\n${in1}${canon.decl || 'int'} ${canon.v} = ${canon.start};\n${in1}for (; ${canon.v} + 1 ${canon.op} ${canon.limit}; ${canon.v} += 2) {\n${in2}${acc} = (${types[0]})__SMLAD((uint32_t)cl_read_q15x2(&${a}[${canon.v}]), (uint32_t)cl_read_q15x2(&${b}[${canon.v}]), (uint32_t)${acc});\n${in1}}\n${in1}for (; ${canon.v} ${canon.op} ${canon.limit}; ${canon.v}++) {\n${reindent(src.slice(...bodyRange(scan, node.body)), in2)}\n${in1}}\n${ind}}`;
+            const repl = `{   /* CortexLab: SMLAD — 2 mnożenia 16×16 + akumulacja w 1 instrukcji */\n${in1}${initV}\n${in1}for (; ${canon.v} + 1 ${canon.op} ${canon.limit}; ${canon.v} += 2) {\n${in2}${acc} = (${types[0]})__SMLAD((uint32_t)cl_read_q15x2(&${a}[${canon.v}]), (uint32_t)cl_read_q15x2(&${b}[${canon.v}]), (uint32_t)${acc});\n${in1}}\n${in1}for (; ${canon.v} ${canon.op} ${canon.limit}; ${canon.v}++) {\n${reindent(src.slice(...bodyRange(scan, node.body)), in2)}\n${in1}}\n${ind}}`;
             out.push({
               rule: 'smlad',
               impact: core.mve ? 'średni' : 'duży',
@@ -215,7 +237,7 @@
               rename.push(m);
             }
             okAcc.forEach((a, i) =>
-              decls.push(`${types[i] || 'float'} ${rename.map((m) => m[a] + ' = ' + zeroFor(types[i])).join(', ')};`),
+              decls.push(`${types[i]} ${rename.map((m) => m[a] + ' = ' + zeroFor(types[i])).join(', ')};`),
             );
             const [bS, bE] = bodyRange(scan, node.body);
             const copies = [];
@@ -225,7 +247,7 @@
               copies.push(hasDecl ? `${in2}{\n${reindent(body, in2 + '    ')}\n${in2}}` : reindent(body, in2));
             }
             const combine = okAcc.map((a) => `${in1}${a} += ${rename.map((m) => m[a]).join(' + ')};`).join('\n');
-            const repl = `{   /* CortexLab: unroll ×${K} + ${K} niezależne akumulatory */\n${in1}${canon.decl || 'int'} ${canon.v} = ${canon.start};\n${in1}${decls.join('\n' + in1)}\n${in1}for (; ${canon.v} + ${K - 1} ${canon.op} ${canon.limit}; ${canon.v} += ${K}) {\n${copies.join('\n')}\n${in1}}\n${combine}\n${in1}for (; ${canon.v} ${canon.op} ${canon.limit}; ${canon.v}++) {\n${reindent(src.slice(bS, bE), in2)}\n${in1}}\n${ind}}`;
+            const repl = `{   /* CortexLab: unroll ×${K} + ${K} niezależne akumulatory */\n${in1}${initV}\n${in1}${decls.join('\n' + in1)}\n${in1}for (; ${canon.v} + ${K - 1} ${canon.op} ${canon.limit}; ${canon.v} += ${K}) {\n${copies.join('\n')}\n${in1}}\n${combine}\n${in1}for (; ${canon.v} ${canon.op} ${canon.limit}; ${canon.v}++) {\n${reindent(src.slice(bS, bE), in2)}\n${in1}}\n${ind}}`;
             // the chain instruction: acc += a * b becomes a fused multiply-add (GCC and clang contract it by default)
             const mac = stmts.some((st) => C.has(T, st.si, st.ei, '*'));
             const sfx = dblAcc ? '.F64' : '';
@@ -271,7 +293,7 @@
               const body = substVar(src, scan, bS, bE, canon.v, c, null);
               copies.push(hasDecl ? `${in2}{\n${reindent(body, in2 + '    ')}\n${in2}}` : reindent(body, in2));
             }
-            const repl = `{   /* CortexLab: unroll ×${K} */\n${in1}${canon.decl || 'int'} ${canon.v} = ${canon.start};\n${in1}for (; ${canon.v} + ${K - 1} ${canon.op} ${canon.limit}; ${canon.v} += ${K}) {\n${copies.join('\n')}\n${in1}}\n${in1}for (; ${canon.v} ${canon.op} ${canon.limit}; ${canon.v}++) {\n${reindent(src.slice(bS, bE), in2)}\n${in1}}\n${ind}}`;
+            const repl = `{   /* CortexLab: unroll ×${K} */\n${in1}${initV}\n${in1}for (; ${canon.v} + ${K - 1} ${canon.op} ${canon.limit}; ${canon.v} += ${K}) {\n${copies.join('\n')}\n${in1}}\n${in1}for (; ${canon.v} ${canon.op} ${canon.limit}; ${canon.v}++) {\n${reindent(src.slice(bS, bE), in2)}\n${in1}}\n${ind}}`;
             out.push({
               rule: 'unroll',
               impact: v6m ? 'mały' : 'średni',
@@ -488,12 +510,15 @@
     // acc += (cast)a[i] * b[i];
     const tk = T.slice(st.si, st.ei + 1).map((t) => t.v);
     const s = tk.join(' ');
-    const m = s.match(/^(\w+) \+= (?:\( \w+ \) )?(\w+) \[ (\w+) \] \* (?:\( \w+ \) )?(\w+) \[ (\w+) \] ;$/);
-    if (!m || m[3] !== v || m[5] !== v) return null;
-    const pa = fn.params.find((p) => p.name === m[2]),
-      pb = fn.params.find((p) => p.name === m[4]);
+    const m = s.match(/^(\w+) \+= (?:\( (\w+) \) )?(\w+) \[ (\w+) \] \* (?:\( (\w+) \) )?(\w+) \[ (\w+) \] ;$/);
+    if (!m || m[4] !== v || m[7] !== v) return null;
+    // SMLAD multiplies signed halves: a cast to an unsigned, narrower or floating type gives other products
+    const SIGNED = /^(int|signed|short|long|int16_t|int32_t|int64_t|q15_t|q31_t|q63_t)$/;
+    if ((m[2] && !SIGNED.test(m[2])) || (m[5] && !SIGNED.test(m[5]))) return null;
+    const pa = fn.params.find((p) => p.name === m[3]),
+      pb = fn.params.find((p) => p.name === m[6]);
     if (!pa || !pb || C.elemType(pa.base) !== 'i16' || C.elemType(pb.base) !== 'i16') return null;
-    return { acc: m[1], a: m[2], b: m[4] };
+    return { acc: m[1], a: m[3], b: m[6] };
   }
 
   // programowa arytmetyka zmiennoprzecinkowa (libgcc / compiler-rt) i funkcje double z libm
@@ -501,6 +526,9 @@
     /^__aeabi_(([fd](add|sub|rsub|mul|div|neg|cmp\w*|2\w+))|c[fd]r?cmp\w*|[iul]2[fd]|u[il]2[fd])$|^__(add|sub|mul|div|neg)[sd]f3$|^__(eq|ne|lt|le|gt|ge|unord|cmp)[sd]f2$|^__(fix|fixuns)[sd]f\w+$|^__float\w*[sd]f$|^__extendsfdf2$|^__truncdfsf2$|^__ieee754_\w+$/;
   const LIBM_D =
     /^(sqrt|sin|cos|tan|exp|log|log10|pow|atan|atan2|floor|ceil|fmod|round|asin|acos|sinh|cosh|tanh|hypot)$/;
+  // int64 <-> float/double: a call also with an FPU, VCVT converts only 32-bit integers (Armv7-M ARM DDI 0403E
+  // A7.7.225, Armv8-M ARM DDI 0553); the same names as SOFT.CVT64 in elfan.js
+  const CVT64_FN = /^__aeabi_(u?l2[fd]|[fd]2u?lz)$|^__float(un)?di[sd]f$|^__fix(uns)?[sd]fdi$/;
 
   /** Profile-driven hints (from the emulator run of the selected build). They describe the selected benchmark (its
    *  measurement window); the whole run also counts start-up, data copies, tests and output, so it is used only when
@@ -518,8 +546,31 @@
     const where = `Build ${U.esc(prof.label || '')}, ${b ? 'benchmark „' + U.esc(b.name) + '”' : 'cały przebieg programu: start, testy i wyjście też się liczą'}.`;
     const k = core,
       cn = cname(k);
-    const soft = funcs.filter((f) => SOFT_FN.test(f.name) || (k.hasFPU && !k.hasDP && LIBM_D.test(f.name)));
+    // with an FPU, libm internals of float (and with double on the FPU, of double) are FPU code, not emulation
+    const isSoft = (n) =>
+      k.hasFPU && CVT64_FN.test(n)
+        ? false
+        : /^__ieee754_/.test(n)
+          ? !k.hasFPU || (!k.hasDP && !/f$/.test(n))
+          : SOFT_FN.test(n) || (k.hasFPU && !k.hasDP && LIBM_D.test(n));
+    const soft = funcs.filter((f) => isSoft(f.name));
     const softCyc = soft.reduce((a, f) => a + f.self, 0);
+    const cvt = k.hasFPU ? funcs.filter((f) => CVT64_FN.test(f.name)) : [];
+    const cvtCyc = cvt.reduce((a, f) => a + f.self, 0);
+    if (cvtCyc > 0.05 * tot)
+      out.push({
+        rule: 'prof-cvt64',
+        impact: cvtCyc > 0.15 * tot ? 'duży' : 'średni',
+        title: `${U.fmt((100 * cvtCyc) / tot, 0)}% cykli ${scope} w konwersjach long long ↔ float/double`,
+        line: 0,
+        why: `${where} Czas zajmują <code>${U.esc(
+          cvt
+            .map((f) => f.name)
+            .slice(0, 4)
+            .join(', '),
+        )}</code>. FPU ${cname(k)} zamienia na float i double tylko liczby 32-bitowe (<code>VCVT</code>), więc konwersja z <code>int64_t</code>/<code>uint64_t</code> albo do nich to wywołanie funkcji. Jeśli zakres wartości na to pozwala, konwertuj liczbę 32-bitową.`,
+        code: null,
+      });
     if (softCyc > 0.05 * tot) {
       const names = soft.map((f) => f.name);
       const dbl = names.some((n) =>

@@ -41,11 +41,19 @@ test('categories from source paths', () => {
     ['/build/newlib/libc/string/memcpy.c', 'lib'],
     ['/build/gcc/libgcc/config/arm/ieee754-df.S', 'lib'],
     ['/opt/cortexlab/runtime/cl_harness.c', 'harness'],
+    // clang builds: CortexLab's soft-float and libc stand in for compiler-rt and newlib
+    ['/opt/cortexlab/runtime/clang/cl_softfloat_min.c', 'lib'],
+    ['cl_libc_min.c', 'lib'],
     ['src/testy.c', 'harness'],
     ['libc_a-findfp.o', 'lib'],
+    ['/src/newlib-cygwin/newlib/libm/math/s_sin.c', 'lib'],
+    ['Core/ThreadSafe/newlib_lock_glue.c', 'lib'],
   ];
   for (const [p, cat] of cases) assert.equal((EA.classifyPath(p) || { cat: 'none' }).cat, cat, p);
   assert.equal(EA.classifyPath('/home/a/proj/Core/Src/main.c'), null, 'own code matches no library rule');
+  // a file name with "newlib" in it is not the library (tests/firmware/src/t_newlib.c was counted as newlib)
+  assert.equal(EA.classifyPath('/home/a/tests/firmware/src/t_newlib.c'), null);
+  assert.equal(EA.classifyPath('Core/Src/newlib_stubs.c'), null);
 });
 
 test('categories from names when there is no debug info', () => {
@@ -235,7 +243,7 @@ int main(void) { static int buf[8]; return process(buf, 8, 3); }
 `,
   'proj/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_gpio.c': `int HAL_Toggle(int v) { return v ^ 1; }`,
 };
-function buildTiny(cc, args, src) {
+function buildTiny(cc, args, src, libs) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-elfan-'));
   const files = [];
   for (const [rel, code] of Object.entries(src || SRC)) {
@@ -245,7 +253,7 @@ function buildTiny(cc, args, src) {
     files.push(rel);
   }
   const out = path.join(dir, 'tiny.elf');
-  const r = spawnSync(cc, [...args, '-g', '-nostdlib', '-Wl,-e,main', '-o', out, ...files], {
+  const r = spawnSync(cc, [...args, '-g', '-nostdlib', '-Wl,-e,main', '-o', out, ...files, ...(libs || [])], {
     cwd: dir,
     encoding: 'utf8',
   });
@@ -543,3 +551,78 @@ int main(void) { static int b[16]; return process(b, 16); }`,
     assert.equal(A.unsup.unknown, 0);
   },
 );
+
+test('core from build attributes: GCC records only the architecture; FPv5 on Armv7E-M is a Cortex-M7', () => {
+  const m = { cpu: '7E-M', arch: 'v7E-M', profile: 'M', fp: 8, fpUse: 0, vfpArgs: 1 };
+  let d = EA.detectCore({ attrs: m });
+  assert.deepEqual([d.name, d.model, d.exact], ['Cortex-M7', 'm7', true]);
+  d = EA.detectCore({ attrs: Object.assign({}, m, { fpUse: 1 }) }); // -mfpu=fpv5-sp-d16 (STM32F746)
+  assert.equal(d.model, 'm7');
+  d = EA.detectCore({ attrs: Object.assign({}, m, { fp: 6, fpUse: 1 }) }, 'm7'); // FPv4-SP: Cortex-M4
+  assert.deepEqual([d.model, d.exact], ['m4', false]);
+  // without an FPU the ELF fits both: the core chosen in the settings decides
+  d = EA.detectCore({ attrs: Object.assign({}, m, { fp: 0, fpUse: 0, vfpArgs: 0 }) }, 'm7');
+  assert.deepEqual([d.model, d.exact], ['m7', false]);
+  d = EA.detectCore({ attrs: { cpu: '6S-M', arch: 'v6S-M', profile: 'M' } }, 'm0p');
+  assert.equal(d.model, 'm0p');
+  d = EA.detectCore({ attrs: { cpu: '6S-M', arch: 'v6S-M', profile: 'M' } }, 'm33');
+  assert.equal(d.model, 'm0', 'a core of another architecture is not used');
+});
+
+const FP_SRC = {
+  'proj/Core/Src/main.c': `#include <stdint.h>
+float sum64(const int64_t *x, int n) { float s = 0; for (int i = 0; i < n; i++) s += (float)x[i]; return s; }
+double sum64d(const int64_t *x, int n) { double s = 0; for (int i = 0; i < n; i++) s += (double)x[i]; return s; }
+double dsum(const double *x, int n) { double s = 0; for (int i = 0; i < n; i++) s += x[i] * 0.5; return s; }
+int32_t dotq(const int16_t *a, const int16_t *b, int n) { int32_t s = 0; for (int i = 0; i < n; i++) s += a[i] * b[i]; return s; }
+int main(void) {
+  static int64_t b[8]; static double d[8]; static int16_t q[8];
+  return (int)sum64(b, 8) + (int)sum64d(b, 8) + (int)dsum(d, 8) + dotq(q, q, 8);
+}`,
+};
+test(
+  'FPU use from the build attributes: int64 conversions, soft-float builds, M33 without DSP',
+  { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
+  () => {
+    const run = (cpu, core) => {
+      const elf = buildTiny('arm-none-eabi-gcc', [...cpu, '-mthumb', '-O2'], FP_SRC, ['-lgcc']);
+      return { elf, A: EA.analyze(elf, { core: CL.Timing.CORES[core || EA.coreIdFor(elf)] }) };
+    };
+    const rules = (A, fn) => A.suggestions.filter((s) => s.fn === fn).map((s) => s.rule);
+    // M4F: VCVT converts only 32-bit integers, so __aeabi_l2f is a call with the FPU; it is not "soft float"
+    const { A } = run(['-mcpu=cortex-m4', '-mfloat-abi=hard', '-mfpu=fpv4-sp-d16']);
+    assert.ok(rules(A, 'sum64').includes('loop-cvt64'));
+    assert.ok(!rules(A, 'sum64').includes('loop-soft-float'), 'not: "the build uses -mfloat-abi=soft"');
+    const sd = A.suggestions.find((s) => s.fn === 'dsum' && s.rule === 'loop-soft-double');
+    assert.ok(sd && /tylko float/.test(sd.why));
+    // M7 with FPv5-D16: double on the FPU; only the int64 conversion is a call
+    let r = run(['-mcpu=cortex-m7', '-mfloat-abi=hard', '-mfpu=fpv5-d16']);
+    assert.equal(EA.detectCore(r.elf).model, 'm7');
+    assert.ok(rules(r.A, 'sum64d').includes('loop-cvt64'));
+    assert.ok(!r.A.suggestions.some((s) => s.rule === 'loop-soft-double'));
+    // M7 built soft-float, analysed on the M7 model: the FPU computes double, but this build does not use it
+    r = run(['-mcpu=cortex-m7', '-mfloat-abi=soft'], 'm7');
+    const sd7 = r.A.suggestions.find((s) => s.fn === 'dsum' && s.rule === 'loop-soft-double');
+    assert.ok(sd7 && /nie używa FPU/.test(sd7.why) && !/tylko float/.test(sd7.why), sd7 && sd7.why);
+    assert.ok(rules(r.A, 'sum64').includes('loop-soft-float'));
+    // Cortex-M33 without the DSP extension: no SMLAD advice; the attribute decides
+    r = run(['-mcpu=cortex-m33+nodsp', '-mfloat-abi=hard', '-mfpu=fpv5-sp-d16']);
+    assert.equal(r.elf.attrs.dsp, 0);
+    assert.ok(!rules(r.A, 'dotq').includes('loop-q15'));
+    r.elf.attrs.dsp = 1;
+    const B = EA.analyze(r.elf, { core: CL.Timing.CORES.m33 });
+    assert.ok(rules(B, 'dotq').includes('loop-q15'), 'same code with Tag_DSP_extension');
+  },
+);
+
+test('run-time ABI helper names (RTABI32 floating-point helpers, incl. compares that return flags)', () => {
+  const S = EA.SOFT;
+  for (const n of ['__aeabi_dadd', '__aeabi_cdcmple', '__aeabi_cdrcmple', '__aeabi_cdcmpeq', '__aeabi_d2f', '__adddf3'])
+    assert.match(n, S.D);
+  for (const n of ['__aeabi_fmul', '__aeabi_cfcmple', '__aeabi_cfrcmple', '__aeabi_cfcmpeq', '__aeabi_f2iz'])
+    assert.match(n, S.F);
+  for (const n of ['__aeabi_l2f', '__aeabi_ul2d', '__aeabi_f2lz', '__aeabi_d2ulz', '__floatdisf', '__fixunsdfdi'])
+    assert.match(n, S.CVT64);
+  for (const n of ['__aeabi_i2f', '__aeabi_d2iz', '__aeabi_f2d']) assert.doesNotMatch(n, S.CVT64);
+  for (const n of ['__aeabi_uidiv', '__aeabi_idivmod', '__aeabi_uldivmod', '__udivmoddi4']) assert.match(n, S.DIV);
+});

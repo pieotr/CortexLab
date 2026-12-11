@@ -205,20 +205,26 @@
               t |= (bt & 0x7f) << sh;
               sh += 7;
             } while (bt & 0x80);
-            if (t === 4 || t === 5 || t === 67 || t === 32) {
+            // parameter type (Addenda to the ABI, "Coding extensibility and compatibility"): tags 1-32 one by
+            // one (4, 5: NTBS; 32 Tag_compatibility: ULEB128 flag + NTBS vendor), above 32 odd = NTBS, even = ULEB128
+            const ntbs = () => {
               const str = cstrAt(b, p);
-              p += str.length + 1;
-              out[t] = str;
-            } else {
+              p += new TextEncoder().encode(str).length + 1;
+              return str;
+            };
+            const ul = () => {
               let v = 0;
               sh = 0;
               do {
                 bt = b[p++];
-                v |= (bt & 0x7f) << sh;
+                v += (bt & 0x7f) * 2 ** sh;
                 sh += 7;
               } while (bt & 0x80);
-              out[t] = v;
-            }
+              return v;
+            };
+            if (t === 4 || t === 5 || (t > 32 && t & 1)) out[t] = ntbs();
+            else if (t === 32) out[t] = { flag: ul(), vendor: ntbs() };
+            else out[t] = ul();
           }
         }
         p = end;
@@ -259,7 +265,8 @@
     let p = 0;
     const rows = [],
       files = [],
-      fileIndex = new Map();
+      fileIndex = new Map(),
+      unitFile = new Map(); // line program offset → its primary source (DWARF 5 file 0)
     const uleb = () => {
       let r = 0,
         s = 0,
@@ -412,9 +419,12 @@
             )
           : -1,
       );
+      if (ver >= 5 && fidx[0] >= 0) unitFile.set(unitOff, files[fidx[0]]);
       p = progStart;
+      // DWARF 5 numbers files from 0, but the file register still starts at 1 (DWARF 5, 6.2.2, Table 6.4);
+      // clang (LTO) emits rows in file 1 without DW_LNS_set_file, and file 0 is then another source
       let addr = 0,
-        file = ver >= 5 ? 0 : 1,
+        file = 1,
         line = 1,
         isStmt = defStmt;
       const emit = () => {
@@ -444,7 +454,7 @@
               rows.push([addr >>> 0, -2, 0, unitOff]);
               seqStart = rows.length;
               addr = 0;
-              file = ver >= 5 ? 0 : 1;
+              file = 1;
               line = 1;
               isStmt = defStmt;
             } else if (sub === 2) {
@@ -496,6 +506,7 @@
     rows.sort((a, b) => a[0] - b[0] || (b[1] === -2) - (a[1] === -2));
     elf.lines = rows;
     elf.lineFiles = files;
+    elf.lineUnitFile = unitFile;
   }
 
   // ---------------------------------------------------------------- DWARF .debug_info: compile units
@@ -737,6 +748,16 @@
     return { file: elf.lineFiles[r[1]] || '?', line: r[2], unit: r[3] };
   }
 
+  /** Primary source file of the compile unit that owns a line program (unit = offset of the program, as in the rows):
+   *  DWARF 5 file 0 of the program, else DW_AT_name of the unit from .debug_info; '' when unknown. */
+  function unitSource(elf, unit) {
+    const f = elf.lineUnitFile && elf.lineUnitFile.get(unit);
+    if (f) return f;
+    const u = (elf.units || []).find((x) => x.stmtList === unit);
+    if (!u || !u.name) return '';
+    return u.name.startsWith('/') || /^[A-Za-z]:/.test(u.name) || !u.compDir ? u.name : u.compDir + '/' + u.name;
+  }
+
   /** Compile unit (from .debug_info) whose line program covers addr, or null. */
   function unitAt(elf, addr) {
     const lf = lineFor(elf, addr);
@@ -829,6 +850,7 @@
     parseELF,
     lineFor,
     unitAt,
+    unitSource,
     funcAt,
     sym,
     codeRanges,

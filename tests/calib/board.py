@@ -40,6 +40,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -100,6 +101,110 @@ ACTLR_DISFOLD, ACTLR_DISOOFP = 1 << 2, 1 << 9
 ACTLR_PASSES = {
     ACTLR_DISOOFP: ("DISOOFP", "fpOoo=0"),
     ACTLR_DISFOLD: ("DISFOLD", "itFold=0"),
+}
+
+# ---- NUCLEO-G474RE program (tests/calib/board/g474.c): block version 2 ---------------------------------------------
+# Version 2 = header of version 1 + extension g4_ext_t (32 words) + 9 phase descriptors g4_phase_t (16 words each)
+# + data of the phases (offset/words in the descriptor). Field order must match the structs in g474.c (tested).
+G4_VERSION = 2
+G4_BOARD = 0x34373447  # "G474"
+G4_DEV_ID = 0x469  # DBGMCU_IDCODE.DEV_ID of category 3 (STM32G471/473/474/483/484), RM0440 47.6.1
+G4_BOARD_ID = "nucleo-g474re"
+G4_BOARD_NAME = "NUCLEO-G474RE"
+G4_EXT_WORDS, G4_PH_WORDS = 32, 16
+G4_EXT_FIELDS = (  # noqa: SIM905
+    "board ext_size nphases phase_size block_words idcode flash_optr flash_hash hash_addr hash_size mb_flags "
+    "phase_mask clk_status rcc_cr rcc_cfgr rcc_pllcfgr pwr_cr5 uart_brr uart_kclk fpccr_reset kern_names_addr "
+    "kern_names_size irq_names_addr irq_names_size nkern nirq ccm_code sram_code systick_load uart_status "
+    "reserved0 reserved1"
+).split()
+G4_PHASE_FIELDS = (  # noqa: SIM905
+    "id kind status hclk acr code npasses nreps nitems offset words cycles actlr0 actlr1 actlr2 aux"
+).split()
+assert len(G4_EXT_FIELDS) == G4_EXT_WORDS and len(G4_PHASE_FIELDS) == G4_PH_WORDS
+G4_PHASES = ("A", "B", "G", "H16", "C", "D", "E", "F", "H170")  # g474.c: enum PH_A … PH_H170 (run order)
+G4_KINDS = {1: "calib", 2: "irq", 3: "kern"}
+G4_STATUS = {
+    0: "nie wykonana",
+    1: "OK",
+    2: "pominięta (maska faz)",
+    3: "pominięta: zegar 170 MHz nie ustawiony",
+    4: "pominięta: FLASH_ACR nie przyjął wartości",
+}
+G4_CLK = {
+    0: "nie próbowano",
+    1: "OK (PLL 170 MHz, boost, LATENCY 4)",
+    2: "HSI16 nie gotowy albo SYSCLK nie z HSI16",
+    3: "regulator nie w zakresie 1",
+    4: "LATENCY 4 nie przyjęte",
+    5: "PLL nie zsynchronizował się",
+    6: "SYSCLK nie przełączył się na PLL",
+    7: "preskaler AHB nie przyjęty",
+}
+G4_UART = {0: "nieużywany", 1: "OK", 2: "nadajnik nie potwierdził włączenia (TEACK)", 3: "nadajnik nie wysyła (TXE)"}
+MB_F_PHASES, MB_F_NOUART = 1 << 4, 1 << 5
+# phase G: item names and the item whose value is the measurement overhead (net = raw - raw[base]; "LOAD": SysTick
+# LOAD + 1 cycles of the counter; None: no subtraction) — g4_irq_names and g4_irq_base in g474.c
+G4_IRQ_ITEMS = (
+    ("cpsie_base", None),
+    ("ret_base", None),
+    ("entry", "cpsie_base"),
+    ("exit", "ret_base"),
+    ("tail", "ret_base"),
+    ("tail_exit", "ret_base"),
+    ("preempt", "cpsie_base"),
+    ("preempt_exit", "ret_base"),
+    ("fp_entry_lazy", "cpsie_base"),
+    ("fp_exit_lazy", "ret_base"),
+    ("fp_lazy_save", "fp_use_nolazy"),
+    ("fp_use_nolazy", None),
+    ("fp_exit_saved", "ret_base"),
+    ("fp_entry_full", "cpsie_base"),
+    ("fp_exit_full", "ret_base"),
+    ("fp_entry_aspen0", "cpsie_base"),
+    ("systick", "LOAD"),
+)
+G4_IRQ_INFO = {
+    "cpsie_base": "narzut: CPSIE i odczyt CYCCNT bez przerwania",
+    "ret_base": "narzut: wywołanie procedury z odczytem CYCCNT i powrót (BX LR)",
+    "entry": "wejście w przerwanie (ramka podstawowa)",
+    "exit": "wyjście z przerwania do wątku",
+    "tail": "tail-chaining do drugiego oczekującego przerwania",
+    "tail_exit": "wyjście po tail-chainingu",
+    "preempt": "wywłaszczenie przez przerwanie o wyższym priorytecie",
+    "preempt_exit": "powrót z wywłaszczenia do pierwszej procedury",
+    "fp_entry_lazy": "wejście z FPCA = 1, LSPEN = 1 (miejsce na rejestry FPU, bez zapisu)",
+    "fp_exit_lazy": "wyjście z ramki FPU bez zapisanych rejestrów",
+    "fp_lazy_save": "pierwsza instrukcja FPU w procedurze: leniwy zapis S0–S15, FPSCR",
+    "fp_use_nolazy": "ta sama instrukcja FPU bez zaległego zapisu (narzut)",
+    "fp_exit_saved": "wyjście z ramki FPU z zapisanymi rejestrami",
+    "fp_entry_full": "wejście z FPCA = 1, LSPEN = 0 (pełny zapis rejestrów FPU)",
+    "fp_exit_full": "wyjście z pełnej ramki FPU",
+    "fp_entry_aspen0": "ASPEN = 0: instrukcja FPU nie ustawia FPCA, ramka podstawowa",
+    "systick": "SysTick: od włączenia licznika do procedury (minus LOAD + 1)",
+}
+G4_KERNELS = (  # noqa: SIM905 — g4_kern_names in g474_kernels.c
+    "dot_q15_c fir_f32_c biquad_f32_c matmul_f32_c crc32_bitwise fib_rec copy_xor insertion_sort "
+    "cmsis_dot_prod_q15 cmsis_fir_f32 cmsis_cfft_f32_64 cmsis_biquad_df1_f32"
+).split()
+G4_NONE = 0xFFFFFFFF  # phase G: the event did not happen
+# what each phase measures and what it is compared with (docs/calibration.md, "NUCLEO-G474RE")
+G4_PHASE_INFO = {
+    "A": (
+        "16 MHz (HSI16), 0 WS, I/D-cache ART jak po resecie, kod we flashu; przebiegi zwykły, DISOOFP, DISFOLD",
+        "model idealny (expected.json)",
+    ),
+    "B": ("16 MHz, 0 WS, prefetch i I/D-cache wyłączone", "model idealny (= faza A)"),
+    "G": (
+        "wyjątki przy 16 MHz, 0 WS: wejście, wyjście, tail-chaining, wywłaszczenie, leniwe FPU, SysTick",
+        "emulator (model NVIC)",
+    ),
+    "H16": ("kernele C i CMSIS-DSP przy 16 MHz, 0 WS", "emulator, model idealny"),
+    "C": ("170 MHz (PLL, boost), 4 WS, ART: prefetch, I-cache, D-cache", "emulator: flash ws=4 z ART"),
+    "D": ("170 MHz, 4 WS, ART wyłączony", "emulator: flash ws=4 bez ART"),
+    "E": ("170 MHz, kod przypadków w CCM SRAM (0x1000_0000), dane w SRAM1", "model idealny (= faza A)"),
+    "F": ("170 MHz, kod przypadków w SRAM1 (0x2000_C000, magistrala S)", "tylko raport: różnica względem fazy A"),
+    "H170": ("kernele przy 170 MHz, 4 WS, ART", "emulator: flash ws=4 z ART"),
 }
 
 # ---- cores -------------------------------------------------------------------------------------------------------
@@ -338,8 +443,13 @@ def symbol_at(symbols: dict, addr: int) -> str | None:
 
 
 # ================================================================================================ result block
-def decode_block(data: bytes, names_blob: bytes | None) -> dict:
-    """Decode the result block (bytes read from BLOCK_ADDR) and the name blob (bytes from names_addr)."""
+def decode_block(
+    data: bytes, names_blob: bytes | None, kern_names: bytes | None = None, irq_names: bytes | None = None
+) -> dict:
+    """Decode the result block (bytes read from BLOCK_ADDR) and the name blob (bytes from names_addr).
+
+    Version 1: generic program (board.c). Version 2: NUCLEO-G474RE program (g474.c), with the names of the kernels
+    and of the items of phase G (kern_names, irq_names; G4_KERNELS / G4_IRQ_ITEMS when missing)."""
     if len(data) < HEADER_SIZE:
         raise CalibError(f"Za mało danych bloku wyników ({len(data)} B, potrzeba {HEADER_SIZE}).")
     h = dict(zip(BLOCK_FIELDS, struct.unpack_from(f"<{len(BLOCK_FIELDS)}I", data, 0), strict=True))
@@ -348,6 +458,8 @@ def decode_block(data: bytes, names_blob: bytes | None) -> dict:
             f"Brak bloku wyników pod 0x{BLOCK_ADDR:08X} (magic 0x{h['magic']:08X}): program kalibracyjny "
             "nie wystartował albo na płytce jest inny program."
         )
+    if h["version"] == G4_VERSION and h["header_size"] == HEADER_SIZE:
+        return decode_block_v2(data, h, names_blob, kern_names, irq_names)
     if h["version"] != CB_VERSION or h["header_size"] != HEADER_SIZE:
         raise CalibError(
             f"Nieznana wersja bloku wyników ({h['version']}, nagłówek {h['header_size']} B): zaktualizuj board.py."
@@ -370,7 +482,248 @@ def decode_block(data: bytes, names_blob: bytes | None) -> dict:
             reps = [vals[(p * nreps + r) * ncases + i] for r in range(nreps) if (p * nreps + r) * ncases + i < have]
             cases[n] = reps
         passes.append({"index": p, "req": req, "actlr": h[f"pass_actlr{p}"] if p < 4 else 0, "cases": cases})
-    return {"header": h, "core": core, "names": names, "passes": passes, "complete": have == nvals}
+    return {"header": h, "version": 1, "core": core, "names": names, "passes": passes, "complete": have == nvals}
+
+
+def blob_names(blob: bytes | None, n: int, default: list[str] | tuple[str, ...] = ()) -> list[str]:
+    """n names from a blob of NUL-terminated strings; missing ones from default, else numbered."""
+    names = [x.decode("ascii", "replace") for x in blob.split(b"\0")[:n]] if blob else []
+    names += [default[i] if i < len(default) else f"#{i}" for i in range(len(names), n)]
+    return names
+
+
+def phase_id(word: int) -> str:
+    """Phase name packed as up to 4 ASCII characters (g474.c: g4_header_init)."""
+    return struct.pack("<I", word).split(b"\0")[0].decode("ascii", "replace")
+
+
+def decode_block_v2(
+    data: bytes, h: dict, names_blob: bytes | None, kern_names: bytes | None, irq_names: bytes | None
+) -> dict:
+    """Block version 2 (g474.c): header, extension, phase descriptors, data of the phases."""
+    ext_off = HEADER_SIZE
+    ph_off = ext_off + 4 * G4_EXT_WORDS
+    if len(data) < ph_off:
+        raise CalibError(f"Za mało danych bloku wersji 2 ({len(data)} B, potrzeba co najmniej {ph_off}).")
+    ext = dict(zip(G4_EXT_FIELDS, struct.unpack_from(f"<{G4_EXT_WORDS}I", data, ext_off), strict=True))
+    if ext["board"] != G4_BOARD or ext["ext_size"] != 4 * G4_EXT_WORDS or ext["phase_size"] != 4 * G4_PH_WORDS:
+        raise CalibError(
+            f"Blok wersji 2 nieznanego programu (płytka 0x{ext['board']:08X}, rozszerzenie {ext['ext_size']} B): "
+            "zaktualizuj board.py."
+        )
+    nph = min(ext["nphases"], 32)
+    if len(data) < ph_off + nph * 4 * G4_PH_WORDS:
+        raise CalibError(f"Za mało danych bloku wersji 2 ({len(data)} B): brak opisów faz.")
+    nwords = len(data) // 4
+    words = struct.unpack_from(f"<{nwords}I", data, 0)
+    core = data[32:40].split(b"\0")[0].decode("ascii", "replace")
+    names = blob_names(names_blob, h["ncases"])
+    knames = blob_names(kern_names, ext["nkern"], G4_KERNELS)
+    inames = blob_names(irq_names, ext["nirq"], [n for n, _ in G4_IRQ_ITEMS])
+    phases = []
+    complete = True
+    for p in range(nph):
+        d = dict(zip(G4_PHASE_FIELDS, words[(ph_off // 4) + p * G4_PH_WORDS :][:G4_PH_WORDS], strict=True))
+        ph = {
+            "id": phase_id(d["id"]),
+            "kind": G4_KINDS.get(d["kind"], str(d["kind"])),
+            "status": d["status"],
+            "desc": d,
+            "complete": False,
+        }
+        off, nreps, nitems = d["offset"], d["nreps"], d["nitems"]
+        if d["status"] == 1 and off + d["words"] <= nwords and nreps:
+            ph["complete"] = True
+            if ph["kind"] == "calib":
+                ph["passes"] = []
+                for ps in range(min(d["npasses"], 3)):
+                    cases = {
+                        n: [words[off + (ps * nreps + r) * nitems + i] for r in range(nreps)]
+                        for i, n in enumerate(names[:nitems])
+                    }
+                    ph["passes"].append({"index": ps, "actlr": d[f"actlr{ps}"], "cases": cases})
+            elif ph["kind"] == "irq":
+                ph["items"] = {n: [words[off + r * nitems + i] for r in range(nreps)] for i, n in enumerate(inames)}
+            elif ph["kind"] == "kern":
+                ph["kernels"] = {
+                    n: {
+                        "cycles": [words[off + k * (nreps + 1) + r] for r in range(nreps)],
+                        "checksum": words[off + k * (nreps + 1) + nreps],
+                    }
+                    for k, n in enumerate(knames[:nitems])
+                }
+        elif d["status"] == 1:
+            complete = False  # block read too short
+        phases.append(ph)
+    # phase A in the shape of version 1 (compare(), suggestions, ACTLR effects)
+    pa = next((ph for ph in phases if ph["id"] == "A"), None)
+    passes = []
+    if pa and pa.get("passes"):
+        for ps in pa["passes"]:
+            req = h[f"pass_req{ps['index']}"]
+            passes.append({"index": ps["index"], "req": req, "actlr": ps["actlr"], "cases": ps["cases"]})
+    return {
+        "header": h,
+        "version": 2,
+        "ext": ext,
+        "core": core,
+        "names": names,
+        "kern_names": knames,
+        "irq_names": inames,
+        "phases": phases,
+        "passes": passes,
+        "complete": complete and h["state"] == 3,
+    }
+
+
+# ---- NUCLEO-G474RE: UART log, mailbox, program identity ----------------------------------------------------------
+UART_RE = re.compile(r"CLCB2 (BEGIN|R|D|E|END)\b([0-9A-Fa-f ]*)")
+
+
+def crc32_words(words: list[int], crc: int = 0) -> int:
+    """CRC-32 (zlib, IEEE 802.3) of 32-bit words in little-endian order: g474.c g4_crc."""
+    return zlib.crc32(struct.pack(f"<{len(words)}I", *words), crc) & 0xFFFFFFFF
+
+
+def parse_uart_log(text: str) -> dict:
+    """Memory dump of the G474 program ("CLCB2 …" lines of g474.c g4_dump) from a saved terminal log.
+
+    Every D line ends with the CRC-32 of its address and words, every region with the CRC-32 of all its words. The
+    newest dump whose regions all check is used; a damaged or missing line is taken from another dump in the log
+    (button B1 prints the results again) when the CRC of the whole region then matches. Returns
+    {"regions": {address: bytes}, "dumps", "used", "repaired", "errors"}; CalibError when no dump is usable.
+    """
+    dumps: list[dict] = []
+    errors: list[str] = []
+    cur = reg = None
+    for lineno, line in enumerate(text.replace("\r", "\n").split("\n"), 1):
+        m = UART_RE.search(line)
+        if not m:
+            continue
+        kind, rest = m.group(1), m.group(2).split()
+        try:
+            vals = [int(x, 16) for x in rest]
+        except ValueError:
+            errors.append(f"linia {lineno}: nieczytelna")
+            continue
+        if kind == "BEGIN":
+            cur = {"regions": {}, "order": [], "end": False, "line": lineno}
+            dumps.append(cur)
+            reg = None
+        elif cur is None:
+            continue
+        elif kind == "R" and len(vals) == 2 and vals[1] <= 0x10000:
+            reg = {"base": vals[0], "n": vals[1], "lines": {}, "crc": None}
+            cur["regions"][vals[0]] = reg
+            cur["order"].append(vals[0])
+        elif kind == "D" and reg is not None and 3 <= len(vals) <= 10:
+            addr, ws, crc = vals[0], vals[1:-1], vals[-1]
+            if crc32_words(ws, crc32_words([addr])) == crc and reg["base"] <= addr < reg["base"] + 4 * reg["n"]:
+                reg["lines"][addr] = ws
+            else:
+                errors.append(f"linia {lineno}: zła suma CRC (adres 0x{addr:08X})")
+        elif kind == "E" and reg is not None and len(vals) == 2 and vals[0] == reg["base"]:
+            reg["crc"] = vals[1]
+        elif kind == "END":
+            cur["end"] = True
+            cur = reg = None
+        else:
+            errors.append(f"linia {lineno}: niepełna albo nieoczekiwana ({kind})")
+    if not dumps:
+        raise CalibError(
+            "W logu UART nie ma zrzutu wyników (linii „CLCB2 BEGIN”). Zapisz cały log terminala od resetu płytki "
+            "do linii „CLCB2 END” (albo naciśnij B1, program wypisze wyniki jeszcze raz)."
+        )
+
+    def assemble(k: int) -> tuple[dict, int] | None:
+        out, repaired = {}, 0
+        for base in dumps[k]["order"]:
+            reg = dumps[k]["regions"][base]
+            if reg["crc"] is None:
+                return None
+            words: list[int] = []
+            for i in range(0, reg["n"], 8):
+                addr, want = base + 4 * i, min(8, reg["n"] - i)
+                got = reg["lines"].get(addr)
+                if got is None or len(got) != want:
+                    others = (d["regions"].get(base) for j, d in reversed(list(enumerate(dumps))) if j != k)
+                    got = next((o["lines"][addr] for o in others if o and len(o["lines"].get(addr, ())) == want), None)
+                    if got is None:
+                        return None
+                    repaired += 1
+                words += got
+            if crc32_words(words) != reg["crc"]:
+                return None
+            out[base] = struct.pack(f"<{len(words)}I", *words)
+        return out, repaired
+
+    for k in sorted(range(len(dumps)), key=lambda j: (dumps[j]["end"], j), reverse=True):
+        got = assemble(k)
+        if got and BLOCK_ADDR in got[0]:
+            return {"regions": got[0], "dumps": len(dumps), "used": k + 1, "repaired": got[1], "errors": errors}
+    raise CalibError(
+        f"Zrzut wyników w logu UART niepełny albo uszkodzony ({len(dumps)} zrzut(y), "
+        + (", ".join(errors[:5]) + (" …" if len(errors) > 5 else "") if errors else "brak linii końcowych")
+        + "). Naciśnij B1 na płytce (program wypisze wyniki jeszcze raz), zapisz cały log i spróbuj ponownie."
+    )
+
+
+def raw_from_regions(regions: dict[int, bytes]) -> dict:
+    """Block and name blobs (raw input of analyze()) from memory regions: UART dump, emulator."""
+    block = regions[BLOCK_ADDR]
+    h = dict(zip(BLOCK_FIELDS, struct.unpack_from(f"<{len(BLOCK_FIELDS)}I", block, 0), strict=True))
+
+    def get(addr: int, size: int) -> bytes:
+        for base, data in regions.items():
+            if base <= addr and addr + size <= base + len(data):
+                return data[addr - base : addr - base + size]
+        return b""
+
+    raw = {"block": block, "names": get(h["names_addr"], h["names_size"])}
+    if h["version"] == G4_VERSION and len(block) >= HEADER_SIZE + 4 * G4_EXT_WORDS:
+        ext = dict(zip(G4_EXT_FIELDS, struct.unpack_from(f"<{G4_EXT_WORDS}I", block, HEADER_SIZE), strict=True))
+        raw["kern_names"] = get(ext["kern_names_addr"], ext["kern_names_size"])
+        raw["irq_names"] = get(ext["irq_names_addr"], ext["irq_names_size"])
+    return raw
+
+
+def g4_mailbox_words(mask: int | None = None, flags: int = 0) -> list[int]:
+    """Mailbox for the G474 program: phase mask (MB_F_PHASES), MB_F_ONEPASS. Clock and FLASH_ACR are set by the
+    program itself (phases A–H), so MB_F_ACR / MB_F_CLK are not used."""
+    w = [0] * 16
+    w[0], w[1], w[2], w[3] = MB_MAGIC, MB_VERSION, FAMILY_CODES["G4"], flags
+    w[4] = FAMILIES["G4"]["acr"]
+    if mask is not None:
+        w[3] |= MB_F_PHASES
+        w[12] = mask & ((1 << len(G4_PHASES)) - 1)
+    w[15] = ~sum(w[:15]) & 0xFFFFFFFF
+    return w
+
+
+def parse_phases(text: str) -> int:
+    """'A,C,G' -> phase mask of the G474 program."""
+    mask = 0
+    for x in re.split(r"[,\s]+", text.strip()):
+        if not x:
+            continue
+        if x.upper() not in G4_PHASES:
+            raise CalibError(f"Nieznana faza {x} (fazy programu {G4_BOARD_NAME}: {', '.join(G4_PHASES)}).")
+        mask |= 1 << G4_PHASES.index(x.upper())
+    if not mask:
+        raise CalibError("--phases: podaj co najmniej jedną fazę, np. A,C,G.")
+    return mask
+
+
+def fnv1a_words(data: bytes) -> int:
+    """FNV-1a 32 over little-endian words: g474.c g4_hash (flash_hash of the program)."""
+    h = 2166136261
+    for (w,) in struct.iter_unpack("<I", data[: len(data) // 4 * 4]):
+        h = ((h ^ w) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def is_g474_elf(info: dict | None) -> bool:
+    return bool(info) and "g4_vectors" in info["symbols"]
 
 
 def pass_name(req: int) -> str:
@@ -789,7 +1142,9 @@ def poll_until_done(
         if time.monotonic() - t0 > timeout:
             st = STATES.get(h.get("state", 0), h.get("state"))
             prog = h.get("progress", 0)
-            where = f", przebieg {prog >> 8}, powtórzenie {prog & 0xFF}" if h["magic"] == CB_MAGIC else ""
+            where = f", przebieg {prog >> 8 & 0xFF}, powtórzenie {prog & 0xFF}" if h["magic"] == CB_MAGIC else ""
+            if h["magic"] == CB_MAGIC and h.get("version") == G4_VERSION and (prog >> 16) < len(G4_PHASES):
+                where = f", faza {G4_PHASES[prog >> 16]}" + where
             raise CalibError(
                 f"Program nie zgłosił zakończenia w {timeout:.0f} s (stan: {st}{where}). "
                 + (
@@ -802,10 +1157,21 @@ def poll_until_done(
             )
         time.sleep(interval)
     h = dict(zip(BLOCK_FIELDS, struct.unpack_from(f"<{len(BLOCK_FIELDS)}I", hdr), strict=True))
-    size = HEADER_SIZE + 4 * h["npasses"] * h["nreps"] * h["ncases"]
+    ext = None
+    if h["version"] == G4_VERSION:  # NUCLEO-G474RE program: block size and name blobs from the extension
+        e = read_bytes(BLOCK_ADDR + HEADER_SIZE, 4 * G4_EXT_WORDS)
+        ext = dict(zip(G4_EXT_FIELDS, struct.unpack_from(f"<{G4_EXT_WORDS}I", e), strict=True))
+        size = 4 * min(ext["block_words"], 0x4000) if ext["board"] == G4_BOARD else HEADER_SIZE + len(e)
+    else:
+        size = HEADER_SIZE + 4 * h["npasses"] * h["nreps"] * h["ncases"]
     block = read_bytes(BLOCK_ADDR, size) if h["state"] == 3 or h["ncases"] else hdr
     names = read_bytes(h["names_addr"], h["names_size"]) if h["names_addr"] and h["names_size"] else b""
-    return {"block": block, "names": names, "seconds": round(time.monotonic() - t0, 1)}
+    raw = {"block": block, "names": names, "seconds": round(time.monotonic() - t0, 1)}
+    if ext and ext["board"] == G4_BOARD:
+        for key in ("kern_names", "irq_names"):
+            addr, n = ext[key + "_addr"], ext[key + "_size"]
+            raw[key] = read_bytes(addr, n) if addr and 0 < n <= 4096 else b""
+    return raw
 
 
 class GdbBackend:
@@ -939,15 +1305,22 @@ class GdbBackend:
         cmds += [
             f"dump binary memory {blk} &calib_result ((char *)&calib_result) + sizeof(calib_result)",
             f"dump binary memory {nam} &calib_name_blob[0] &calib_name_blob[0] + sizeof(calib_name_blob)",
-            "delete",
-            "detach",
         ]
+        extra = {}
+        if is_g474_elf(elf_info(elf)):  # names of the kernels and of the items of phase G
+            for key, sym in (("kern_names", "g4_kern_names"), ("irq_names", "g4_irq_names")):
+                extra[key] = self.work / f"{key}.bin"
+                cmds.append(f"dump binary memory {extra[key]} &{sym}[0] &{sym}[0] + sizeof({sym})")
+        cmds += ["delete", "detach"]
         out = self.gdb_run(elf, cmds, timeout=timeout + 120)
         if self.dry:
             return {}
         if not blk.exists():
             raise CalibError("GDB nie zapisał bloku wyników:\n" + out.strip()[-800:])
-        return {"block": blk.read_bytes(), "names": nam.read_bytes() if nam.exists() else b""}
+        raw = {"block": blk.read_bytes(), "names": nam.read_bytes() if nam.exists() else b""}
+        for key, path in extra.items():
+            raw[key] = path.read_bytes() if path.exists() else b""
+        return raw
 
     def close(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -972,8 +1345,8 @@ class SimBackend:
 
     name = "emulator CortexLab"
 
-    def __init__(self, core: str, ui: Console):
-        self.core, self.ui = core, ui
+    def __init__(self, core: str, ui: Console, board: str | None = None):
+        self.core, self.ui, self.board = core, ui, board
         self.dry = False
         self.commands: list[list[str]] = []
         self.node = node_cmd()
@@ -982,27 +1355,95 @@ class SimBackend:
 
     def identify(self) -> dict:
         fp = self.core in FP_CORES
+        info = {"Device name": f"emulator CortexLab ({self.core})", "Board": "symulacja"}
+        if self.board:
+            info = {"Device name": f"emulator CortexLab ({G4_BOARD_NAME}, STM32G474)", "Board": "symulacja"}
         return {
             "cpuid": SIM_CPUID[self.core],
             "mvfr0": 0x10110021 if fp else (0 if self.core == "m4nofp" else None),
-            "info": {"Device name": f"emulator CortexLab ({self.core})", "Board": "symulacja"},
-            "device_id": None,
+            "info": info,
+            "device_id": G4_DEV_ID if self.board else None,
             "device_name": None,
         }
 
     def run_firmware(self, elf: Path | None, mbox: list[int], timeout: float, no_flash: bool) -> dict:
-        cmd = [*self.node, str(HERE / "board_emu.js"), str(elf), f"--core={MODEL_CORE.get(self.core, self.core)}"]
-        cmd.append("--mbox=" + ",".join(str(w) for w in mbox))
-        self.commands.append(cmd)
-        self.ui.debug("$ " + shlex.join(cmd))
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=max(timeout, 300))
-        if p.returncode != 0:
-            raise CalibError("Emulator: " + (p.stderr or p.stdout).strip()[-1500:])
-        d = json.loads(p.stdout)
+        d = run_board_emu(self.node, elf, MODEL_CORE.get(self.core, self.core), mbox, self.ui, self.commands, timeout)
+        if d.get("board"):
+            regions = {int(k): words_to_bytes(v) for k, v in d["regions"].items()}
+            regions[BLOCK_ADDR] = words_to_bytes(d["block"])
+            raw = raw_from_regions(regions)
+            raw["emulator"] = d["runs"]
+            raw["uart_text"] = d.get("uart", "")
+            raw["predictions"] = emu_predictions(d, "ten sam przebieg emulatora (--simulate)")
+            return raw
         return {"block": words_to_bytes(d["block"]), "names": words_to_bytes(d["names"]), "emulator": d["passes"]}
 
     def close(self) -> None:
         pass
+
+
+def run_board_emu(
+    node: list[str], elf: Path, core: str, mbox: list[int] | None, ui: Console, log: list | None = None, timeout=300
+) -> dict:
+    """tests/calib/board_emu.js on the ELF: the result block as the emulator writes it (JSON)."""
+    cmd = [*node, str(HERE / "board_emu.js"), str(elf), f"--core={core}"]
+    if mbox:
+        cmd.append("--mbox=" + ",".join(str(w) for w in mbox))
+    if log is not None:
+        log.append(cmd)
+    ui.debug("$ " + shlex.join(cmd))
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=max(timeout, 300))
+    except subprocess.TimeoutExpired as exc:
+        raise CalibError("Emulator nie skończył w czasie (board_emu.js).") from exc
+    if p.returncode != 0:
+        raise CalibError("Emulator: " + (p.stderr or p.stdout).strip()[-1500:])
+    return json.loads(p.stdout)
+
+
+def emu_predictions(d: dict, source: str) -> dict:
+    """Emulator output of the G474 program -> predictions for analyze_g474 (decoded block, runs)."""
+    regions = {int(k): words_to_bytes(v) for k, v in d["regions"].items()}
+    regions[BLOCK_ADDR] = words_to_bytes(d["block"])
+    raw = raw_from_regions(regions)
+    result = decode_block(raw["block"], raw["names"], raw.get("kern_names"), raw.get("irq_names"))
+    runs = [{k: r.get(k) for k in ("label", "params", "phases", "state", "stop", "cycles", "ins")} for r in d["runs"]]
+    return {"source": source, "runs": runs, "result": result, "block_hex": raw["block"].hex()}
+
+
+EMU_CACHE_FORMAT = "cortexlab-g474-emu/1"
+
+
+def g4_predictions(elf: Path | None, ui: Console, run: bool = True) -> dict | None:
+    """Emulator values of every phase of the G474 program for this ELF: a fresh board_emu.js run (node or deno;
+    saved next to the ELF as <name>.emu.json) or, without node, the saved file of the same ELF (SHA-256)."""
+    if not elf or not Path(elf).exists():
+        return None
+    elf = Path(elf)
+    sha = hashlib.sha256(elf.read_bytes()).hexdigest()
+    cache = elf.with_name(elf.stem + ".emu.json")
+    node = node_cmd() if run else None
+    if node:
+        ui.say("Przewidywania: emulator CortexLab na tym samym pliku ELF (board_emu.js)…")
+        try:
+            d = run_board_emu(node, elf, "m4", None, ui)
+        except CalibError as exc:
+            ui.say(f"UWAGA: {exc}")
+        else:
+            try:
+                cache.write_text(json.dumps({"format": EMU_CACHE_FORMAT, "sha256": sha, "emu": d}) + "\n")
+            except OSError:
+                pass
+            return emu_predictions(d, "emulator CortexLab (board_emu.js, ten sam ELF)")
+    if cache.exists():
+        try:
+            c = load_json(cache)
+        except (OSError, ValueError):
+            c = {}
+        if c.get("format") == EMU_CACHE_FORMAT and c.get("sha256") == sha:
+            return emu_predictions(c["emu"], f"zapisany przebieg emulatora ({cache.name})")
+        ui.say(f"UWAGA: {cache.name} dotyczy innego pliku ELF: pominięty.")
+    return None
 
 
 # ================================================================================================ firmware
@@ -1035,6 +1476,96 @@ def ensure_elf(core: str, toolchain: str, ui: Console, rebuild: bool = False) ->
     return Path(res["elf"])
 
 
+def ensure_board_elf(board: str, toolchain: str, ui: Console, rebuild: bool = False) -> Path:
+    """Program of a board (tests/calib/board/build/<toolchain>/calib_<board>.elf), built when missing or stale."""
+    fw = load_fw_build()
+    comp = fw.find_compiler(toolchain)
+    kind = comp["kind"] if comp else ("clang" if "clang" in toolchain else "gcc")
+    elf = fw.board_elf_path(board, kind)
+    if not rebuild and not fw.is_stale(elf, fw.board_sources(board)):
+        return elf
+    if not comp:
+        if elf.exists():
+            ui.say(f"UWAGA: brak kompilatora ({toolchain}), używam starszego {elf}.")
+            return elf
+        raise CalibError(
+            f"Brak programu {elf} i kompilatora ({toolchain}) do jego zbudowania. Zainstaluj STM32CubeCLT "
+            "(arm-none-eabi-gcc) albo podaj gotowy plik przez --elf."
+        )
+    ui.say(f"Buduję program kalibracyjny dla {G4_BOARD_NAME} ({kind})…")
+    res = fw.build_board(board, comp)
+    if not res["ok"]:
+        raise CalibError(f"Budowanie {board} nieudane:\n{res['log'][-2500:]}")
+    return Path(res["elf"])
+
+
+# ================================================================================================ UART (VCP)
+def read_uart(port: str, timeout: float, ui: Console, baud: int = 115200) -> str:
+    """Text from the ST-LINK virtual COM port until the end of a complete dump ("CLCB2 END") or the timeout.
+
+    Linux and macOS: termios (standard library). Windows: pyserial (pip install pyserial) when installed."""
+    ui.say(f"Czytam {port} ({baud} 8N1). Naciśnij RESET (pełny pomiar, ok. 10 s) albo B1 (ponowne wypisanie wyników)…")
+    chunks: list[bytes] = []
+
+    def done() -> bool:
+        text = b"".join(chunks).decode("latin-1")
+        return "CLCB2 END" in text[text.rfind("CLCB2 BEGIN") :] if "CLCB2 BEGIN" in text else False
+
+    t0 = time.monotonic()
+    if os.name == "nt":
+        try:
+            import serial  # type: ignore[import-not-found]  # pyserial, optional
+        except ImportError as exc:
+            raise CalibError(
+                "--uart na Windows potrzebuje modułu pyserial (pip install pyserial). Bez niego: otwórz port ST-Link "
+                "VCP w terminalu (np. PuTTY, Tera Term, terminal STM32CubeIDE), 115200 8N1, zapisz cały log do pliku "
+                "i uruchom board.py --uart-log PLIK."
+            ) from exc
+        with serial.Serial(port, baud, timeout=0.2) as ser:
+            while time.monotonic() - t0 < timeout and not done():
+                chunks.append(ser.read(4096))
+    else:
+        import select
+        import termios
+        import tty
+
+        try:
+            fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as exc:
+            raise CalibError(
+                f"Nie można otworzyć {port}: {exc}. Linux: port to zwykle /dev/ttyACM0 i wymaga grupy dialout "
+                "(albo uucp); macOS: /dev/cu.usbmodem…"
+            ) from exc
+        try:
+            old = termios.tcgetattr(fd)
+            tty.setraw(fd)
+            attrs = termios.tcgetattr(fd)
+            speed = getattr(termios, f"B{baud}")
+            attrs[4] = attrs[5] = speed  # ispeed, ospeed
+            attrs[2] = (attrs[2] & ~(termios.PARENB | termios.CSTOPB | termios.CSIZE)) | termios.CS8 | termios.CLOCAL
+            attrs[2] |= termios.CREAD
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+            termios.tcflush(fd, termios.TCIFLUSH)
+            while time.monotonic() - t0 < timeout and not done():
+                r, _, _ = select.select([fd], [], [], 0.2)
+                if r:
+                    try:
+                        chunks.append(os.read(fd, 4096))
+                    except BlockingIOError:
+                        pass
+            termios.tcsetattr(fd, termios.TCSANOW, old)
+        finally:
+            os.close(fd)
+    text = b"".join(chunks).decode("latin-1")
+    if not done():
+        raise CalibError(
+            f"W {timeout:.0f} s z {port} nie przyszedł pełny zrzut wyników"
+            + (f" (odebrano {len(text)} znaków)" if text else " (nic nie odebrano: zły port albo program nie działa)")
+            + ". Naciśnij RESET albo B1 na płytce w czasie czytania, albo zwiększ --timeout."
+        )
+    return text
+
+
 # ================================================================================================ report
 def latency_of(family: str | None, acr: int) -> int | None:
     fam = FAMILIES.get(family or "")
@@ -1056,7 +1587,7 @@ def analyze(
     notes: list[str],
     model_source: str,
 ) -> dict:
-    result = decode_block(raw["block"], raw.get("names"))
+    result = decode_block(raw["block"], raw.get("names"), raw.get("kern_names"), raw.get("irq_names"))
     h = result["header"]
     warnings = list(notes)
     elfd = None
@@ -1149,6 +1680,10 @@ def analyze(
                         "model_pass": b["model"],
                     }
                 )
+    g4 = None
+    if result["version"] == G4_VERSION:
+        g4, w = analyze_g474(result, raw.get("predictions"), expected, fw_core, elfd)
+        warnings += w
     info = ident.get("info") or {}
     report = {
         "format": REPORT_FORMAT,
@@ -1206,7 +1741,264 @@ def analyze(
         "results": rows,
         "raw": {"block": raw["block"].hex(), "names": (raw.get("names") or b"").hex()},
     }
+    if g4:
+        report["g474"] = g4
+        report["raw"].update(
+            kern_names=(raw.get("kern_names") or b"").hex(), irq_names=(raw.get("irq_names") or b"").hex()
+        )
+        if raw.get("uart_log"):
+            report["raw"]["uart_log"] = raw["uart_log"]
     return report
+
+
+# ---- NUCLEO-G474RE: analysis of the phases ------------------------------------------------------------------------
+G4_REV = {0x1000: "A", 0x1001: "Z", 0x2000: "B", 0x2001: "Z", 0x2002: "Y", 0x2003: "X"}  # RM0440 47.6.1
+
+
+def code_region(addr: int) -> str:
+    a = addr & ~1
+    if 0x08000000 <= a < 0x08080000:
+        return "flash"
+    if 0x10000000 <= a < 0x10008000:
+        return "CCM SRAM"
+    if 0x20000000 <= a < 0x20018000:
+        return "SRAM1/2"
+    return "?"
+
+
+def acr_bits(acr: int) -> str:
+    bits = [n for b, n in ((8, "PRFTEN"), (9, "ICEN"), (10, "DCEN")) if acr >> b & 1]
+    return f"LATENCY {acr & 0xF}" + (", " + ", ".join(bits) if bits else ", ART wyłączony")
+
+
+def g4_phase(result: dict | None, pid: str) -> dict | None:
+    if not result or result.get("version") != 2:
+        return None
+    ph = next((x for x in result["phases"] if x["id"] == pid), None)
+    return ph if ph and ph["complete"] else None
+
+
+def per_copy(reps: list[int], copies: int) -> tuple[float, float] | None:
+    return (min(reps) / copies, max(reps) / copies) if reps else None
+
+
+def g4_calib_rows(ph: dict, model: dict | None, board_a: dict | None, copies: int, pass_index: int = 0) -> list[dict]:
+    """Rows of a calib phase: board (min, max per copy) vs the model ({case: cycles per copy}) and vs phase A."""
+    rows = []
+    for case, reps in ph["passes"][pass_index]["cases"].items():
+        v = per_copy(reps, copies)
+        if v is None:
+            continue
+        m = (model or {}).get(case)
+        a = board_a.get(case) if board_a else None
+        rows.append(
+            {
+                "case": case,
+                "board": v[0],
+                "board_max": v[1],
+                "stable": v[0] == v[1],
+                "model": m,
+                "diff": None if m is None else round(v[0] - m, 4),
+                "a": a,
+                "vs_a": None if a is None else round(v[0] - a, 4),
+            }
+        )
+    return rows
+
+
+def g4_irq_values(ph: dict, load: int) -> dict:
+    """{item: (min raw, max raw, net)} of phase G; net = min raw - min raw of the base item (G4_IRQ_ITEMS)."""
+    base_of = dict(G4_IRQ_ITEMS)
+    mins = {}
+    for n, reps in ph["items"].items():
+        ok = [x for x in reps if x != G4_NONE]
+        mins[n] = (min(ok), max(ok)) if ok else None
+    out = {}
+    for n, mm in mins.items():
+        net = None
+        b = base_of.get(n)
+        if mm and b == "LOAD":
+            net = mm[0] - (load + 1)
+        elif mm and b and mins.get(b):
+            net = mm[0] - mins[b][0]
+        out[n] = (mm[0] if mm else None, mm[1] if mm else None, net)
+    return out
+
+
+def summarize(rows: list[dict], key: str = "diff") -> dict:
+    cmp = [r for r in rows if r.get(key) is not None]
+    return {
+        "compared": len(cmp),
+        "match": sum(1 for r in cmp if not r[key]),
+        "differ": sum(1 for r in cmp if r[key]),
+        "unstable": sum(1 for r in rows if r.get("stable") is False),
+    }
+
+
+def analyze_g474(result: dict, emu: dict | None, expected: dict, core: str, elfd: dict | None) -> tuple[dict, list]:
+    """Section "g474" of the report: every phase against its model (G4_PHASE_INFO); warnings."""
+    h, ext = result["header"], result["ext"]
+    copies = h["copies"] or 16
+    warnings: list[str] = []
+    emu_res = emu.get("result") if emu else None
+    idcode = ext["idcode"]
+    elf_hash = None
+    if elfd and ext["hash_size"]:
+        data = elf_read(elfd, ext["hash_addr"], ext["hash_size"])
+        elf_hash = fnv1a_words(data) if data else None
+    same = None if elf_hash is None else elf_hash == ext["flash_hash"]
+    if same is False:
+        warnings.append(
+            f"Program na płytce (skrót 0x{ext['flash_hash']:08X}) nie jest tym plikiem ELF (0x{elf_hash:08X}): "
+            "przewidywania emulatora dotyczą innego kodu. Wgraj ten ELF albo podaj właściwy przez --elf."
+        )
+    if (idcode & 0xFFF) != G4_DEV_ID:
+        warnings.append(f"DBGMCU_IDCODE 0x{idcode:08X}: to nie jest STM32G474 (DEV_ID 0x469).")
+    if ext["clk_status"] not in (0, 1):
+        warnings.append(
+            "Zegar 170 MHz: " + G4_CLK.get(ext["clk_status"], str(ext["clk_status"])) + " — fazy C–F, H170 pominięte."
+        )
+    if ext["uart_status"] not in (0, 1):
+        warnings.append("UART: " + G4_UART.get(ext["uart_status"], str(ext["uart_status"])) + ".")
+    model_m4 = expected.get(MODEL_CORE.get(core, core), {})
+    pa = g4_phase(result, "A")
+    board_a = {c: per_copy(r, copies)[0] for c, r in pa["passes"][0]["cases"].items() if r} if pa else None
+    phases = []
+    for ph in result["phases"]:
+        pid, d = ph["id"], ph["desc"]
+        title, model_name = G4_PHASE_INFO.get(pid, ("?", "?"))
+        entry = {
+            "id": pid,
+            "title": title,
+            "model": model_name,
+            "status": G4_STATUS.get(ph["status"], str(ph["status"])),
+            "ok": ph["complete"],
+            "hclk_mhz": round(d["hclk"] / 1e6, 3) if d["hclk"] else None,
+            "acr": f"0x{d['acr']:08X}" if d["acr"] else None,
+            "flash": acr_bits(d["acr"]) if d["acr"] else None,
+            "code": f"0x{d['code']:08X}" if d["code"] else None,
+            "code_region": code_region(d["code"]) if d["code"] else None,
+            "ms": round(d["cycles"] / d["hclk"] * 1000, 1) if d["hclk"] and ph["complete"] else None,
+            "rows": [],
+        }
+        if not ph["complete"]:
+            phases.append(entry)
+            continue
+        emu_ph = g4_phase(emu_res, pid)
+        if ph["kind"] == "calib":
+            if pid == "A":
+                entry["passes"] = []
+                for ps in ph["passes"]:
+                    req = h[f"pass_req{ps['index']}"]
+                    key, _ = model_key(core, req, expected)
+                    rows = g4_calib_rows(ph, expected.get(key), None, copies, ps["index"])
+                    entry["passes"].append({"name": pass_name(req), "model_key": key, **summarize(rows)})
+                    if ps["index"] == 0:
+                        entry["rows"] = rows
+            elif pid in ("B", "E"):
+                entry["rows"] = g4_calib_rows(ph, model_m4, board_a, copies)
+            elif pid in ("C", "D"):
+                model = None
+                if emu_ph:
+                    model = {c: per_copy(r, copies)[0] for c, r in emu_ph["passes"][0]["cases"].items() if r}
+                else:
+                    entry["note"] = "brak przewidywań emulatora (node/deno albo zapisany przebieg board_emu.js)"
+                entry["rows"] = g4_calib_rows(ph, model, board_a, copies)
+            else:  # F: reported against phase A
+                entry["rows"] = g4_calib_rows(ph, None, board_a, copies)
+                entry["vs_a"] = summarize(entry["rows"], "vs_a")
+        elif ph["kind"] == "irq":
+            load = d["aux"] or ext["systick_load"]
+            b = g4_irq_values(ph, load)
+            m = g4_irq_values(emu_ph, emu_ph["desc"]["aux"] or load) if emu_ph else {}
+            base_of = dict(G4_IRQ_ITEMS)
+            for item, (lo, hi, net) in b.items():
+                mlo, _mhi, mnet = m.get(item, (None, None, None))
+                cmp_b, cmp_m = (net, mnet) if base_of.get(item) else (lo, mlo)
+                entry["rows"].append(
+                    {
+                        "item": item,
+                        "info": G4_IRQ_INFO.get(item, ""),
+                        "base": base_of.get(item),
+                        "board_raw": lo,
+                        "board_max": hi,
+                        "board_net": net,
+                        "model_raw": mlo,
+                        "model_net": mnet,
+                        "stable": lo == hi,
+                        "diff": None if cmp_b is None or cmp_m is None else cmp_b - cmp_m,
+                    }
+                )
+            if not emu_ph:
+                entry["note"] = "brak przewidywań emulatora (node/deno albo zapisany przebieg board_emu.js)"
+        elif ph["kind"] == "kern":
+            other = g4_phase(result, "H170" if pid == "H16" else "H16")
+            for name, k in ph["kernels"].items():
+                mk = emu_ph["kernels"].get(name) if emu_ph else None
+                lo = min(k["cycles"]) if k["cycles"] else None
+                mlo = min(mk["cycles"]) if mk and mk["cycles"] else None
+                entry["rows"].append(
+                    {
+                        "kernel": name,
+                        "board": lo,
+                        "board_max": max(k["cycles"]) if k["cycles"] else None,
+                        "stable": len(set(k["cycles"])) == 1,
+                        "model": mlo,
+                        "diff": None if lo is None or mlo is None else lo - mlo,
+                        "checksum": f"0x{k['checksum']:08X}",
+                        "model_checksum": f"0x{mk['checksum']:08X}" if mk else None,
+                        "checksum_ok": None if not mk else mk["checksum"] == k["checksum"],
+                        "same_as_other": None if not other else other["kernels"][name]["checksum"] == k["checksum"],
+                    }
+                )
+            bad = [r["kernel"] for r in entry["rows"] if r["checksum_ok"] is False]
+            if bad:
+                warnings.append(
+                    f"Faza {pid}: suma kontrolna wyniku inna niż w emulatorze: {', '.join(bad)} — emulator liczy "
+                    "te instrukcje inaczej niż rdzeń (błąd funkcjonalny, nie czasowy)."
+                )
+            if not emu_ph:
+                entry["note"] = "brak przewidywań emulatora (node/deno albo zapisany przebieg board_emu.js)"
+        entry["summary"] = entry.get("vs_a") or summarize(entry["rows"])
+        phases.append(entry)
+    rev = idcode >> 16
+    optr = ext["flash_optr"]
+    g4 = {
+        "board": G4_BOARD_NAME,
+        "idcode": f"0x{idcode:08X}",
+        "dev_id": f"0x{idcode & 0xFFF:03X}",
+        "revision": f"0x{rev:04X}" + (f" (rev {G4_REV[rev]})" if rev in G4_REV else ""),
+        "flash_optr": f"0x{optr:08X}",
+        "dbank": bool(optr >> 22 & 1),
+        "flash_hash": f"0x{ext['flash_hash']:08X}",
+        "elf_hash": None if elf_hash is None else f"0x{elf_hash:08X}",
+        "same_program": same,
+        "clock": {
+            "status": G4_CLK.get(ext["clk_status"], str(ext["clk_status"])),
+            "rcc_cr": f"0x{ext['rcc_cr']:08X}",
+            "rcc_cfgr": f"0x{ext['rcc_cfgr']:08X}",
+            "rcc_pllcfgr": f"0x{ext['rcc_pllcfgr']:08X}",
+            "pwr_cr5": f"0x{ext['pwr_cr5']:08X}",
+        },
+        "uart": {
+            "status": G4_UART.get(ext["uart_status"], str(ext["uart_status"])),
+            "brr": ext["uart_brr"],
+            "baud": round(256 * ext["uart_kclk"] / ext["uart_brr"], 1) if ext["uart_brr"] else None,
+        },
+        "fpccr_reset": f"0x{ext['fpccr_reset']:08X}",
+        "mailbox_flags": f"0x{ext['mb_flags']:08X}",
+        "phase_mask": [G4_PHASES[i] for i in range(len(G4_PHASES)) if ext["phase_mask"] >> i & 1],
+        "predictions": None
+        if not emu
+        else {"source": emu.get("source"), "runs": emu.get("runs"), "block": emu.get("block_hex")},
+        "phases": phases,
+    }
+    if not emu:
+        warnings.append(
+            "Brak przewidywań emulatora dla faz C, D, G, H (potrzebny node albo deno, albo zapisany plik "
+            "<ELF>.emu.json): fazy A, B, E porównane z expected.json, reszta tylko zapisana."
+        )
+    return g4, warnings
 
 
 def fmt(v) -> str:
@@ -1224,6 +2016,103 @@ def signed(v) -> str:
 def device_label(report: dict) -> str:
     d = report["device"]
     return d.get("name") or (f"STM32 (ID {d['id']})" if d.get("id") else report["cpuid"]["name"])
+
+
+def g4_markdown(g4: dict) -> list[str]:
+    """Sections of the Markdown report for the NUCLEO-G474RE program (block version 2)."""
+    pred = g4.get("predictions") or {}
+    lines = [
+        f"## {g4['board']}: fazy pomiaru",
+        "",
+        f"IDCODE {g4['idcode']} (DEV_ID {g4['dev_id']}, REV_ID {g4['revision']}), FLASH_OPTR {g4['flash_optr']} "
+        f"(DBANK {int(g4['dbank'])}), FPCCR po resecie {g4['fpccr_reset']}. Zegar 170 MHz: {g4['clock']['status']} "
+        f"(RCC_CR {g4['clock']['rcc_cr']}, RCC_CFGR {g4['clock']['rcc_cfgr']}, "
+        f"RCC_PLLCFGR {g4['clock']['rcc_pllcfgr']}, "
+        f"PWR_CR5 {g4['clock']['pwr_cr5']}). UART: {g4['uart']['status']}"
+        + (f", BRR {g4['uart']['brr']} ({fmt(g4['uart']['baud'])} bodów)" if g4["uart"]["brr"] else "")
+        + ".",
+        "",
+        f"Program: skrót flasha {g4['flash_hash']}"
+        + (
+            ""
+            if g4["same_program"] is None
+            else (", zgodny z plikiem ELF" if g4["same_program"] else f", ELF ma {g4['elf_hash']} — INNY PROGRAM")
+        )
+        + f". Przewidywania emulatora: {pred.get('source') or 'brak'}.",
+        "",
+        "| faza | warunki | stan | zegar | flash | kod | porównanie | zgodne | różne |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for ph in g4["phases"]:
+        sm = ph.get("summary") or {}
+        lines.append(
+            f"| {ph['id']} | {ph['title']} | {ph['status']} | {fmt(ph['hclk_mhz'])} MHz | {ph.get('flash') or '–'} "
+            f"| {ph.get('code_region') or '–'} | {ph['model']} | {fmt(sm.get('match'))} / {fmt(sm.get('compared'))} "
+            f"| {fmt(sm.get('differ'))} |"
+        )
+    lines.append("")
+    for ph in g4["phases"]:
+        if not ph["ok"]:
+            continue
+        head = f"### Faza {ph['id']} — {ph['title']}"
+        if ph.get("note"):
+            head += f" ({ph['note']})"
+        if ph["id"] == "A":
+            lines += [head, ""]
+            lines += [
+                f"- przebieg {x['name']} (model {x['model_key']}): zgodne {x['match']} / {x['compared']}, "
+                f"różne {x['differ']}, niestabilne {x['unstable']}"
+                for x in ph.get("passes", [])
+            ]
+            lines += ["", "Szczegóły przebiegów fazy A: sekcje „Różnice” i „Wszystkie wyniki” niżej.", ""]
+        elif ph["rows"] and "case" in ph["rows"][0]:
+            diff = [r for r in ph["rows"] if r["diff"] or (r["model"] is None and r["vs_a"])]
+            lines += [head, "", f"Różne od modelu albo od fazy A: {len(diff)} z {len(ph['rows'])}.", ""]
+            if diff:
+                lines += [
+                    "| przypadek | model | płytka (min) | max | różnica | faza A | względem A |",
+                    "|---|---|---|---|---|---|---|",
+                ]
+                for r in diff:
+                    lines.append(
+                        f"| `{r['case']}` | {fmt(r['model'])} | {fmt(r['board'])} | {fmt(r['board_max'])} "
+                        f"| {signed(r['diff']) if r['diff'] is not None else '–'} | {fmt(r['a'])} "
+                        f"| {signed(r['vs_a']) if r['vs_a'] is not None else '–'} |"
+                    )
+                lines.append("")
+        elif ph["rows"] and "item" in ph["rows"][0]:
+            lines += [
+                head,
+                "",
+                "Cykle CYCCNT; netto = surowo − pozycja bazowa (narzut pomiaru) albo − (LOAD + 1) dla SysTick.",
+                "",
+                "| pozycja | co mierzy | płytka surowo | max | płytka netto | emulator surowo | emulator netto "
+                "| różnica |",
+                "|---|---|---|---|---|---|---|---|",
+            ]
+            for r in ph["rows"]:
+                lines.append(
+                    f"| `{r['item']}` | {r['info']} | {fmt(r['board_raw'])} | {fmt(r['board_max'])} "
+                    f"| {fmt(r['board_net'])} | {fmt(r['model_raw'])} | {fmt(r['model_net'])} "
+                    f"| {signed(r['diff']) if r['diff'] is not None else '–'} |"
+                )
+            lines.append("")
+        elif ph["rows"]:
+            lines += [
+                head,
+                "",
+                "| kernel | płytka (min) | max | emulator | różnica | suma płytka | suma emulator | zgodna |",
+                "|---|---|---|---|---|---|---|---|",
+            ]
+            for r in ph["rows"]:
+                ok = {True: "tak", False: "**NIE**", None: "–"}[r["checksum_ok"]]
+                lines.append(
+                    f"| `{r['kernel']}` | {fmt(r['board'])} | {fmt(r['board_max'])} | {fmt(r['model'])} "
+                    f"| {signed(r['diff']) if r['diff'] is not None else '–'} | {r['checksum']} "
+                    f"| {r['model_checksum'] or '–'} | {ok} |"
+                )
+            lines.append("")
+    return lines
 
 
 def markdown(report: dict) -> str:
@@ -1258,6 +2147,8 @@ def markdown(report: dict) -> str:
     ]
     if report["warnings"]:
         lines += ["## Uwagi", ""] + [f"- {w}" for w in report["warnings"]] + [""]
+    if report.get("g474"):
+        lines += g4_markdown(report["g474"])
     if report["differences"]:
         lines += [
             "## Różnice (cykle na kopię)",
@@ -1335,6 +2226,21 @@ def print_summary(report: dict, ui: Console) -> None:
     )
     for w in report["warnings"]:
         ui.say("UWAGA: " + w)
+    g4 = report.get("g474")
+    if g4:
+        ui.say("")
+        ui.say(f"{g4['board']}: IDCODE {g4['idcode']}, zegar 170 MHz: {g4['clock']['status']}")
+        for ph in g4["phases"]:
+            sm = ph.get("summary") or {}
+            res = f"zgodne {sm['match']}/{sm['compared']}" if sm.get("compared") else (ph.get("note") or "")
+            if ph["id"] == "F" and ph.get("vs_a"):
+                res = f"równe fazie A {ph['vs_a']['match']}/{ph['vs_a']['compared']}"
+            ui.say(f"  faza {ph['id']:5s} {ph['status']:12s} {res}   ({ph['model']})")
+            for r in [r for r in ph["rows"] if r.get("diff")][:6]:
+                name = r.get("case") or r.get("item") or r.get("kernel")
+                b = r.get("board_net") if r.get("board_net") is not None else r.get("board", r.get("board_raw"))
+                m = r.get("model_net") if r.get("model_net") is not None else r.get("model", r.get("model_raw"))
+                ui.say(f"      {name:22s} płytka {fmt(b):>8s}  model {fmt(m):>8s}  różnica {signed(r['diff'])}")
     if report["differences"]:
         ui.say("")
         ui.say(f"{'przebieg':16s} {'przypadek':16s} {'model':>6s} {'płytka':>7s} {'max':>6s} {'różnica':>8s}")
@@ -1416,6 +2322,19 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument(
         "--names", type=Path, metavar="NAZWY.bin", help="z --block: zrzut calib_name_blob (albo podaj --elf)"
     )
+    ap.add_argument(
+        "--board",
+        choices=[G4_BOARD_ID],
+        help="program dla płytki (fazy A–H); na STM32G474 (DEV_ID 0x469) wybierany automatycznie",
+    )
+    ap.add_argument("--generic", action="store_true", help="na STM32G474 też zwykły program calib_m4 (bez faz)")
+    ap.add_argument("--phases", help=f"program {G4_BOARD_NAME}: tylko te fazy, np. A,C,G (domyślnie wszystkie)")
+    ap.add_argument(
+        "--uart-log", type=Path, metavar="LOG.txt", help=f"wyniki z zapisanego logu terminala (program {G4_BOARD_NAME})"
+    )
+    ap.add_argument(
+        "--uart", metavar="PORT", help="wyniki z portu ST-LINK VCP (np. /dev/ttyACM0, COM5) zamiast przez SWD"
+    )
     ap.add_argument("--cli", help="ścieżka do STM32_Programmer_CLI")
     ap.add_argument("--sn", help="numer seryjny ST-LINK (gdy podłączonych jest kilka)")
     ap.add_argument("--freq", type=int, help="częstotliwość SWD w kHz")
@@ -1433,7 +2352,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def make_backend(args: argparse.Namespace, ui: Console, sim_core: str | None):
     if args.simulate:
-        return SimBackend(sim_core or args.core or "m4", ui)
+        return SimBackend(sim_core or args.core or "m4", ui, None if args.generic else args.board)
     cli = find_cli(args.cli)
     if args.gdb or args.gdb_remote:
         gdb = find_near_cli(cli, "GNU-tools-for-STM32/bin", "arm-none-eabi-gdb")
@@ -1459,37 +2378,13 @@ def run(args: argparse.Namespace, ui: Console) -> int:
     sensitivity = load_json(SENSITIVITY) if SENSITIVITY.exists() and not (args.emu and args.set) else {}
     if args.family and args.family.lower() != "none":
         args.family = args.family.upper()
+    mask = parse_phases(args.phases) if args.phases else None
     if args.block:
         return from_files(args, ui, expected, sensitivity)
     if args.reanalyze:
-        old = load_json(args.reanalyze)
-        raw = {"block": bytes.fromhex(old["raw"]["block"]), "names": bytes.fromhex(old["raw"]["names"])}
-        raw["emulator"] = old["host"]["backend"].startswith(SimBackend.name)
-        core = decode_block(raw["block"], raw["names"])["core"]
-        model = fresh_model(core, args.set, ui) if args.emu else expected
-        cpuid = int(old["cpuid"]["value"], 16)
-        dev = old["device"]
-        ident = {
-            "cpuid": cpuid,
-            "mvfr0": int(old["mvfr0"], 16) if old.get("mvfr0") else None,
-            "info": dict(old.get("probe") or {}, **({"Device name": dev["name"]} if dev.get("name") else {})),
-            "device_id": int(dev["id"], 16) if dev.get("id") else None,
-            "device_name": dev.get("name"),
-        }
-        elf = Path(old["firmware"]["elf"]) if old["firmware"].get("elf") else None
-        report = analyze(
-            raw,
-            ident,
-            dev.get("family"),
-            core,
-            elf,
-            model,
-            sensitivity,
-            old["host"]["backend"] + " (ponowna analiza)",
-            [],
-            "run.py " + " ".join(args.set) if args.emu else "expected.json",
-        )
-        return finish(report, args, ui)
+        return reanalyze(args, ui, expected, sensitivity)
+    if args.uart_log or args.uart:
+        return from_uart(args, ui, expected, sensitivity)
 
     backend = make_backend(args, ui, args.core)
     backend.dry = args.dry_run
@@ -1518,13 +2413,27 @@ def run(args: argparse.Namespace, ui: Console) -> int:
             )
         for n in notes:
             ui.say(n)
+        board = select_board(args, ident, core)
+        if board and isinstance(backend, SimBackend) and not backend.board:
+            backend.board = board  # a G474 ELF given by --elf: the emulator stands for that board
+            ident = backend.identify()
         family = None if (args.family or "").lower() == "none" else args.family
         if family is None and (args.family or "").lower() != "none":
             family = family_from(ident.get("device_id"), ident.get("device_name"))
+        if board:
+            family = "G4"
         if family and family not in FAMILIES:
             raise CalibError(f"Nieznana rodzina {family} (znane: {', '.join(FAMILIES)}).")
         fam = FAMILIES.get(family or "")
-        if fam:
+        if board:
+            ui.say(
+                f"Płytka {G4_BOARD_NAME}: program z fazami "
+                + ", ".join(G4_PHASES[i] for i in range(len(G4_PHASES)) if mask is None or mask >> i & 1)
+                + " (zegar i FLASH_ACR ustawia sam; --generic: zwykły program calib_m4)."
+            )
+            if args.no_ws or args.no_cache:
+                ui.say("UWAGA: --no-ws / --no-cache nie dotyczą programu płytki (warunki ustalają fazy).")
+        elif fam:
             act = (
                 "bez zmian (--no-ws)"
                 if args.no_ws
@@ -1538,9 +2447,16 @@ def run(args: argparse.Namespace, ui: Console) -> int:
         elif not args.simulate:
             notes.append("Rodzina nierozpoznana: program nie zmieni wait-state'ów i nie odczyta FLASH_ACR.")
             ui.say(notes[-1])
-        flags = (MB_F_ONEPASS if args.one_pass else 0) | (MB_F_NOCACHE if args.no_cache else 0)
-        mbox = mailbox_words(family, flags, args.no_ws)
-        elf = args.elf.resolve() if args.elf else ensure_elf(core, args.toolchain, ui, args.rebuild)
+        if mask is not None and not board:
+            raise CalibError(f"--phases dotyczy tylko programu płytki {G4_BOARD_NAME} (--board {G4_BOARD_ID}).")
+        flags = (MB_F_ONEPASS if args.one_pass else 0) | (MB_F_NOCACHE if args.no_cache and not board else 0)
+        mbox = g4_mailbox_words(mask, flags & MB_F_ONEPASS) if board else mailbox_words(family, flags, args.no_ws)
+        if args.elf:
+            elf = args.elf.resolve()
+        elif board:
+            elf = ensure_board_elf(board, args.toolchain, ui, args.rebuild)
+        else:
+            elf = ensure_elf(core, args.toolchain, ui, args.rebuild)
         if args.elf and not elf.exists():
             raise CalibError(f"Nie ma pliku {elf}.")
         if isinstance(backend, SimBackend):
@@ -1558,6 +2474,8 @@ def run(args: argparse.Namespace, ui: Console) -> int:
             return 0
     finally:
         backend.close()
+    if raw.get("kern_names") is not None and "predictions" not in raw:
+        raw["predictions"] = g4_predictions(elf, ui)
     model = fresh_model(core, args.set, ui) if args.emu else expected
     report = analyze(
         raw,
@@ -1571,15 +2489,146 @@ def run(args: argparse.Namespace, ui: Console) -> int:
         notes,
         ("run.py " + " ".join(args.set)).strip() if args.emu else "expected.json",
     )
+    if raw.get("uart_text"):
+        report["g474"]["uart_check"] = uart_self_check(raw["uart_text"])
+    return finish(report, args, ui)
+
+
+def select_board(args: argparse.Namespace, ident: dict, core: str) -> str | None:
+    """Board program to run: --board, a G474 ELF given by --elf, or automatically on STM32G474 (DEV_ID 0x469)."""
+    if args.generic:
+        return None
+    if args.board:
+        return args.board
+    if args.elf and args.elf.exists():
+        try:
+            return G4_BOARD_ID if is_g474_elf(elf_info(args.elf)) else None
+        except CalibError:
+            return None
+    if not args.elf and core == "m4" and ident.get("device_id") is not None and ident["device_id"] & 0xFFF == G4_DEV_ID:
+        return G4_BOARD_ID
+    return None
+
+
+def uart_self_check(text: str) -> dict:
+    """--simulate: the UART text of the emulator run goes through the log parser like a real terminal log."""
+    try:
+        got = parse_uart_log(text)
+    except CalibError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "regions": len(got["regions"]), "errors": got["errors"], "chars": len(text)}
+
+
+def reanalyze(args: argparse.Namespace, ui: Console, expected: dict, sensitivity: dict) -> int:
+    """--reanalyze REPORT.json: decode and compare the raw block of a saved report again."""
+    old = load_json(args.reanalyze)
+    rawd = old["raw"]
+    raw = {k: bytes.fromhex(rawd[k]) for k in ("block", "names", "kern_names", "irq_names") if k in rawd}
+    raw["emulator"] = old["host"]["backend"].startswith(SimBackend.name)
+    result = decode_block(raw["block"], raw["names"], raw.get("kern_names"), raw.get("irq_names"))
+    core = result["core"]
+    model = fresh_model(core, args.set, ui) if args.emu else expected
+    cpuid = int(old["cpuid"]["value"], 16)
+    dev = old["device"]
+    ident = {
+        "cpuid": cpuid,
+        "mvfr0": int(old["mvfr0"], 16) if old.get("mvfr0") else None,
+        "info": dict(old.get("probe") or {}, **({"Device name": dev["name"]} if dev.get("name") else {})),
+        "device_id": int(dev["id"], 16) if dev.get("id") else None,
+        "device_name": dev.get("name"),
+    }
+    elf = args.elf or (Path(old["firmware"]["elf"]) if old["firmware"].get("elf") else None)
+    if result["version"] == G4_VERSION:
+        raw["predictions"] = g4_predictions(elf, ui) if elf and Path(elf).exists() else None
+        saved = ((old.get("g474") or {}).get("predictions") or {}).get("block")
+        if raw["predictions"] is None and saved:
+            res = decode_block(bytes.fromhex(saved), raw["names"], raw.get("kern_names"), raw.get("irq_names"))
+            raw["predictions"] = {"source": "zapisane w raporcie", "runs": None, "result": res, "block_hex": saved}
+    report = analyze(
+        raw,
+        ident,
+        dev.get("family"),
+        core,
+        elf,
+        model,
+        sensitivity,
+        old["host"]["backend"] + " (ponowna analiza)",
+        [],
+        "run.py " + " ".join(args.set) if args.emu else "expected.json",
+    )
+    return finish(report, args, ui)
+
+
+def from_uart(args: argparse.Namespace, ui: Console, expected: dict, sensitivity: dict) -> int:
+    """--uart-log FILE / --uart PORT: results of the NUCLEO-G474RE program from its UART dump (no SWD needed)."""
+    if args.uart_log:
+        try:
+            text = args.uart_log.read_text(encoding="latin-1")
+        except OSError as exc:
+            raise CalibError(f"Nie można odczytać {args.uart_log}: {exc}") from exc
+        source = f"log UART ({args.uart_log.name})"
+    else:
+        text = read_uart(args.uart, max(args.timeout, 90), ui)
+        args.out.mkdir(parents=True, exist_ok=True)
+        log = args.out / f"uart_{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
+        log.write_text(text, encoding="latin-1")
+        ui.say(f"Log zapisany: {log}")
+        source = f"UART {args.uart}"
+    got = parse_uart_log(text)
+    ui.say(
+        f"Zrzut z logu: {len(got['regions'])} obszary pamięci (zrzut {got['used']} z {got['dumps']}"
+        + (f", {got['repaired']} linii z innego zrzutu" if got["repaired"] else "")
+        + (f", {len(got['errors'])} uszkodzonych linii pominięto" if got["errors"] else "")
+        + ")."
+    )
+    raw = raw_from_regions(got["regions"])
+    raw["uart_log"] = {k: got[k] for k in ("dumps", "used", "repaired")} | {"errors": got["errors"][:20]}
+    result = decode_block(raw["block"], raw["names"], raw.get("kern_names"), raw.get("irq_names"))
+    h = result["header"]
+    notes = []
+    elf = args.elf
+    if elf is None and result["version"] == G4_VERSION:
+        fw = load_fw_build()
+        cand = fw.board_elf_path(G4_BOARD_ID, "clang" if "clang" in args.toolchain else "gcc")
+        elf = cand if cand.exists() else None
+    if result["version"] == G4_VERSION:
+        raw["predictions"] = g4_predictions(elf, ui)
+        dev_id = result["ext"]["idcode"] & 0xFFF
+    else:
+        dev_id = None
+        notes.append("Blok wersji 1 w logu UART: program ogólny nie wypisuje wyników na UART (nietypowe).")
+    ident = {
+        "cpuid": h["cpuid"],
+        "mvfr0": None,
+        "info": {"Device name": f"STM32G474 ({G4_BOARD_NAME})" if dev_id == G4_DEV_ID else "?"},
+        "device_id": dev_id,
+        "device_name": f"STM32G474 ({G4_BOARD_NAME})" if dev_id == G4_DEV_ID else None,
+    }
+    model = fresh_model(result["core"], args.set, ui) if args.emu else expected
+    src = ("run.py " + " ".join(args.set)).strip() if args.emu else "expected.json"
+    report = analyze(raw, ident, "G4", result["core"], elf, model, sensitivity, source, notes, src)
     return finish(report, args, ui)
 
 
 def from_files(args: argparse.Namespace, ui: Console, expected: dict, sensitivity: dict) -> int:
     """A block saved by hand (GDB dump, STM32CubeProgrammer / CubeIDE memory export): --block [--names | --elf]."""
     raw = {"block": args.block.read_bytes(), "names": args.names.read_bytes() if args.names else b""}
-    h = decode_block(raw["block"], None)["header"]
+    h = dict(
+        zip(
+            BLOCK_FIELDS,
+            struct.unpack_from(f"<{len(BLOCK_FIELDS)}I", raw["block"].ljust(HEADER_SIZE, b"\0")),
+            strict=True,
+        )
+    )
+    decode_block(raw["block"], None)  # checks magic and version
     if not raw["names"] and args.elf:
         raw["names"] = elf_read(elf_info(args.elf), h["names_addr"], h["names_size"]) or b""
+    if h["version"] == G4_VERSION and len(raw["block"]) >= HEADER_SIZE + 4 * G4_EXT_WORDS:
+        ext = dict(zip(G4_EXT_FIELDS, struct.unpack_from(f"<{G4_EXT_WORDS}I", raw["block"], HEADER_SIZE), strict=True))
+        info = elf_info(args.elf) if args.elf else None
+        for key in ("kern_names", "irq_names"):
+            raw[key] = (elf_read(info, ext[key + "_addr"], ext[key + "_size"]) if info else None) or b""
+        raw["predictions"] = g4_predictions(args.elf, ui) if args.elf else None
     if not raw["names"]:
         ui.say("Brak nazw przypadków (--names albo --elf): przypadki będą ponumerowane, bez porównania z modelem.")
     core = decode_block(raw["block"], raw["names"])["core"]

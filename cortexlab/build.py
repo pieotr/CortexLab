@@ -66,6 +66,16 @@ def _project_source_flags(tc: dict, cfg: dict, project_args: list[str]) -> list[
     return flags
 
 
+def startup_source(cfg: dict) -> dict:
+    """cl_startup.c with ``-DCL_LOB=1`` on Armv8.1-M cores: the startup then enables the loop and branch
+    info cache (CCR.LOB, off after reset). GCC 14 defines ``__ARM_ARCH_8M_MAIN__`` for both v8.0-M and
+    v8.1-M, so the startup cannot tell them apart by itself."""
+    src = {"path": str(RUNTIME_DIR / "cl_startup.c")}
+    if CORES.get(cfg.get("core", "m4"), {}).get("arch") == "armv8.1-m.main":
+        src["defines"] = ["-DCL_LOB=1"]
+    return src
+
+
 def build_bench(
     tc: dict,
     cfg: dict,
@@ -100,7 +110,7 @@ def build_bench(
     if use_cmsis:
         common += cmsis.compile_flags()
 
-    harness = [{"path": str(RUNTIME_DIR / "cl_startup.c")}, {"path": str(RUNTIME_DIR / "cl_harness.c")}]
+    harness = [startup_source(cfg), {"path": str(RUNTIME_DIR / "cl_harness.c")}]
     all_sources = harness + list(sources)
     if stub_src:
         stub_path = outdir / "cl_stubs.c"
@@ -111,6 +121,7 @@ def build_bench(
         path = Path(src["path"])
         obj = outdir / f"{i:02d}_{sanitize_name(path.stem)}.o"
         flags = _project_source_flags(tc, cfg, src["flags"]) if src.get("flags") else list(common)
+        flags += src.get("defines", [])
         if src.get("nolto"):
             flags = [f for f in flags if not f.startswith("-flto")]
         cmd = [tc["path"], *flags, "-c", str(path), "-o", str(obj)]
@@ -155,13 +166,19 @@ def build_bench(
     return {"ok": True, "elf": str(elf), "log": "\n".join(log), "cmds": cmds}
 
 
-_PRINTF_RE = re.compile(r"\b(?:[sfv]?n?printf|printf)\s*\(")
+_PRINTF_RE = re.compile(r"\bv?(?:[sfd]|sn|as)?printf\s*\(")  # printf, sprintf, …, vsnprintf, vfprintf, asprintf
 _FLOAT_FMT_RE = re.compile(r"%[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?l?[fFeEgGaA]")
+_STRING_RE = re.compile(r'"(?:[^"\\\n]|\\.)*"')
 
 
 def uses_float_printf(texts: list[str]) -> bool:
-    """True when user code formats floats with printf-family functions (needs ``-u _printf_float``)."""
-    return any(_PRINTF_RE.search(t) and _FLOAT_FMT_RE.search(t) for t in texts)
+    """True when user code formats floats with printf-family functions (needs ``-u _printf_float``).
+
+    Linkowany jest cały program: wywołanie (np. vsnprintf w log.c) i format "%f" (w main.c)
+    mogą leżeć w różnych plikach. Format szukamy tylko w literałach napisowych, żeby
+    komentarz w rodzaju "50% faster" nie dokładał kodu _printf_float do rozmiaru."""
+    calls = any(_PRINTF_RE.search(t) for t in texts)
+    return calls and any(_FLOAT_FMT_RE.search(lit) for t in texts for lit in _STRING_RE.findall(t))
 
 
 def make_stubs(names: list[str]) -> str:

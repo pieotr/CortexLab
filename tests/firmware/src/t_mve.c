@@ -27,6 +27,8 @@ static int32_t A32[4], B32[4], D32[4], S32[4];
 static float F1[4], F2[4], F3[4];
 static uint16_t H1[8], H2[8], H3[8];
 static int32_t MEM[64] __attribute__((aligned(16)));
+static int8_t W8[40] __attribute__((aligned(16)));
+static int16_t W16[40] __attribute__((aligned(16)));
 
 static uint32_t seed = 2463534242u;
 static uint32_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
@@ -524,6 +526,28 @@ static void t_mem(void) {
     vst4q_s8(t8, s4);
     put(t8, 64);
   }
+  {
+    /* VLD2/VLD4/VST2/VST4 wymagają tylko wyrównania elementu (DDI0553B.z B7.6, pseudokod VLD2/VLD4) */
+    const int8_t *m8 = (const int8_t *)MEM + 1;
+    const int16_t *m16 = (const int16_t *)MEM + 1;
+    int8x16x2_t a2 = vld2q_s8(m8);
+    T8S(a2.val[0], 0);
+    T8S(a2.val[1], 0);
+    uint16x8x2_t h2 = vld2q_u16((const uint16_t *)m16);
+    T16U(h2.val[0], 0);
+    T16U(h2.val[1], 0);
+    int16x8x4_t h4 = vld4q_s16(m16);
+    for (int k = 0; k < 4; k++) T16S(h4.val[k], 0);
+    int32x4x4_t w4 = vld4q_s32(MEM + 1);
+    T32S(w4.val[0], 0);
+    T32S(w4.val[2], 0);
+    int8x16x2_t s2 = { { vld1q_s8(A8), vld1q_s8(B8) } };
+    vst2q_s8(W8 + 1, s2);
+    put(W8, 36);
+    int16x8x4_t s4 = { { vld1q_s16(A16), vld1q_s16(B16), vld1q_s16(D16), vld1q_s16(S16) } };
+    vst4q_s16(W16 + 1, s4);
+    put(W16, 68);
+  }
 #else
   static const uint32_t off[4] = { 12, 0, 40, 4 };
   static const uint16_t off16[8] = { 3, 0, 7, 1, 2, 9, 4, 5 };
@@ -573,6 +597,32 @@ static void t_mem(void) {
     int8_t s[64];
     for (int i = 0; i < 16; i++) { s[4 * i] = A8[i]; s[4 * i + 1] = B8[i]; s[4 * i + 2] = D8[i]; s[4 * i + 3] = S8[i]; }
     put(s, 64);
+  }
+  {
+    const int8_t *m8 = (const int8_t *)MEM + 1;
+    const int16_t *m16 = (const int16_t *)MEM + 1;
+    for (int k = 0; k < 2; k++) {
+      for (int i = 0; i < 16; i++) t8[i] = m8[2 * i + k];
+      put(t8, 16);
+    }
+    for (int k = 0; k < 2; k++) {
+      for (int i = 0; i < 8; i++) t16[i] = m16[2 * i + k];
+      put(t16, 16);
+    }
+    for (int k = 0; k < 4; k++) {
+      for (int i = 0; i < 8; i++) t16[i] = m16[4 * i + k];
+      put(t16, 16);
+    }
+    for (int k = 0; k < 4; k += 2) {
+      for (int i = 0; i < 4; i++) t32[i] = MEM[1 + 4 * i + k];
+      put(t32, 16);
+    }
+    for (int i = 0; i < 16; i++) { W8[1 + 2 * i] = A8[i]; W8[2 + 2 * i] = B8[i]; }
+    put(W8, 36);
+    for (int i = 0; i < 8; i++) {
+      W16[1 + 4 * i] = A16[i]; W16[2 + 4 * i] = B16[i]; W16[3 + 4 * i] = D16[i]; W16[4 + 4 * i] = S16[i];
+    }
+    put(W16, 68);
   }
 #endif
 }

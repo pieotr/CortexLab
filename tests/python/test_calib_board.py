@@ -8,9 +8,13 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -412,6 +416,467 @@ class Firmware(unittest.TestCase):
                 names = board.elf_read(info, names_addr, names_size).split(b"\0")
                 self.assertEqual(names[0], b"alu")
                 self.assertIn(b"ldr_ldr_dep", names)
+
+
+# ---- NUCLEO-G474RE program (block version 2) -----------------------------------------------------------------------
+G4_IRQ = dict(
+    cpsie_base=4,
+    ret_base=5,
+    entry=16,
+    exit=17,
+    tail=11,
+    tail_exit=17,
+    preempt=16,
+    preempt_exit=17,
+    fp_entry_lazy=16,
+    fp_exit_lazy=17,
+    fp_lazy_save=20,
+    fp_use_nolazy=3,
+    fp_exit_saved=34,
+    fp_entry_full=33,
+    fp_exit_full=34,
+    fp_entry_aspen0=33,
+    systick=214,
+)
+G4_NAMES_ADDR, G4_KERN_ADDR, G4_IRQ_ADDR = 0x08006000, 0x08010000, 0x08010100
+
+
+def make_block_v2(calib=None, irq=None, kern=None, state=3, skip=(), reps=5, **ext_kw) -> dict:
+    """Block version 2 as g474.c writes it: {"block": bytes, "names", "kern_names", "irq_names", "regions"}.
+    calib: {phase: {case: cycles per copy}} (default expected.json m4), irq: {item: raw cycles}, kern: {(phase,
+    kernel): (cycles, checksum)}, skip: phases with status 2 (mask)."""
+    names = list(EXPECTED["m4"])
+    nc = len(names)
+    keys = ["m4", "m4:fpOoo=0", "m4:itFold=0"]
+    off = 44 + 32 + 9 * 16
+    descs, data = [], []
+    for pid in board.G4_PHASES:
+        kind = {"G": 2, "H16": 3, "H170": 3}.get(pid, 1)
+        fast = pid in ("C", "D", "E", "F", "H170")
+        npasses = 3 if pid == "A" else 1
+        nitems = {1: nc, 2: 17, 3: 12}[kind]
+        nwords = {1: npasses * reps * nc, 2: reps * 17, 3: 12 * (reps + 1)}[kind]
+        vals = []
+        if kind == 1:
+            for ps in range(npasses):
+                cv = dict(EXPECTED[keys[ps]], **((calib or {}).get(pid, {}) if ps == 0 else {}))
+                for _ in range(reps):
+                    vals += [int(cv[n] * 16) for n in names]
+        elif kind == 2:
+            items = dict(G4_IRQ, **(irq or {}))
+            for _ in range(reps):
+                vals += [items[n] for n, _ in board.G4_IRQ_ITEMS]
+        else:
+            for k, n in enumerate(board.G4_KERNELS):
+                cyc, ck = (kern or {}).get((pid, n), (1000 + 10 * k, 0xC0DE0000 + k))
+                vals += [cyc] * reps + [ck]
+        status = 2 if pid in skip else 1
+        pid_word = struct.unpack("<I", pid.encode().ljust(4, b"\0"))[0]
+        acr = (0x40704 if fast else 0x40600) if pid not in ("B", "D") else (0x40004 if fast else 0x40000)
+        code = {"E": 0x10000001, "F": 0x2000C001}.get(pid, 0x0800CE99)
+        hclk = 170_000_000 if fast else 16_000_000
+        descs += [pid_word, kind, status, hclk, acr, code, npasses, reps, nitems, off, nwords, 100000, 0, 0, 0, 199]
+        data += vals if status == 1 else [0] * nwords
+        off += nwords
+    blob = b"".join(n.encode() + b"\0" for n in names)
+    kblob = b"".join(n.encode() + b"\0" for n in board.G4_KERNELS)
+    iblob = b"".join(n.encode() + b"\0" for n, _ in board.G4_IRQ_ITEMS)
+    ext = dict.fromkeys(board.G4_EXT_FIELDS, 0)
+    ext.update(
+        board=board.G4_BOARD,
+        ext_size=128,
+        nphases=9,
+        phase_size=64,
+        block_words=off,
+        idcode=0x20010469,
+        flash_optr=0xFFEFF8AA,
+        phase_mask=0x1FF,
+        clk_status=1,
+        uart_brr=35556,
+        uart_kclk=16_000_000,
+        fpccr_reset=0xC0000000,
+        kern_names_addr=G4_KERN_ADDR,
+        kern_names_size=len(kblob),
+        irq_names_addr=G4_IRQ_ADDR,
+        irq_names_size=len(iblob),
+        nkern=12,
+        nirq=17,
+        systick_load=199,
+        uart_status=1,
+    )
+    ext.update(ext_kw)
+    hdr = header(
+        version=2,
+        state=state,
+        ncases=nc,
+        nreps=reps,
+        npasses=3,
+        names_addr=G4_NAMES_ADDR,
+        names_size=len(blob),
+        cpuid=0x410FC241,
+        acr_addr=0x40022000,
+        acr_reset=0x40601,
+        acr_run=0x40600,
+        mbox_status=1,
+        pass_req1=board.ACTLR_DISOOFP,
+        pass_req2=board.ACTLR_DISFOLD,
+        pass_actlr1=board.ACTLR_DISOOFP,
+        pass_actlr2=board.ACTLR_DISFOLD,
+    )
+    block = board.words_to_bytes(hdr + [ext[f] for f in board.G4_EXT_FIELDS] + descs + data)
+    pad = lambda b: b + b"\0" * (-len(b) % 4)  # noqa: E731
+    regions = {board.BLOCK_ADDR: block, G4_NAMES_ADDR: pad(blob), G4_KERN_ADDR: pad(kblob), G4_IRQ_ADDR: pad(iblob)}
+    return {"block": block, "names": blob, "kern_names": kblob, "irq_names": iblob, "regions": regions}
+
+
+def uart_dump(regions: dict) -> list[str]:
+    """Lines of the machine-readable dump (g474.c g4_dump), written here independently of board.py."""
+    out = [f"CLCB2 BEGIN 1 {len(regions)}"]
+    for base, data in regions.items():
+        words = list(struct.unpack(f"<{len(data) // 4}I", data))
+        out.append(f"CLCB2 R {base:08X} {len(words):08X}")
+        for i in range(0, len(words), 8):
+            addr, w = base + 4 * i, words[i : i + 8]
+            crc = zlib.crc32(struct.pack(f"<{len(w)}I", *w), zlib.crc32(struct.pack("<I", addr)))
+            out.append("CLCB2 D " + " ".join(f"{x:08X}" for x in [addr, *w, crc]))
+        out.append(f"CLCB2 E {base:08X} {zlib.crc32(data):08X}")
+    out.append("CLCB2 END")
+    return out
+
+
+def struct_fields(src: str, name: str, sizes: dict | None = None) -> list[str]:
+    """Field names of a C struct of uint32_t fields (arrays expanded: actlr[3] -> actlr0..2)."""
+    body = src.split(f"}} {name};")[0].rsplit("typedef struct {", 1)[1]
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+    fields = []
+    for decl in re.findall(r"uint32_t ([^;]+);", body):
+        for part in decl.split(","):
+            m = re.match(r"\s*(\w+)(?:\[(\w+)\])?", part)
+            n = int((sizes or {}).get(m[2], m[2])) if m[2] else 1
+            fields += [m[1]] if n == 1 else [f"{m[1]}{i}" for i in range(n)]
+    return fields
+
+
+class G474(unittest.TestCase):
+    """NUCLEO-G474RE program: block version 2, UART dump, analysis of the phases (no hardware, no compiler)."""
+
+    def test_constants_match_firmware(self):
+        src = (ROOT / "tests" / "calib" / "board" / "g474.c").read_text(encoding="utf-8")
+        defs = {m[0]: int(m[1], 0) for m in re.findall(r"#define (\w+) (0x[0-9A-Fa-f]+|\d+)u\b", src)}
+        defs |= {m[0]: 1 << int(m[1]) for m in re.findall(r"#define (\w+) \(1u << (\d+)\)", src)}
+        for name in (
+            "G4_VERSION",
+            "G4_BOARD",
+            "G4_DEV_ID",
+            "G4_EXT_WORDS",
+            "G4_PH_WORDS",
+            "MB_F_PHASES",
+            "MB_F_NOUART",
+        ):
+            self.assertEqual(defs[name], getattr(board, name), name)
+        self.assertEqual(defs["G4_NPHASES"], len(board.G4_PHASES))
+        self.assertEqual(defs["G4_NIRQ"], len(board.G4_IRQ_ITEMS))
+        self.assertEqual(struct_fields(src, "g4_ext_t", {}), board.G4_EXT_FIELDS)
+        self.assertEqual(struct_fields(src, "g4_phase_t"), board.G4_PHASE_FIELDS)
+        enum = re.search(r"enum \{ (PH_A[^}]*) \}", src)[1]
+        self.assertEqual([x.strip()[3:] for x in enum.split(",")], list(board.G4_PHASES))
+        plan = src.split("g4_plan[G4_NPHASES] = {")[1].split("};")[0]
+        self.assertEqual(re.findall(r'\{"(\w+)"', plan), list(board.G4_PHASES))
+        names = re.search(r"g4_irq_names\[\] =\s*((?:\"[^\"]*\"\s*)+);", src)[1]
+        names = "".join(re.findall(r'"([^"]*)"', names)).split("\\0")[:-1]
+        self.assertEqual(names, [n for n, _ in board.G4_IRQ_ITEMS])
+        base = [int(x, 0) for x in re.search(r"g4_irq_base\[G4_NIRQ\] = \{([^}]*)\}", src)[1].split(",")]
+        want = [0xFF if b is None else 0xFE if b == "LOAD" else names.index(b) for _, b in board.G4_IRQ_ITEMS]
+        self.assertEqual(base, want)
+        self.assertEqual(re.search(r"#define G4_ST_LOAD (\d+)u", src)[1], "199")
+        ksrc = (ROOT / "tests" / "calib" / "board" / "g474_kernels.c").read_text(encoding="utf-8")
+        kn = re.search(r"g4_kern_names\[\] =\s*((?:\"[^\"]*\"\s*)+);", ksrc)[1]
+        self.assertEqual("".join(re.findall(r'"([^"]*)"', kn)).split("\\0")[:-1], board.G4_KERNELS)
+        hdr = (ROOT / "tests" / "calib" / "board" / "g474.h").read_text(encoding="utf-8")
+        self.assertEqual(int(re.search(r"#define G4_NKERN (\d+)u", hdr)[1]), len(board.G4_KERNELS))
+        self.assertEqual(board.FAMILY_CODES["G4"], 9)  # board_emu.js G4.FAMILY_G4
+
+    def test_decode_v2(self):
+        b = make_block_v2(skip=("D",))
+        res = board.decode_block(b["block"], b["names"], b["kern_names"], b["irq_names"])
+        self.assertEqual(res["version"], 2)
+        self.assertTrue(res["complete"])
+        self.assertEqual([p["id"] for p in res["phases"]], list(board.G4_PHASES))
+        a = res["phases"][0]
+        self.assertEqual(len(a["passes"]), 3)
+        self.assertEqual(a["passes"][0]["cases"]["alu"], [16] * 5)
+        self.assertEqual(len(res["passes"]), 3)  # phase A in the shape of version 1
+        self.assertEqual(res["passes"][1]["req"], board.ACTLR_DISOOFP)
+        g = next(p for p in res["phases"] if p["id"] == "G")
+        self.assertEqual(g["items"]["systick"], [214] * 5)
+        h = next(p for p in res["phases"] if p["id"] == "H170")
+        self.assertEqual(h["kernels"]["fib_rec"]["checksum"], 0xC0DE0005)
+        d = next(p for p in res["phases"] if p["id"] == "D")
+        self.assertFalse(d["complete"])
+        # names from the defaults when the blobs are missing; a short read is incomplete
+        res = board.decode_block(b["block"], b["names"])
+        self.assertEqual(res["kern_names"], board.G4_KERNELS)
+        self.assertFalse(board.decode_block(b["block"][:-400], b["names"])["complete"])
+        with self.assertRaises(board.CalibError):
+            board.decode_block(b["block"][:300], None)
+        bad = bytearray(b["block"])
+        bad[176:180] = b"XXXX"
+        with self.assertRaisesRegex(board.CalibError, "nieznanego programu"):
+            board.decode_block(bytes(bad), None)
+
+    def test_uart_log(self):
+        b = make_block_v2()
+        lines = uart_dump(b["regions"])
+        text = "== CortexLab ==\r\nFaza A: OK\r\n" + "\r\n".join(lines) + "\r\n"
+        got = board.parse_uart_log(text)
+        self.assertEqual(got["regions"], b["regions"])
+        self.assertEqual((got["dumps"], got["used"], got["repaired"], got["errors"]), (1, 1, 0, []))
+        raw = board.raw_from_regions(got["regions"])
+        self.assertEqual(raw["names"], b["names"])
+        self.assertEqual(raw["kern_names"], b["kern_names"])
+        self.assertEqual(raw["irq_names"], b["irq_names"])
+        # one damaged character: CRC error; a second dump (B1) repairs the line
+        k = next(i for i, ln in enumerate(lines) if ln.startswith("CLCB2 D 20000100"))
+        broken = list(lines)
+        broken[k] = broken[k][:20] + ("0" if broken[k][20] != "0" else "1") + broken[k][21:]
+        with self.assertRaisesRegex(board.CalibError, "zła suma CRC"):
+            board.parse_uart_log("\n".join(broken))
+        got = board.parse_uart_log("\n".join(lines + broken))  # newest dump damaged, older one fine
+        self.assertEqual(got["regions"], b["regions"])
+        self.assertEqual((got["used"], got["repaired"]), (2, 1))
+        self.assertIn("zła suma CRC", got["errors"][0])
+        # a missing line and a truncated log (no END): the complete older dump is used
+        missing = lines[:k] + lines[k + 1 :]
+        got = board.parse_uart_log("\n".join(lines + missing[:40]))
+        self.assertEqual((got["used"], got["regions"]), (1, b["regions"]))
+        with self.assertRaisesRegex(board.CalibError, "niepełny albo uszkodzony"):
+            board.parse_uart_log("\n".join(missing))
+        # lines from a different measurement do not pass the CRC of the whole region
+        other = uart_dump(make_block_v2(irq={"entry": 17})["regions"])
+        k2 = next(i for i, ln in enumerate(other) if ln.startswith("CLCB2 E 20000040"))
+        mixed = other[:k2] + [lines[next(i for i, ln in enumerate(lines) if ln.startswith("CLCB2 E 20000040"))]]
+        with self.assertRaises(board.CalibError):
+            board.parse_uart_log("\n".join(mixed + other[k2 + 1 :]))
+        with self.assertRaisesRegex(board.CalibError, "nie ma zrzutu"):
+            board.parse_uart_log("tylko tekst\n")
+
+    def test_mailbox_and_phases(self):
+        w = board.g4_mailbox_words(board.parse_phases("a, C,h170"), board.MB_F_ONEPASS)
+        self.assertEqual(w[:5], [board.MB_MAGIC, 1, 9, board.MB_F_ONEPASS | board.MB_F_PHASES, 0x40022000])
+        self.assertEqual(w[12], 1 | 1 << 4 | 1 << 8)
+        self.assertEqual(w[15], ~sum(w[:15]) & 0xFFFFFFFF)
+        self.assertEqual(board.g4_mailbox_words()[3], 0)
+        with self.assertRaisesRegex(board.CalibError, "Nieznana faza"):
+            board.parse_phases("A,X")
+        ns = lambda **kw: board.parse_args([x for k, v in kw.items() for x in (f"--{k}", v)])  # noqa: E731
+        ident = {"device_id": 0x469}
+        self.assertEqual(board.select_board(ns(), ident, "m4"), board.G4_BOARD_ID)
+        self.assertIsNone(board.select_board(board.parse_args(["--generic"]), ident, "m4"))
+        self.assertIsNone(board.select_board(ns(), {"device_id": 0x413}, "m4"))
+        self.assertEqual(board.select_board(ns(board="nucleo-g474re"), {"device_id": None}, "m4"), "nucleo-g474re")
+
+    def test_analyze_phases(self):
+        b = make_block_v2(
+            calib={"B": {"ldr_x4": 5}, "C": {"alu": 2}, "F": {"ldr_x4": 6}},
+            irq={"fp_entry_aspen0": 16, "systick": 212},
+            kern={("H16", "fib_rec"): (25000, 0xC0DE0005), ("H170", "dot_q15_c"): (900, 0xBAD)},
+        )
+        emu = make_block_v2(kern={("H16", "fib_rec"): (25001, 0xC0DE0005)})
+        pred = board.decode_block(emu["block"], emu["names"], emu["kern_names"], emu["irq_names"])
+        raw = {k: b[k] for k in ("block", "names", "kern_names", "irq_names")}
+        raw["predictions"] = {"source": "test", "runs": [], "result": pred, "block_hex": ""}
+        ident = {"cpuid": 0x410FC241, "mvfr0": None, "info": {}, "device_id": 0x469, "device_name": "STM32G474"}
+        rep = board.analyze(raw, ident, "G4", "m4", None, EXPECTED, SENSITIVITY, "test", [], "expected.json")
+        g = {p["id"]: p for p in rep["g474"]["phases"]}
+        self.assertEqual(rep["summary"]["match"], rep["summary"]["compared"])  # phase A = model
+        self.assertEqual(g["A"]["passes"][1]["model_key"], "m4:fpOoo=0")
+        self.assertEqual(g["B"]["summary"]["differ"], 1)
+        row = next(r for r in g["B"]["rows"] if r["case"] == "ldr_x4")
+        self.assertEqual(
+            (row["model"], row["board"], row["diff"]), (EXPECTED["m4"]["ldr_x4"], 5, 5 - EXPECTED["m4"]["ldr_x4"])
+        )
+        self.assertEqual(g["C"]["summary"]["differ"], 1)  # vs the emulator run of phase C
+        self.assertEqual(g["F"]["summary"]["differ"], 1)  # vs phase A on the board
+        irq = {r["item"]: r for r in g["G"]["rows"]}
+        self.assertEqual((irq["entry"]["board_net"], irq["entry"]["diff"]), (12, 0))
+        self.assertEqual((irq["fp_entry_aspen0"]["board_net"], irq["fp_entry_aspen0"]["diff"]), (12, -17))
+        self.assertEqual((irq["systick"]["board_net"], irq["systick"]["diff"]), (12, -2))
+        self.assertEqual(irq["fp_lazy_save"]["board_net"], 17)
+        k16 = {r["kernel"]: r for r in g["H16"]["rows"]}
+        self.assertEqual((k16["fib_rec"]["diff"], k16["fib_rec"]["checksum_ok"]), (-1, True))
+        k170 = {r["kernel"]: r for r in g["H170"]["rows"]}
+        self.assertFalse(k170["dot_q15_c"]["checksum_ok"])
+        self.assertFalse(k170["dot_q15_c"]["same_as_other"])
+        self.assertTrue(any("suma kontrolna" in w and "dot_q15_c" in w for w in rep["warnings"]))
+        md = board.markdown(rep)
+        self.assertIn("## NUCLEO-G474RE: fazy pomiaru", md)
+        self.assertIn("| `fp_entry_aspen0` |", md)
+        self.assertIn("**NIE**", md)
+        # without predictions: A, B, E against expected.json, the rest only recorded
+        raw.pop("predictions")
+        rep = board.analyze(raw, ident, "G4", "m4", None, EXPECTED, SENSITIVITY, "test", [], "expected.json")
+        g = {p["id"]: p for p in rep["g474"]["phases"]}
+        self.assertEqual(g["C"]["summary"]["compared"], 0)
+        self.assertIn("brak przewidywań", g["G"]["note"])
+        self.assertTrue(any("Brak przewidywań emulatora" in w for w in rep["warnings"]))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            board.print_summary(rep, board.Console())
+        self.assertIn("faza H170", out.getvalue())
+
+    def test_program_identity(self):
+        b = make_block_v2(hash_addr=0x08000000, hash_size=8, flash_hash=board.fnv1a_words(b"\1\0\0\0\2\0\0\0"))
+        raw = {k: b[k] for k in ("block", "names", "kern_names", "irq_names")}
+        res = board.decode_block(raw["block"], raw["names"])
+        elfd = {"symbols": {}, "sections": [(0x08000000, b"\1\0\0\0\2\0\0\0")]}
+        g4, w = board.analyze_g474(res, None, EXPECTED, "m4", elfd)
+        self.assertTrue(g4["same_program"])
+        elfd["sections"] = [(0x08000000, b"\1\0\0\0\3\0\0\0")]
+        g4, w = board.analyze_g474(res, None, EXPECTED, "m4", elfd)
+        self.assertFalse(g4["same_program"])
+        self.assertTrue(any("nie jest tym plikiem ELF" in x for x in w))
+        # clock not reached: fast phases reported as skipped
+        b = make_block_v2(clk_status=5)
+        res = board.decode_block(b["block"], b["names"])
+        g4, w = board.analyze_g474(res, None, EXPECTED, "m4", None)
+        self.assertTrue(any("PLL nie zsynchronizował" in x for x in w))
+
+    @unittest.skipIf(os.name == "nt", "termios")
+    def test_uart_port(self):
+        """--uart on a pseudo-terminal: raw 115200 8N1, waits for a complete dump."""
+        import pty
+
+        master, slave = pty.openpty()
+        name = os.ttyname(slave)
+        text = "\r\n".join(["start", *uart_dump(make_block_v2()["regions"])]) + "\r\n"
+
+        def feed():
+            time.sleep(0.3)
+            for i in range(0, len(text), 512):
+                os.write(master, text[i : i + 512].encode())
+
+        t = threading.Thread(target=feed)
+        t.start()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                got = board.read_uart(name, 10, board.Console())
+        finally:
+            t.join()
+            os.close(master)
+            os.close(slave)
+        self.assertIn("CLCB2 END", got)
+        self.assertEqual(len(board.parse_uart_log(got)["regions"]), 4)
+
+
+class G474Firmware(unittest.TestCase):
+    """The NUCLEO-G474RE program built and run in the emulator (needs arm-none-eabi-gcc and node or deno)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fw = board.load_fw_build()
+        cls.comp = cls.fw.find_compiler("gcc")
+        if not cls.comp:
+            raise unittest.SkipTest("brak arm-none-eabi-gcc")
+        cls.tmp = Path(tempfile.mkdtemp())
+        res = cls.fw.build_board(board.G4_BOARD_ID, cls.comp, cls.tmp)
+        if not res["ok"]:
+            raise AssertionError(res["log"])
+        cls.res = res
+        cls.elf = Path(res["elf"])
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def main(self, *args) -> tuple[int, str, dict | None]:
+        out_dir = self.tmp / "out"
+        before = set(out_dir.glob("*.json")) if out_dir.exists() else set()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = board.main([*args, "--out", str(out_dir)])
+        new = sorted(set(out_dir.glob("*.json")) - before) if out_dir.exists() else []
+        rep = json.loads(new[-1].read_text(encoding="utf-8")) if new else None
+        return rc, out.getvalue(), rep
+
+    def test_image(self):
+        info = board.elf_info(self.elf)
+        sym = info["symbols"]
+        self.assertTrue(board.is_g474_elf(info))
+        self.assertEqual(sym["calib_mbox"][0], board.MBOX_ADDR)
+        self.assertEqual(sym["calib_result"][0], board.BLOCK_ADDR)
+        vec = struct.unpack_from("<118I", board.elf_read(info, 0x08000000, 118 * 4))
+        self.assertEqual(vec[0], 0x2000C000)  # _estack: SRAM1 below the code copy (link_g474.ld)
+        self.assertEqual(vec[1], sym["Reset_Handler"][0] | 1)
+        self.assertEqual(vec[15], sym["g4_systick"][0] | 1)
+        self.assertEqual(vec[16 + 54], sym["g4_irq_a"][0] | 1)  # TIM6_DACUNDER, RM0440 table 100
+        self.assertEqual(vec[16 + 55], sym["g4_irq_b"][0] | 1)
+        self.assertTrue(all(v & 1 for v in vec[2:]))
+        # copies of the cases in CCM and SRAM: run addresses, functions demoted for the emulator profile
+        self.assertTrue(0x10000000 <= sym["calib_run_ccm"][0] < 0x10008000)
+        self.assertTrue(0x2000C000 <= sym["calib_run_sram"][0] < 0x20014000)
+        self.assertEqual(sym["calib_run_ccm"][2], 0)  # STT_NOTYPE
+        use = self.res["usage"]
+        for name, (_start, size) in self.fw.BOARDS[board.G4_BOARD_ID]["regions"].items():
+            self.assertLessEqual(use[name], size, name)
+        self.assertEqual(Path(self.res["files"]["bin"]).stat().st_size, use["flash"])
+        # the block of version 2 fits in the result area (header, extension, descriptors, data)
+        self.assertGreater(sym["calib_result"][1], 4 * (44 + 32 + 9 * 16 + 3 * 5 * 81))
+        self.assertLess(board.BLOCK_ADDR + sym["calib_result"][1], 0x2000C000 - 0x1000)
+
+    def test_clang(self):
+        comp = self.fw.find_compiler("clang")
+        if not comp:
+            self.skipTest("brak clang + ld.lld")
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self.fw.build_board(board.G4_BOARD_ID, comp, Path(tmp))
+            self.assertTrue(res["ok"], res["log"])
+            self.assertNotIn("warning", res["log"].lower())
+            self.assertTrue(board.is_g474_elf(board.elf_info(Path(res["elf"]))))
+
+    def test_simulate_and_uart_log(self):
+        if not board.node_cmd():
+            self.skipTest("brak node i deno")
+        rc, out, rep = self.main("--simulate", "--elf", str(self.elf))
+        self.assertEqual(rc, 0, out)
+        g4 = rep["g474"]
+        self.assertEqual(rep["device"]["id"], "0x469")
+        self.assertTrue(g4["same_program"])
+        self.assertTrue(g4["uart_check"]["ok"], g4["uart_check"])
+        self.assertEqual(len(g4["predictions"]["runs"]), 5)
+        for ph in g4["phases"]:
+            self.assertEqual(ph["status"], "OK", ph["id"])
+            self.assertEqual(ph["summary"]["differ"], 0, ph["id"])
+            self.assertGreater(ph["summary"]["compared"], 0, ph["id"])
+        self.assertEqual(rep["summary"]["match"], 81)
+        # the UART text of the emulator run through the log path; predictions from a fresh emulator run
+        d = board.run_board_emu(
+            board.node_cmd(), self.elf, "m4", board.g4_mailbox_words(board.parse_phases("A,G")), board.Console()
+        )
+        self.assertEqual([r["phases"] for r in d["runs"]], [["A", "G"], ["A"], ["A"]])
+        log = self.tmp / "uart.log"
+        log.write_text("smieci\r\n" + d["uart"], encoding="latin-1")
+        rc, out, rep = self.main("--uart-log", str(log), "--elf", str(self.elf))
+        self.assertEqual(rc, 0, out)
+        g = {p["id"]: p for p in rep["g474"]["phases"]}
+        self.assertEqual(g["G"]["summary"]["differ"], 0)
+        self.assertEqual(g["C"]["status"], board.G4_STATUS[2])
+        self.assertTrue((self.elf.parent / (self.elf.stem + ".emu.json")).exists())  # predictions saved
+
+    def test_other_chip_runs_generic(self):
+        """DEV_ID other than 0x469: the same ELF runs the generic measurement (block version 1)."""
+        node = board.node_cmd()
+        if not node:
+            self.skipTest("brak node i deno")
+        p = subprocess.run(
+            [*node, str(board.HERE / "board_emu.js"), str(self.elf), "--devid=0x413"], capture_output=True, text=True
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d = json.loads(p.stdout)
+        res = board.decode_block(board.words_to_bytes(d["block"]), board.words_to_bytes(d["names"]))
+        self.assertEqual((res["version"], res["header"]["state"], res["core"]), (1, 3, "m4"))
+        self.assertTrue(res["complete"])
+        rows = board.compare(res, EXPECTED)
+        self.assertFalse([r for r in rows if r["diff"]])
 
 
 FAKE_CLI = """\

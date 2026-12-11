@@ -1133,51 +1133,46 @@
         }
     };
   }
-  // VLD2x / VLD4x / VST2x / VST4x: offsets per beat (QEMU mve_helper.c, checked against the full deinterleave)
-  const IL = {
-    2: {
-      8: [
-        [0, 2, 12, 14],
-        [4, 6, 8, 10],
-      ],
-      16: [
-        [0, 1, 6, 7],
-        [2, 3, 4, 5],
-      ],
-      32: [
-        [0, 4, 24, 28],
-        [8, 12, 16, 20],
-      ],
-    },
-    4: {
-      8: [
-        [0, 1, 10, 11],
-        [2, 3, 12, 13],
-        [4, 5, 14, 15],
-        [6, 7, 8, 9],
-      ],
-      16: [
-        [0, 0, 5, 5],
-        [1, 1, 6, 6],
-        [2, 2, 7, 7],
-        [3, 3, 4, 4],
-      ],
-      32: [
-        [0, 1, 10, 11],
-        [2, 3, 12, 13],
-        [4, 5, 14, 15],
-        [6, 7, 8, 9],
-      ],
-    },
-  };
+  // VLD2x / VLD4x / VST2x / VST4x, beat by beat as in the Arm v8-M ARM pseudocode (DDI0553B.z, VLD2/VLD4/VST2/VST4):
+  // each beat accesses one word of memory element by element (MemA_MVE[address, esize DIV 8]), so only the element
+  // size has to be aligned (B7.6 RCWNS: VLD2.16/VLD4.16 halfword, VLD2.32/VLD4.32 word, the .8 forms any address).
   function interleaved(ins, X, load) {
     const ways = +X.stem[3],
       pat = +X.stem[4],
-      es = X.es;
-    const off = IL[ways][es][pat];
+      es = X.es,
+      eb = es >>> 3,
+      elements = 4 / eb;
     const q = X.f.VQd,
       rn = X.f.Rn,
       wb = /_wb$/.test(X.name);
+    // per beat: word offset in memory, register beat (xBeat) and per element: register (y) and element (xE)
+    const plan = [];
+    for (let beat = 0; beat < 4; beat++) {
+      const b0 = beat & 1,
+        b1 = beat >>> 1;
+      let word, xBeat;
+      if (ways === 2) {
+        word = (b1 << 2) | (((b1 + pat) & 1) << 1) | b0;
+        xBeat = (b1 << 1) | ((pat & 1) ^ b1);
+      } else {
+        word = (b1 << 3) | (((b1 + pat) & 3) << 1) | b0;
+        xBeat = (b1 << 1) | ((pat >>> 1) ^ (pat & 1 & b1));
+      }
+      const el = [];
+      for (let e = 0; e < elements; e++) {
+        let y, xE;
+        if (ways === 2) {
+          if (es === 8) [y, xE] = [e & 1, (b0 << 1) | ((e >>> 1) & 1)];
+          else if (es === 16) [y, xE] = [e & 1, b0];
+          else [y, xE] = [b0, 0];
+        } else if (es === 8) [y, xE] = [e & 3, (((pat & 1) ^ b1) << 1) | b0];
+        else if (es === 16) [y, xE] = [(b0 << 1) | (e & 1), (pat & 1) ^ b1];
+        else [y, xE] = [(((pat & 1) ^ b1) << 1) | b0, 0];
+        // byte offset of the element inside the Q register file view: register q + y, beat xBeat, element xE
+        el.push({ off: 4 * word + e * eb, reg: q + y, idx: (xBeat * 4) / eb + xE });
+      }
+      plan.push(el);
+    }
     ins.ar = [rn];
     ins.wb = wb;
     ins.mem = 'v';
@@ -1186,57 +1181,12 @@
         base = c.r[rn];
       c.ea = base;
       c._eaSet = c.icount;
-      for (let beat = 0; beat < 4; beat++) {
-        const o = off[beat];
-        if (ways === 2) {
-          if (es === 8) {
-            const a = base + o * 2;
-            if (load) {
-              let d = ld(c, a >>> 0, 4);
-              for (let e = 0; e < 4; e++, d >>>= 8) v.u8[(q + (e & 1)) * 16 + o + (e >>> 1)] = d & 255;
-            } else {
-              let d = 0;
-              for (let e = 3; e >= 0; e--) d = (d << 8) | v.u8[(q + (e & 1)) * 16 + o + (e >>> 1)];
-              st(c, a >>> 0, 4, d >>> 0);
-            }
-          } else if (es === 16) {
-            const a = base + o * 4;
-            if (load) {
-              const d = ld(c, a >>> 0, 4);
-              v.u16[q * 8 + o] = d & 0xffff;
-              v.u16[(q + 1) * 8 + o] = d >>> 16;
-            } else st(c, a >>> 0, 4, (v.u16[q * 8 + o] | (v.u16[(q + 1) * 8 + o] << 16)) >>> 0);
-          } else {
-            const a = base + o,
-              r = q + (beat & 1);
-            if (load) v.u32[r * 4 + (o >>> 3)] = ld(c, a >>> 0, 4);
-            else st(c, a >>> 0, 4, v.u32[r * 4 + (o >>> 3)]);
-          }
-        } else if (es === 8) {
-          const a = base + o * 4;
-          if (load) {
-            let d = ld(c, a >>> 0, 4);
-            for (let e = 0; e < 4; e++, d >>>= 8) v.u8[(q + e) * 16 + o] = d & 255;
-          } else {
-            let d = 0;
-            for (let e = 3; e >= 0; e--) d = (d << 8) | v.u8[(q + e) * 16 + o];
-            st(c, a >>> 0, 4, d >>> 0);
-          }
-        } else if (es === 16) {
-          const a = base + o * 8 + (beat & 1) * 4,
-            y = (beat & 1) * 2;
-          if (load) {
-            const d = ld(c, a >>> 0, 4);
-            v.u16[(q + y) * 8 + o] = d & 0xffff;
-            v.u16[(q + y + 1) * 8 + o] = d >>> 16;
-          } else st(c, a >>> 0, 4, (v.u16[(q + y) * 8 + o] | (v.u16[(q + y + 1) * 8 + o] << 16)) >>> 0);
-        } else {
-          const a = base + o * 4,
-            y = (beat + (off[0] & 2)) & 3;
-          if (load) v.u32[(q + y) * 4 + (o >>> 2)] = ld(c, a >>> 0, 4);
-          else st(c, a >>> 0, 4, v.u32[(q + y) * 4 + (o >>> 2)]);
+      for (let beat = 0; beat < 4; beat++)
+        for (const t of plan[beat]) {
+          const a = (base + t.off) >>> 0;
+          if (load) set(v, t.reg, t.idx, es, ld(c, a, eb));
+          else st(c, a, eb, get(v, t.reg, t.idx, es, false));
         }
-      }
       if (wb) c.r[rn] = (base + (ways === 2 ? 32 : 64)) >>> 0;
     };
   }

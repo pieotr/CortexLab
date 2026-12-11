@@ -30,7 +30,8 @@ python3 tests/calib/board.py
 1. skrypt znajduje STM32_Programmer_CLI (PATH, `~/st/stm32cubeclt_*`, `/opt/st`, `C:\ST`) i łączy się przez SWD
    w trybie hot-plug, bez resetu;
 2. czyta nazwę i ID układu, CPUID (0xE000ED00) i MVFR0 (czy jest FPU), wybiera program dla rdzenia i rodzinę STM32
-   (adres FLASH_ACR, zegar po resecie);
+   (adres FLASH_ACR, zegar po resecie); na STM32G474 (DEV_ID 0x469, np. NUCLEO-G474RE) wybiera program z fazami
+   ([niżej](#nucleo-g474re-jeden-program-wszystkie-fazy));
 3. przy pierwszym uruchomieniu buduje program (`tests/calib/board/build/gcc/calib_<rdzeń>.elf`, kilka sekund);
 4. wgrywa go, zapisuje do SRAM pod 0x2000_0000 skrzynkę z parametrami rodziny (w C0, G0, U0, WB, WL kasuje też bit
    FLASH_ACR.EMPTY, żeby układ pusty przed wgraniem nie wystartował z bootloadera) i resetuje układ;
@@ -54,6 +55,9 @@ zastępuje program na płytce (option bytes zostają bez zmian); po pomiarze wgr
 | `--block B.bin --names N.bin` (albo `--elf`) | analiza bloku zrzuconego ręcznie |
 | `--emu --set p=v` | porównanie ze świeżym przebiegiem emulatora z innymi parametrami (`run.py`) |
 | `--simulate` | cała ścieżka w emulatorze CortexLab zamiast płytki (test bez sprzętu) |
+| `--board nucleo-g474re`, `--generic` | program z fazami dla NUCLEO-G474RE (na STM32G474 wybierany sam); `--generic`: zwykły `calib_m4` także na G474 |
+| `--phases A,C,G` | program NUCLEO-G474RE: tylko te fazy |
+| `--uart-log LOG`, `--uart PORT` | program NUCLEO-G474RE: wyniki z zapisanego logu terminala albo prosto z portu ST-LINK VCP (bez SWD) |
 | `-v` | pokaż polecenia i odpowiedzi narzędzi |
 
 | Komunikat | Co zrobić |
@@ -116,6 +120,190 @@ F2, L1) albo M33 (L5, U5, H5).
    `vfma_mul_alu` i `vdiv_8alu` z wynikami bez tej opcji. Odpowiednik w emulatorze: `--set fpOoo=0`. Cortex-M7 nie
    ma tego bitu (bit 9 ACTLR jest tam zarezerwowany), więc na M7 opcja nic nie zmienia.
 
+## NUCLEO-G474RE: jeden program, wszystkie fazy
+
+Płytka NUCLEO-G474RE (STM32G474RET6: Cortex-M4F r0p1, FPv4-SP, DSP; 512 KB flash, SRAM1 80 KB + SRAM2 16 KB pod
+0x2000_0000, CCM SRAM 32 KB pod 0x1000_0000; STLINK-V3E z wirtualnym portem COM) ma własny program
+`calib_nucleo_g474re.elf`. W jednym uruchomieniu mierzy wszystko, co CortexLab modeluje dla tego rdzenia: przypadki
+`calib.c` przy różnych zegarach i ustawieniach flasha, kod w CCM i w SRAM, czasy wyjątków i kernele w C i CMSIS-DSP.
+Wyniki zostają w RAM (odczyt przez SWD jak w programie ogólnym) i są wypisywane na port szeregowy ST-LINK, więc
+pomiar da się zrobić także bez STM32_Programmer_CLI.
+
+```sh
+python3 tests/calib/board/build.py --board nucleo-g474re                    # gcc; --toolchain clang: clang
+# -> tests/calib/board/build/gcc/calib_nucleo_g474re.elf, .bin, .hex, .map (flash ok. 100 KB z 512 KB)
+```
+
+### Fazy
+
+| Faza | Warunki | Porównanie | Po co |
+|---|---|---|---|
+| A | 16 MHz (HSI16), LATENCY 0, ART jak po resecie (I-cache, D-cache, bez prefetchu), kod we flashu; przebiegi zwykły, ACTLR.DISOOFP, ACTLR.DISFOLD | model idealny (`expected.json`: `m4`, `m4:fpOoo=0`, `m4:itFold=0`) | potok rdzenia bez wpływu pamięci, jak program ogólny |
+| B | 16 MHz, LATENCY 0, prefetch, I-cache i D-cache wyłączone | model idealny (= A) | czy przy 0 WS akcelerator cokolwiek zmienia |
+| G | 16 MHz, LATENCY 0: wejście i wyjście z przerwania, tail-chaining, wywłaszczenie, ramka FPU (LSPEN, ASPEN, leniwe odkładanie), SysTick | emulator (model NVIC) | czasy wyjątków (model: 12 / 12 / 6 cykli, +17 za rejestry FPU) |
+| H16 | 12 kerneli (`g474_kernels.c`, -O2, hard-float), 16 MHz, LATENCY 0 | emulator (model idealny), sumy kontrolne wyników | całe funkcje i poprawność obliczeń emulatora |
+| C | 170 MHz (PLL), LATENCY 4, ART włączony (prefetch, I-cache, D-cache) | emulator: flash ws=4 z ART | model akceleratora flash |
+| D | 170 MHz, LATENCY 4, ART wyłączony | emulator: flash ws=4 bez ART | koszt wait-state'ów bez akceleratora |
+| E | 170 MHz, kod przypadków skopiowany do CCM SRAM (magistrale I-Code/D-Code), dane w SRAM1 | model idealny (= A) | 0 WS przy pełnym zegarze |
+| F | 170 MHz, kod przypadków w SRAM1 pod 0x2000_C000 (magistrala S) | tylko raport: różnica względem A | kara za pobieranie instrukcji przez magistralę S (model jej nie ma) |
+| H170 | kernele przy 170 MHz, LATENCY 4, ART | emulator: flash ws=4 z ART | realny kod z wait-state'ami |
+
+Kolejność: A, B, G, H16, przełączenie na 170 MHz, C, D, E, F, H170. Pomiar trwa poniżej 1 s, wypisanie wyników na
+UART około 6 s (ok. 60 KB przy 115200 bodach). Przerwania są zablokowane (PRIMASK) poza sekwencjami fazy G, a między
+fazami program czeka na koniec nadawania (LPUART1 TC), więc UART nie nadaje w trakcie pomiaru. Każdy przypadek
+i kernel: rozgrzewka i 5 powtórzeń; raport bierze minimum, UART pokazuje medianę.
+
+- **Zegar 170 MHz** (RM0440 Rev 9, 6.1.5 „Range 1 normal mode → Range 1 boost mode”): preskaler AHB /2,
+  PWR_CR5.R1MODE = 0 (boost, tabela 38), FLASH_ACR.LATENCY = 4 z odczytem kontrolnym (3.3.3, tabela 9: 4 WS do
+  170 MHz w zakresie 1 boost), PLL z HSI16: M = 4, N = 85, R = 2, VCO 340 MHz (7.4.4; te same wartości ma
+  `SystemClock_Config` w przykładzie STM32CubeG4 `Examples_LL/UTILS/UTILS_ConfigureSystemClock`), PLLON i czekanie na
+  PLLRDY, SW = PLL i czekanie na SWS, co najmniej 1 µs, AHB /1. Każde oczekiwanie ma limit czasu; gdy któryś krok się
+  nie uda, program wraca na HSI16, fazy C, D, E, F i H170 mają stan „pominięta: zegar 170 MHz nie ustawiony”, a
+  raport podaje krok (HSI16, regulator, LATENCY, PLL, SWS, preskaler).
+- **FLASH_ACR** (3.7.1) przed każdą fazą: wyłączenie prefetchu i obu cache, reset cache (ICRST, DCRST — wolno je
+  ustawić tylko przy wyłączonym cache, 3.3.4), LATENCY i bity ART fazy, odczyt kontrolny (inna wartość: faza
+  pominięta). Faza A zostawia I-cache i D-cache jak po resecie (FLASH_ACR 0x0004_0601: LATENCY 1, ICEN, DCEN), tylko
+  z LATENCY 0 (16 MHz w zakresie 1: 0 WS do 30 MHz, tabela 9).
+- **ART G474** (3.3.4): przy DBANK = 1 (stan fabryczny, FLASH_OPTR 0xFFEF_F8AA, 3.4.1) flash czyta 64 bity naraz,
+  I-cache ma 32 linie po 4 × 64 bity, D-cache 8 linii. Model emulatora ma linie 16-bajtowe (64 dla instrukcji, 8 dla
+  danych) — fazy C, D i H170 pokażą, ile to zmienia.
+- **Faza G — metoda.** Przy PRIMASK = 1 wątek ustawia oczekiwanie przerwań 54 i 55 (TIM6_DACUNDER, TIM7_DACUNDER,
+  RM0440 14.3, tabela 100; peryferia wyłączone, przerwania wyzwalane tylko zapisem do NVIC_STIR), DSB + ISB,
+  odczytuje CYCCNT i wykonuje CPSIE i: przerwanie wchodzi przed następną instrukcją. Pierwsza instrukcja procedury
+  czyta CYCCNT — adres licznika i tablicy czasów są w r1 i r12, których wejście w wyjątek nie zmienia (zapisuje je
+  tylko na stos). Narzut samego pomiaru odejmują pozycje bazowe: `cpsie_base` (ten sam kod bez przerwania),
+  `ret_base` (zwykłe wywołanie z takim samym końcem jak procedura), `fp_use_nolazy` (ta sama instrukcja FPU bez
+  zaległego zapisu), a dla SysTick LOAD + 1 = 200 taktów. Wartość netto to czas samego mechanizmu wyjątku.
+
+  | Pozycja | Co mierzy | Odejmowane | Emulator: surowo / netto |
+  |---|---|---|---|
+  | `cpsie_base` | CPSIE i + odczyt CYCCNT bez przerwania | — | 4 |
+  | `ret_base` | wywołanie, odczyt CYCCNT, BX LR, odczyt w wątku | — | 5 |
+  | `entry` | od CPSIE do pierwszej instrukcji procedury | `cpsie_base` | 16 / 12 |
+  | `exit` | od BX LR procedury do pierwszej instrukcji wątku | `ret_base` | 17 / 12 |
+  | `tail`, `tail_exit` | tail-chaining A → B (równe priorytety), wyjście po nim | `ret_base` | 11 / 6, 17 / 12 |
+  | `preempt`, `preempt_exit` | B (wyższy priorytet) wywłaszcza A po CPSIE w A; powrót do A | `cpsie_base`, `ret_base` | 16 / 12, 17 / 12 |
+  | `fp_entry_lazy`, `fp_exit_lazy` | FPCA = 1, LSPEN = 1: ramka z miejscem na FPU bez zapisu | j.w. | 16 / 12, 17 / 12 |
+  | `fp_lazy_save` | pierwsza instrukcja FPU w procedurze: leniwy zapis S0–S15, FPSCR | `fp_use_nolazy` (3) | 20 / 17 |
+  | `fp_exit_saved` | wyjście z ramki z zapisanymi rejestrami FPU | `ret_base` | 34 / 29 |
+  | `fp_entry_full`, `fp_exit_full` | FPCA = 1, LSPEN = 0: pełny zapis przy wejściu | `cpsie_base`, `ret_base` | 33 / 29, 34 / 29 |
+  | `fp_entry_aspen0` | ASPEN = 0: instrukcja FPU nie ustawia FPCA, więc ramka podstawowa | `cpsie_base` | 33 / 29 (płytka: oczekiwane 12) |
+  | `systick` | od włączenia SysTick (LOAD = 199, zegar procesora) do procedury | LOAD + 1 | 214 / 14 |
+
+  `fp_entry_aspen0` pokazuje znane uproszczenie emulatora: instrukcja FPU zawsze ustawia w nim FPCA (FPCCR.ASPEN nie
+  jest modelowany), więc liczy pełną ramkę FPU tam, gdzie rdzeń odkłada ramkę podstawową (PM0214 Rev 10, 4.6.2:
+  ASPEN = 0 wyłącza ustawianie CONTROL.FPCA przez instrukcję FPU).
+- **Kernele (H16, H170)**: `dot_q15_c`, `fir_f32_c` (16 współczynników, 128 próbek), `biquad_f32_c` (DF2T, 2 sekcje),
+  `matmul_f32_c` (12 × 12), `crc32_bitwise` (256 B), `fib_rec` (rekurencja, n = 15), `copy_xor` (512 słów),
+  `insertion_sort` (64 liczby), z CMSIS-DSP: `arm_dot_prod_q15` (256), `arm_fir_f32`, `arm_cfft_f32` (64 punkty),
+  `arm_biquad_cascade_df1_f32`. Dane wejściowe z generatora LCG o stałym ziarnie, przed każdym powtórzeniem od nowa;
+  wynik to cykle jednego wywołania i suma kontrolna FNV-1a wyjścia. Emulator wykonuje ten sam ELF, więc suma inna
+  niż w emulatorze oznacza błąd funkcjonalny emulatora, a nie modelu czasu.
+- **Na innym układzie** (DEV_ID ≠ 0x469, RM0440 47.6.1) program nie dotyka zegara ani peryferiów i wykonuje zwykły
+  pomiar `board.c` (blok wersji 1, jak `calib_m4.elf`), o ile układ ma M4 z FPU i co najmniej 48 KB RAM.
+
+### Dioda, przycisk, UART
+
+- **LD2** (PA5, UM2505 Rev 7, 7.6.1): miga wolno (co 250 ms) w trakcie pomiaru i wypisywania, świeci po
+  zakończeniu, miga szybko (10 Hz) po błędzie.
+- **B1** (PC13, 7.6.2): po zakończeniu wypisuje wyniki jeszcze raz (np. gdy terminal był otwarty za późno).
+- **UART:** LPUART1 na PA2 (TX) / PA3 (RX), AF12 — w ustawieniu fabrycznym (SB17, SB23 ON) połączony z wirtualnym
+  portem COM STLINK-V3E (7.6.5, tabela 11). 115200 bodów, 8N1. LPUART1 jest taktowany z HSI16
+  (RCC_CCIPR.LPUART1SEL = 10, RM0440 7.4.26), więc BRR = 256 × 16 MHz / 115200 = 35556 (41.4.7) nie zależy od
+  SYSCLK: po przełączeniu zegara program przelicza BRR i zostawia go bez zmian (przed każdą zmianą zegara czeka na
+  TC). Każde oczekiwanie na UART ma limit (10 ms na TEACK, 20 ms na znak); gdy nadajnik nie działa, program mierzy
+  dalej bez UART.
+- **Wyjście:** nagłówek (IDCODE, CPUID, FLASH_OPTR, skrót programu), linia po każdej fazie, po zakończeniu
+  podsumowanie (tabela fazy A, różnice B–F względem A, fazy G i kernele) i zrzut maszynowy:
+
+  ```
+  CLCB2 BEGIN 1 4
+  CLCB2 R 20000040 00000E69            obszar: adres, liczba słów
+  CLCB2 D 20000040 42434C43 … 5772795C  adres, do 8 słów, CRC-32 adresu i słów linii
+  CLCB2 E 20000040 1A2B3C4D             CRC-32 całego obszaru
+  …                                     nazwy przypadków, kerneli i pozycji fazy G
+  CLCB2 END
+  ```
+
+  CRC-32 jak `zlib.crc32` (słowa little endian). `board.py --uart-log` bierze najnowszy poprawny zrzut z logu, a linię
+  uszkodzoną w transmisji uzupełnia z wcześniejszego zrzutu (B1), jeśli wtedy zgadza się CRC całego obszaru.
+- **Błąd** (HardFault i każdy inny nieobsłużony wyjątek, brak FPU, licznik nie liczy): `BLAD: kod …`, rejestry
+  IPSR, CFSR, HFSR, MMFAR, BFAR, PC, LR, xPSR z ramki wyjątku, postęp (faza, przebieg, powtórzenie) i zrzut bloku.
+
+### Blok wyników wersji 2
+
+Pod 0x2000_0040, jak w programie ogólnym: nagłówek wersji 1 (44 słowa; wersja = 2, liczniki przebiegów dotyczą fazy
+A), rozszerzenie `g4_ext_t` (32 słowa: płytka `G474`, rozmiar bloku, DBGMCU_IDCODE, FLASH_OPTR, skrót FNV-1a kodu
+programu, flagi i maska faz ze skrzynki, wynik przełączenia zegara, RCC_CR, RCC_CFGR, RCC_PLLCFGR, PWR_CR5, BRR,
+FPCCR po resecie, adresy nazw kerneli i pozycji fazy G, adresy kopii kodu w CCM i SRAM, SysTick LOAD, stan UART),
+9 opisów faz `g4_phase_t` (16 słów: nazwa, rodzaj, stan, HCLK, FLASH_ACR, adres mierzonego kodu, przebiegi,
+powtórzenia, pozycje, przesunięcie i rozmiar danych, czas całej fazy, ACTLR przebiegów, LOAD SysTick) i dane faz.
+Układ musi się zgadzać z `G4_EXT_FIELDS` i `G4_PHASE_FIELDS` w `board.py` (test). Skrzynka ma dwie nowe flagi:
+MB_F_PHASES (bit 4, maska faz w słowie 12: `--phases`) i MB_F_NOUART (bit 5, bez wypisywania); program zeruje jej
+magic po odczycie, więc ręczny reset uruchamia zawsze pełny pomiar. `board.py` czyta nadal bloki wersji 1.
+
+Skrót programu (FNV-1a po słowach `.text` z `.rodata`, `__hash_start` … `__hash_end`) `board.py` liczy też z pliku
+ELF: inny wynik oznacza, że na płytce jest inny build niż ELF, z którego emulator liczy przewidywania.
+
+### Trzy sposoby uruchomienia
+
+Każdy z nich **zastępuje program na płytce** (flash od 0x0800_0000, ok. 100 KB; option bytes bez zmian). Po pomiarze
+wgraj swój program z powrotem.
+
+**a) `python3 tests/calib/board.py`** (STM32CubeCLT albo STM32CubeProgrammer, Python 3.10+). Skrypt rozpoznaje
+DEV_ID 0x469 i sam wybiera program płytki (buduje go, gdy go brak), wgrywa, czyta blok przez SWD, uruchamia emulator
+na tym samym pliku ELF (node albo deno; bez nich używa zapisanego obok ELF-a `calib_nucleo_g474re.emu.json`, a bez
+niego porównuje tylko fazy A, B, E z `expected.json`) i zapisuje raport. Opcje: `--phases A,G` (część faz),
+`--generic` (zwykły `calib_m4`), `--uart /dev/ttyACM0` (odczyt z portu szeregowego zamiast SWD).
+
+**b) STM32CubeProgrammer (GUI), bez wiersza poleceń przy płytce:**
+
+1. Połącz się (ST-LINK, SWD, *Connect*).
+2. *Open file* → `tests/calib/board/build/gcc/calib_nucleo_g474re.elf` → *Download* (albo zakładka *Erasing &
+   Programming*, *Start Programming*). Rozłącz się (*Disconnect*).
+3. Otwórz terminal na porcie ST-LINK VCP (Windows: *STMicroelectronics STLink Virtual COM Port*, COMx; Linux:
+   `/dev/ttyACM0`; macOS: `/dev/cu.usbmodem…`), 115200 8N1, z zapisem do pliku (PuTTY: *Session → Logging → All
+   session output*; Tera Term: *File → Log*; `minicom -D /dev/ttyACM0 -b 115200 -C log.txt`).
+4. Naciśnij czarny przycisk RESET (B2): program mierzy i wypisuje wyniki. Poczekaj na linię `CLCB2 END` (ok. 10 s;
+   dioda LD2 przestaje migać i świeci) i zamknij log. Gdy terminal wystartował za późno: naciśnij niebieski B1.
+5. `python3 tests/calib/board.py --uart-log log.txt` (na dowolnym komputerze z repozytorium; z node albo deno
+   dołącza przewidywania emulatora).
+
+**c) Przeciągnij i upuść:** skopiuj `calib_nucleo_g474re.bin` (nie `.elf`) na dysk USB, który STLINK-V3E pokazuje
+po podłączeniu płytki (UM2505: „mass storage”; nazwa dysku zwykle `NOD_G474RE`). ST-LINK zapisze go od 0x0800_0000
+i zresetuje układ. Dalej jak w b) od punktu 3. Bez terminala: `python3 tests/calib/board.py --no-flash` odczyta
+wyniki działającego programu przez SWD.
+
+**Co odesłać:** oba pliki raportu z `tests/calib/out/` (`calib_…json` i `.md`), a przy b) i c) także log terminala.
+Raport `.json` zawiera surowy blok, więc `python3 tests/calib/board.py --reanalyze plik.json` porówna go ponownie
+po zmianie modelu.
+
+**Symulacja bez płytki:** `python3 tests/calib/board.py --simulate --board nucleo-g474re` wykonuje cały program
+w emulatorze (`board_emu.js` z modelem peryferiów, które program używa: DBGMCU_IDCODE, RCC, PWR, FLASH_ACR, GPIO,
+LPUART1) w pięciu przebiegach z parametrami modelu faz (model idealny; `fpOoo = 0`; `itFold = 0`; flash ws=4 z ART;
+ws=4 bez ART), skleja fazy w jeden blok i robi pełny raport; tekst UART tego przebiegu przechodzi przez parser logu.
+
+### Źródła (adresy, bity, sekwencje)
+
+| Fakt | Źródło |
+|---|---|
+| DBGMCU_IDCODE 0xE004_2000, DEV_ID 0x469 = kategoria 3 (G471/473/474/483/484), REV_ID | RM0440 Rev 9, 47.6.1 |
+| pamięć: SRAM1 80 KB + SRAM2 16 KB od 0x2000_0000, CCM SRAM 32 KB pod 0x1000_0000 | RM0440 2.4, 2.2.2 |
+| FLASH_ACR 0x4002_2000 (reset 0x0004_0601; LATENCY 3:0, PRFTEN 8, ICEN 9, DCEN 10, ICRST 11, DCRST 12) | RM0440 3.7.1 |
+| wait-state'y: 0 WS ≤ 30 MHz (zakres 1 normalny), 4 WS ≤ 170 MHz (boost); odczyt kontrolny LATENCY | RM0440 3.3.3, tabela 9 |
+| ART: 64-bitowy odczyt przy DBANK = 1, I-cache 32 × 4 × 64 bity, D-cache 8 linii, ICRST/DCRST | RM0440 3.3.4 |
+| FLASH_OPTR 0x4002_2020, DBANK bit 22, wartość fabryczna 0xFFEF_F8AA | RM0440 3.7.8, 3.4.1 |
+| RCC 0x4002_1000: CR (HSION 8, HSIRDY 10, PLLON 24, PLLRDY 25; reset 0x0000_0500), CFGR (SW, SWS, HPRE, PPRE1/2; reset 0x5), PLLCFGR (reset 0x0000_1000) | RM0440 7.4.1, 7.4.3, 7.4.4 |
+| AHB2ENR (GPIOAEN 0, GPIOCEN 2), APB1ENR1 (PWREN 28), APB1ENR2 (LPUART1EN 0), CCIPR (LPUART1SEL 11:10) | RM0440 7.4.15, 7.4.17, 7.4.18, 7.4.26 |
+| PWR_CR1 VOS 10:9 (reset 0x0000_0200), PWR_CR5 R1MODE 8 (reset 0x0000_0100), sekwencja zakres 1 → boost | RM0440 6.4.1, 6.4.22, 6.1.5 (tabela 38) |
+| PLL M = 4, N = 85, R = 2 z HSI16 | STM32CubeG4 `Projects/NUCLEO-G474RE/Examples_LL/UTILS/UTILS_ConfigureSystemClock` (`SystemClock_Config`) |
+| kolejność LATENCY → przełączenie → AHB, HPRE /2 przy przejściu na PLL | STM32CubeG4 HAL `HAL_RCC_ClockConfig`, `HAL_PWREx_ControlVoltageScaling` |
+| GPIO: MODER (reset GPIOA 0xABFF_FFFF), PUPDR, IDR, BSRR, AFRL | RM0440 9.4.1, 9.4.4, 9.4.5, 9.4.7, 9.4.9 |
+| LPUART1 0x4000_8000: CR1, CR2, CR3, BRR (≥ 0x300, zapis przy UE = 0), ISR (TC 6, TXE 7, TEACK 21), TDR, PRESC; BRR = 256 × fCK / baud | RM0440 41.7.1–41.7.7, 41.4.7 |
+| przerwania 54 TIM6_DACUNDER, 55 TIM7_DACUNDER; 102 przerwania; 4 bity priorytetu | RM0440 14.3 (tabela 100), 14.1 |
+| LD2 = PA5 (stan wysoki świeci), B1 = PC13 (wciśnięty = 1), VCP = LPUART1 PA2/PA3 (SB17, SB23 ON) | UM2505 Rev 7, 7.6.1, 7.6.2, 7.6.5 (tabela 11); BSP `stm32g4xx_nucleo.h` (LED2, BUTTON_USER, COM1 = AF12) |
+| NVIC (ISER, ICER, ICPR, IPR, STIR), SysTick (okres LOAD + 1), VTOR, CPACR, FPCCR (ASPEN 31, LSPEN 30), DSB/ISB | PM0214 Rev 10 (STM32 Cortex-M4 programming manual), 4.3.2–4.3.8, 4.5.1–4.5.2, 4.4.4, 4.6.1–4.6.2, 3.11.4–3.11.5; adresy: CMSIS `core_cm4.h` |
+
 ## Pliki
 
 | Plik | Zawartość |
@@ -125,8 +313,9 @@ F2, L1) albo M33 (L5, U5, H5).
 | `tests/calib/calib_main.c` | `main()` dla emulatora i projektu CubeIDE: rozgrzewka, pomiar, wyniki (`CL_OUTPUT_I32`, tablica, `printf`) |
 | `tests/calib/board/board.c` | program płytkowy: tablica wektorów, Reset_Handler, skrzynka, przebiegi ACTLR, blok wyników, HardFault |
 | `tests/calib/board/link.ld`, `build.py` | skrypt linkera (flash 0x0800_0000, RAM 0x2000_0000) i build ELF-ów dla każdej klasy rdzenia |
+| `tests/calib/board/g474.c`, `g474_kernels.c`, `g474.h`, `link_g474.ld` | program NUCLEO-G474RE (fazy A–H, UART, blok wersji 2), kernele, skrypt linkera z kopiami kodu w CCM i SRAM (`build.py --board nucleo-g474re`) |
 | `tests/calib/board.py` | host: rozpoznanie układu, wgranie, odczyt, porównanie, raport (tylko biblioteka standardowa Pythona) |
-| `tests/calib/board_emu.js` | program płytkowy w emulatorze CortexLab (`board.py --simulate`, testy) |
+| `tests/calib/board_emu.js` | program płytkowy w emulatorze CortexLab (`board.py --simulate`, testy); dla NUCLEO-G474RE z modelem używanych peryferiów i przebiegami z parametrami faz |
 | `tests/calib/run.py`, `check.js` | build `calib_main.c` dla M0, M0+, M3, M4, M33, M7 (GCC albo clang) i uruchomienie w emulatorze |
 | `tests/calib/expected.json` | wyniki emulatora (cykle na kopię), z którymi porównuje `run.py --expect`; klucze `rdzeń:parametr=wartość` to warianty (np. `m4:fpOoo=0` = przebieg z ACTLR.DISOOFP) |
 | `tests/calib/sensitivity.js`, `sensitivity.json` | wpływ zmiany każdego parametru modelu o ±1 na przypadki; z tego `board.py` wybiera propozycje `--set` |

@@ -107,11 +107,15 @@ uint32_t calib_buf[64] __attribute__((aligned(8)));
     return b - a;                                                                                  \
   }
 
-/* funkcje wywoływane w przypadkach bl_* (adres calib_leaf trafia też do calib_buf[63] dla BLX Rm) */
-__asm(".text\n\t.p2align 2\n\t.thumb\n\t.thumb_func\n\t.type calib_leaf, %function\n\t.global calib_leaf\n"
-      "calib_leaf:\n\tbx lr\n\t.size calib_leaf, .-calib_leaf\n"
-      "\t.p2align 2\n\t.thumb_func\n\t.type calib_leaf_pp, %function\n\t.global calib_leaf_pp\n"
-      "calib_leaf_pp:\n\tpush {r4, lr}\n\tpop {r4, pc}\n\t.size calib_leaf_pp, .-calib_leaf_pp\n");
+/* funkcje wywoływane w przypadkach bl_* (adres calib_leaf trafia też do calib_buf[63] dla BLX Rm). Nazwy przez
+ * CAL_STR: program na NUCLEO-G474RE (board/g474.c) kompiluje calib.c jeszcze dwa razy z -Dcalib_leaf=… (kopie kodu
+ * w CCM SRAM i SRAM1); bez takich definicji kod jest identyczny. */
+#define CAL_LEAF CAL_STR(calib_leaf)
+#define CAL_LEAF_PP CAL_STR(calib_leaf_pp)
+__asm(".text\n\t.p2align 2\n\t.thumb\n\t.thumb_func\n\t.type " CAL_LEAF ", %function\n\t.global " CAL_LEAF "\n"
+      CAL_LEAF ":\n\tbx lr\n\t.size " CAL_LEAF ", .-" CAL_LEAF "\n"
+      "\t.p2align 2\n\t.thumb_func\n\t.type " CAL_LEAF_PP ", %function\n\t.global " CAL_LEAF_PP "\n"
+      CAL_LEAF_PP ":\n\tpush {r4, lr}\n\tpop {r4, pc}\n\t.size " CAL_LEAF_PP ", .-" CAL_LEAF_PP "\n");
 void calib_leaf(void);
 void calib_leaf_pp(void);
 
@@ -130,9 +134,9 @@ void calib_leaf_pp(void);
   X(str_x2, BLK, "", "str r0, [r2, #16]\n\tstr r1, [r2, #20]")                                         \
   X(muls, BLK, "", "muls r0, r1, r0")                                    /* łańcuch MULS */ \
   X(b_fwd, BLK, "", "b 1f\n1:")                                          /* wykonany skok w przód */ \
-  X(bl_bxlr, BLK, "", "bl calib_leaf")                                   /* BL + BX LR */ \
+  X(bl_bxlr, BLK, "", "bl " CAL_LEAF)                                    /* BL + BX LR */ \
   X(blx_bxlr, BLK, "movs r3, #252\n\tldr r3, [r2, r3]", "blx r3")             /* BLX Rm + BX LR */ \
-  X(bl_pushpop, BLK, "", "bl calib_leaf_pp")                             /* BL + PUSH {r4,lr} + POP {r4,pc} */ \
+  X(bl_pushpop, BLK, "", "bl " CAL_LEAF_PP)                              /* BL + PUSH {r4,lr} + POP {r4,pc} */ \
   X(loop_subs_bne, LOOP, "", ".p2align 2\n1:\n\tsubs r0, #1\n\tbne 1b")  /* pętla: cykle/iterację = wynik/16 */ \
   /* odczyt po odczycie: adres z poprzedniego LDR (calib_buf[30] = &calib_buf) i LDR rozdzielone ADDS */          \
   X(ldr_ldr_dep, BLK, "", "ldr r3, [r2, #120]\n\tldr r0, [r3]")                                        \

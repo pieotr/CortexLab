@@ -122,3 +122,68 @@ test('pipeline trace and the comparison without interrupts replay the analysed r
   assert.ok(n.cycles < b.cycles);
   assert.equal(n.kind, b.kind);
 });
+
+// Zastępcze __SMLAD/__SMUAD/__QADD16 z cl_harness.h (rdzenie bez DSP) liczą jak instrukcja:
+// suma iloczynów 16×16 modulo 2^32, bez UB z przepełnienia int (C11 6.5 p5); 0x8000·0x8000 dwa razy
+// to 2^31, czyli już poza int.
+const { spawnSync } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const HOST_CC = ['cc', 'clang', 'gcc'].find((c) => spawnSync(c, ['--version'], { stdio: 'ignore' }).status === 0);
+const UBSAN =
+  HOST_CC &&
+  (() => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'clh-'));
+    fs.writeFileSync(path.join(d, 'u.c'), 'int main(void){return 0;}\n');
+    return spawnSync(HOST_CC, ['-fsanitize=undefined', path.join(d, 'u.c'), '-o', path.join(d, 'u')]).status === 0;
+  })();
+
+test(
+  'C fallbacks of the DSP intrinsics wrap like the instruction, without signed overflow',
+  { skip: !UBSAN && 'no host C compiler with -fsanitize=undefined' },
+  () => {
+    const vals = [0, 1, 0x7fff, 0x8000, 0xffff, 0x1234, 0xedcb];
+    const words = [];
+    for (const lo of vals) for (const hi of vals) words.push(((hi << 16) | lo) >>> 0);
+    const s16 = (v) => (v & 0x8000 ? (v & 0xffff) - 0x10000 : v & 0xffff);
+    const sat = (v) => Math.max(-32768, Math.min(32767, v));
+    const ref = (x, y, acc) => {
+      const p = s16(x) * s16(y) + s16(x >>> 16) * s16(y >>> 16);
+      const q = ((sat(s16(x) + s16(y)) & 0xffff) | ((sat(s16(x >>> 16) + s16(y >>> 16)) & 0xffff) << 16)) >>> 0;
+      return [(p + acc) >>> 0, p >>> 0, q].map((v) => (v >>> 0).toString(16)).join(' ');
+    };
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'clh-'));
+    const list = words.map((w) => `0x${w.toString(16)}u`).join(',');
+    fs.writeFileSync(
+      path.join(d, 't.c'),
+      `#include <stdio.h>\n#include "cl_harness.h"\nstatic const uint32_t W[] = {${list}};\n` +
+        'int main(void) { unsigned n = sizeof W / sizeof W[0];\n' +
+        '  for (unsigned i = 0; i < n; i++) for (unsigned j = 0; j < n; j++)\n' +
+        '    printf("%x %x %x\\n", (unsigned)__SMLAD(W[i], W[j], 0x7fffffffu), (unsigned)__SMUAD(W[i], W[j]), (unsigned)__QADD16(W[i], W[j]));\n' +
+        '  return 0; }\n',
+    );
+    const exe = path.join(d, 't');
+    const cc = spawnSync(
+      HOST_CC,
+      [
+        '-O1',
+        '-fsanitize=undefined',
+        '-fno-sanitize-recover=all',
+        '-I',
+        path.join(__dirname, '..', '..', 'runtime'),
+        path.join(d, 't.c'),
+        '-o',
+        exe,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cc.status, 0, cc.stderr);
+    const run = spawnSync(exe, [], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    const got = run.stdout.trim().split('\n');
+    let k = 0;
+    for (const x of words)
+      for (const y of words) assert.equal(got[k++], ref(x, y, 0x7fffffff), `x=${x.toString(16)} y=${y.toString(16)}`);
+  },
+);

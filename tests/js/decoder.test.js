@@ -133,8 +133,14 @@ test('decoder: operands and names as in the ARM ARM', () => {
     ['e841 f040', 'ttt r0, r1'],
     // VMOV: two registers, 32-bit lane, FLDMX
     ['ec41 0b10', 'vmov d0, r0, r1'],
-    ['ee23 2b10', 'vmov.32 d3[1], r2'],
+    // the 32-bit lane is a Q register lane with MVE (llvm-objdump, Armv8.1-M), a D register lane on FPv4/FPv5
+    ['ee23 2b10', 'vmov.32 q1[3], r2'],
     ['ec90 0b03', 'fldmiax r0, {d0}'],
+    // U = 0 with a zero offset keeps its sign (#-0)
+    ['f852 0c00', 'ldr r0, [r2, #-0]'],
+    ['f852 0900', 'ldr r0, [r2], #-0'],
+    ['e952 0100', 'ldrd r0, r1, [r2, #-0]'],
+    ['ed10 0a00', 'vldr s0, [r0, #-0]'],
     // branch future: the branch point is PC + boff * 2, the BFCSEL else address follows it
     ['f0c0 e003', 'bf 0x8000106, 0x8000108'],
     ['f084 e803', 'bfcsel 0x8000106, 0x800010a, 0x8000108, ne'],
@@ -177,6 +183,15 @@ test('decoder: UNDEFINED and UNPREDICTABLE encodings stop the program', () => {
     ['f04f e001', 'DLS with PC'],
     ['f040 e003', 'BF with boff = 0'],
     ['ea51 80e2', 'CSEL with condition 1110'],
+    // LDR/STR (immediate) T4 with P = 0 and W = 0 (Armv7-M A7.7.43, A7.7.161)
+    ['f852 0800', 'LDR [Rn], P = 0, W = 0'],
+    ['f842 0a00', 'STR [Rn], P = 0, W = 0'],
+    // FPv5 (Armv8-M C2.4): VSEL has bit 6 = 0, VRINT{A,N,P,M} bit 7 = 0
+    ['fe00 0a40', 'VSEL with bit 6 set'],
+    ['feb8 0ae0', 'VRINTA with bit 7 set'],
+    // 32-bit LDM/STM with no registers (UNPREDICTABLE, like the 16-bit forms)
+    ['e880 0000', 'STM.W {}'],
+    ['e8bd 0000', 'POP.W {}'],
   ];
   const bad = cases.filter(([hex]) => dis(hex) !== 'UNDEF').map(([hex, why]) => `${hex} (${why}): ${dis(hex)}`);
   assert.deepEqual(bad, []);
@@ -192,6 +207,8 @@ test('decoder: every core decodes only its own instruction set', () => {
     ['f7ff fffe', 'bl 0x8000100', ALL],
     ['f380 8800', 'msr apsr_nzcvq, r0', ALL],
     ['f3bf 8f5f', 'dmb sy', ALL],
+    // Armv6-M has only BL, MSR, MRS, DSB, DMB, ISB (and UDF) as 32-bit instructions: no CLREX (DDI0419E A5.3)
+    ['f3bf 8f2f', 'clrex', T2],
     ['b108', 'cbz r0, 0x8000106', T2],
     ['bf08', 'it eq', T2],
     ['eb01 0002', 'add.w r0, r1, r2', T2],
@@ -202,7 +219,6 @@ test('decoder: every core decodes only its own instruction set', () => {
     ['fbc2 0183', 'smlalbb r0, r1, r2, r3', DSP],
     ['ee30 0a81', 'vadd.f32 s0, s1, s2', DSP],
     ['eeb2 0a60', 'vcvtb.f32.f16 s0, s1', DSP],
-    ['ee23 2b10', 'vmov.32 d3[1], r2', DSP],
     ['ee31 0b02', 'vadd.f64 d0, d1, d2', ['m7', 'm55']],
     ['eeb7 0ae0', 'vcvt.f64.f32 d0, s1', ['m7', 'm55']],
     ['feb8 0a60', 'vrinta.f32 s0, s1', ['m7', 'm33', 'm55']],
@@ -228,6 +244,24 @@ test('decoder: every core decodes only its own instruction set', () => {
     }
   assert.deepEqual(bad, []);
   assert.equal(dis('eb01 0002', 'm0p'), 'UNDEF');
+  // MVE-F needs the scalar FPU (DDI0553B.z B1 ISLHH): an MVE-I only core lacks the floating-point lanes
+  const mveI = T.isaOf({ arch: 'v81m', mve: true, hasFPU: false, hasDSP: true });
+  const disIsa = (hex, isa) => {
+    const mem = new T.Memory();
+    mem.add(0x08000000, 0x1000, 'flash', true);
+    const b = hex.split(' ').flatMap((h) => [parseInt(h, 16) & 0xff, parseInt(h, 16) >>> 8]);
+    mem.load(0x08000100, Uint8Array.from(b));
+    const i = T.disasm(mem, 0x08000100, 0x08000104, null, isa)[0];
+    return i.cls === 'undef' ? 'UNDEF' : T.insText(i);
+  };
+  assert.equal(disIsa('ef02 0d44', mveI), 'UNDEF');
+  assert.equal(disIsa('ef22 0844', mveI), 'vadd.i32 q0, q1, q2');
+  assert.equal(disIsa('ef02 0d44', T.isaOf(CL.Timing.CORES.m55)), 'vadd.f32 q0, q1, q2');
+  // VMOV.32 lane: D register lane on FPv4/FPv5, Q register lane with MVE (as llvm-objdump prints it)
+  assert.deepEqual(
+    CORE_IDS.map((c) => dis('ee23 2b10', c)),
+    ['UNDEF', 'UNDEF', 'vmov.32 d3[1], r2', 'vmov.32 d3[1], r2', 'vmov.32 d3[1], r2', 'vmov.32 q1[3], r2'],
+  );
 });
 
 test('decoder: an instruction the core lacks halts the CPU with a message naming it', () => {
@@ -256,6 +290,16 @@ test('decoder: an instruction the core lacks halts the CPU with a message naming
   assert.equal(run('fb91 f0f2', 'm3').halted.kind, 'bkpt');
   assert.match(run('ee31 0b02', 'm4').halted.msg, /vadd\.f64 d0, d1, d2: FPU tylko pojedynczej precyzji/);
   assert.match(run('ea51 8012', 'm33').halted.msg, /csel r0, r1, r2, ne: instrukcja Armv8\.1-M/);
+  // the fault the core would take: HardFault on Armv6-M, UsageFault UNDEFINSTR, or NOCP for an FP instruction
+  // without an FPU (Armv7-M A5.3.18, B3.2.20)
+  assert.match(m0.msg, /^HardFault: /);
+  assert.match(run('ee30 0a81', 'm3').halted.msg, /^UsageFault \(NOCP\): .*vadd\.f32 s0, s1, s2: rdzeń bez FPU/);
+  assert.match(run('ee31 0b02', 'm4').halted.msg, /^UsageFault \(UNDEFINSTR\): /);
+  assert.match(run('ee30 0a81', 'm0').halted.msg, /^HardFault: /);
+  // UDF.W is an Armv6-M encoding too (DDI0419E A6.7.72): undefined, not "Thumb-2 only"
+  const udf = run('f7f0 a000', 'm0').halted.msg;
+  assert.match(udf, /^HardFault: nieobsługiwana lub niezdefiniowana instrukcja 0xf7f0a000/);
+  assert.doesNotMatch(udf, /Thumb-2/);
   // MVE lanes: 16-bit lane 1 is the upper half of S0
   const set = (c) => {
     c.s[0] = 0x11112222;
