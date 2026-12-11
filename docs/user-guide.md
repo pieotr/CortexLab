@@ -33,6 +33,10 @@ pokazują wtedy kompilator z opisem braku i nie wybierają go domyślnie:
   (pakiet `picolibc-arm-none-eabi`), a `libnewlib-arm-none-eabi` koliduje z tym kompilatorem. CortexLab nie obsługuje
   jeszcze picolibc, więc użyj jednego z kompilatorów wymienionych wyżej.
 - **clang bez lld** (`invalid linker name in argument '-fuse-ld=lld'`): doinstaluj pakiet `lld`.
+- **GCC z GNU as 2.39–2.42** (np. GCC 13.2 z Ubuntu 24.04): kompiluje, ale źle koduje dwie instrukcje Helium
+  (VQSHRNB/VQSHRUNB i VCVTB/VCVTT.F16.F32 na rejestrach Q), więc program dla Cortex-M55 da złe wyniki także na
+  sprzęcie. Ustawienia pokazują przy nim ostrzeżenie, a build dla M55 przypomina o tym w logu. Dla Cortex-M55
+  użyj GCC 14 lub nowszego albo clang.
 
 W zakładce **Ustawienia**:
 

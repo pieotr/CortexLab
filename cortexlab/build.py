@@ -204,6 +204,9 @@ def fragment_build(job: Job, req: dict) -> dict:
     root = WORK_DIR / "jobs" / job.id
     root.mkdir(parents=True, exist_ok=True)
     job.add_log(f"Toolchain: {tc['banner']} ({tc['source']})")
+    mve_note = f"UWAGA (Cortex-M55): {tc['mve_problem']}" if tc.get("mve_problem") else ""
+    if mve_note and any(x.get("core") == "m55" for x in configs + variants):
+        job.add_log(mve_note)
 
     prepared: dict[str, tuple[Path, Path, list[dict]]] = {}
     shared = list((req.get("shared") or {}).items())
@@ -237,7 +240,7 @@ def fragment_build(job: Job, req: dict) -> dict:
             "config": cfg["id"],
             "ok": res.get("ok", False),
             "stage": res.get("stage"),
-            "log": res.get("log", ""),
+            "log": "\n".join(x for x in (mve_note if cfg.get("core") == "m55" else "", res.get("log", "")) if x),
             "cmds": res.get("cmds", []),
             "elf": f"/api/files/{job.id}/{name}" if res.get("ok") else None,
             "undefined": res.get("undefined", []),

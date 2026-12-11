@@ -1188,6 +1188,10 @@
     this._mem = null;
   }
   function undef(ins, why) {
+    // VCVTB/VCVTT.F16.F32 (Q form) with bit 4 set: GNU as 2.39-2.42 (GCC 12.2-13.3) encodes the instruction like this;
+    // the word is UNDEFINED (Armv8.1-M ARM; GNU as 2.44 and LLVM agree), so the hardware faults on it too
+    if (ins.size === 4 && (ins.raw & 0xefff0fd1) >>> 0 === 0xee3f0e11)
+      why = (why ? why + '; ' : '') + 'VCVTB/VCVTT źle zakodowane przez GNU as 2.39–2.42, sprzęt też to odrzuci';
     ins.mn = '.inst';
     ins.ops = hx(ins.raw) + (why ? ' ; ' + why : '');
     ins.cls = 'undef';

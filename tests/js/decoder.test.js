@@ -309,6 +309,11 @@ test('decoder: an instruction the core lacks halts the CPU with a message naming
   assert.equal(ins16.s[0] >>> 0, 0xabcd2222);
   assert.equal(run('ee10 0b70', 'm55', set).r[0], 0x1111);
   assert.match(run('ec30 0a00', 'm55').halted.msg, /vlldm r0: wymaga rozszerzenia Security/);
+  // VCVTB.F16.F32 q6, q0 with bit 4 set, as GNU as 2.39-2.42 encodes it (seen in CI with Ubuntu's GCC 13.2):
+  // UNDEFINED like in GNU objdump 2.44 and LLVM, and the message names the cause; the correct word runs
+  assert.match(run('ee3f ce11', 'm55').halted.msg, /^UsageFault \(UNDEFINSTR\): .*0xee3fce11.*GNU as 2\.39–2\.42/);
+  assert.equal(run('ee3f ce01', 'm55').halted.kind, 'bkpt');
+  assert.doesNotMatch(run('ee31 0b02', 'm4').halted.msg, /GNU as/);
   // TT without MPU/SAU: R and RW set for an address outside the PPB
   const tt = run('e841 f000', 'm33');
   assert.equal(tt.halted.kind, 'bkpt');

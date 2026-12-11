@@ -64,7 +64,12 @@ def build_with_toolchain(tc: dict, cores: list[str], out: Path) -> dict[str, str
         for c in cores
         for lto in (False, True)
     ]
-    jobs += [("t_mve", cfg) for c in cores if c in MVE_CORES for cfg in configs(c) if cfg["fpu"] == "hard"]
+    mve = [("t_mve", cfg) for c in cores if c in MVE_CORES for cfg in configs(c) if cfg["fpu"] == "hard"]
+    if mve and tc.get("mve_problem"):
+        # the emulator would be right and the test would still fail: the hardware runs these encodings the same way
+        print(f"POMINIĘTO t_mve ({len(mve)} buildów): {tc['mve_problem']}")
+    else:
+        jobs += mve
     index = {}
     for suite, cfg in jobs:
         res = build.build_bench(tc, cfg, [{"path": str(SRC / f"{suite}.c")}], out / suite / cfg["id"])

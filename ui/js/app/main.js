@@ -354,6 +354,11 @@
       }
       await analyzeBuilds(res, vs, cfgs, hash, !R.helper.online || !!opts.demo);
       runToast();
+      // GNU as 2.39–2.42 mis-encodes some Helium instructions: the results are wrong on the hardware too
+      const mveBad = res.toolchain && res.toolchain.mve_problem;
+      const coreOf = (b) =>
+        (vs.find((v) => v.id === b.variant) || {}).core || (cfgs.find((c) => c.id === b.config) || {}).core;
+      if (mveBad && (res.builds || []).some((b) => coreOf(b) === 'm55')) U.toast('Cortex-M55: ' + mveBad, 'warn');
     } catch (e) {
       console.error(e);
       S.runError = e.message;

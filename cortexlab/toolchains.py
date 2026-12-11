@@ -65,6 +65,45 @@ def _gcc_problem(gcc: str) -> str | None:
     return None
 
 
+# GNU as 2.39 to 2.42 (Arm GNU Toolchain 12.2 to 13.3, gcc-arm-none-eabi of Ubuntu 24.04) encodes two Helium
+# instructions wrongly: VQSHRNB as the rounding VQRSHRNB, and the Q form of VCVTB/VCVTT.F16.F32 with bit 4 set, which
+# is UNDEFINED. Programs built this way give the same wrong results on the hardware as in the emulator. The probe
+# assembles both instructions and looks for their correct encodings (Armv8.1-M ARM; GNU as 2.44, LLVM).
+_MVE_PROBE = (
+    ("vqshrnb.s16 q0, q0, #4", "VQSHRNB/VQSHRUNB (zaokrągla jak VQRSHRNB)", bytes.fromhex("8cee400f")),
+    ("vcvtb.f16.f32 q0, q0", "VCVTB/VCVTT.F16.F32 (instrukcja niezdefiniowana)", bytes.fromhex("3fee010e")),
+)
+_mve_cache: dict[str, str | None] = {}
+
+
+def _gcc_mve_problem(gcc: str) -> str | None:
+    """Helium instructions this GCC's assembler encodes wrongly, as a sentence, or ``None``."""
+    try:
+        key = f"{gcc}:{Path(gcc).stat().st_mtime_ns}"
+    except OSError:
+        key = gcc
+    if key in _mve_cache:
+        return _mve_cache[key]
+    with tempfile.TemporaryDirectory() as tmp:
+        src, obj = Path(tmp) / "mve.s", Path(tmp) / "mve.o"
+        src.write_text(".syntax unified\n.thumb\n" + "\n".join(p[0] for p in _MVE_PROBE) + "\n", encoding="utf-8")
+        code, _, _ = run(
+            [gcc, "-c", "-mcpu=cortex-m55", "-mthumb", "-mfloat-abi=hard", str(src), "-o", str(obj)], timeout=20
+        )
+        data = obj.read_bytes() if code == 0 and obj.exists() else None
+    bad = [label for _, label, good in _MVE_PROBE if data is not None and good not in data]
+    problem = (
+        "asembler tego GCC (GNU as 2.39–2.42) źle koduje instrukcje Helium: "
+        + ", ".join(bad)
+        + ". Program dla Cortex-M55 z tymi instrukcjami da złe wyniki także na sprzęcie, nie tylko w emulatorze. "
+        "Dla Cortex-M55 użyj GCC 14 lub nowszego albo clang."
+        if bad
+        else None
+    )
+    _mve_cache[key] = problem
+    return problem
+
+
 def _clang_problem(clang: str) -> str | None:
     """Why this clang cannot link CortexLab benchmarks (they need ``ld.lld``), or ``None``."""
     code, out, _ = run([clang, "-print-prog-name=ld.lld"], timeout=20)
@@ -200,6 +239,7 @@ def detect(force: bool = False) -> list[dict]:
                     "banner": banner,
                     "source": source,
                     "problem": _gcc_problem(str(gcc)),
+                    "mve_problem": _gcc_mve_problem(str(gcc)),
                 }
             )
     clang = shutil.which("clang")

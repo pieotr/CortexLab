@@ -66,6 +66,44 @@ class IncompleteToolchains(unittest.TestCase):
         self.assertIsNone(toolchains._clang_problem(clang))
 
 
+@unittest.skipIf(sys.platform == "win32", "fake compilers are shell scripts")
+class HeliumAssembler(unittest.TestCase):
+    """GNU as 2.39-2.42 encodes VQSHRNB as VQRSHRNB and VCVTB.F16.F32 (Q form) with bit 4 set (UNDEFINED)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def gcc(self, name: str, octal_bytes: str) -> str:
+        """A GCC whose assembler writes these bytes as the object of the probe (printf octal escapes)."""
+        return fake_tool(
+            self.dir,
+            name,
+            'out=""; prev=""; for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done\n'
+            f"printf '\\177ELF{octal_bytes}' > \"$out\"; exit 0",
+        )
+
+    def test_correct_encodings(self):
+        # vqshrnb.s16 q0, q0, #4 = ee8c 0f40; vcvtb.f16.f32 q0, q0 = ee3f 0e01 (halfwords stored little-endian)
+        gcc = self.gcc("gcc-good", "\\214\\356\\100\\017\\077\\356\\001\\016")
+        self.assertIsNone(toolchains._gcc_mve_problem(gcc))
+
+    def test_gnu_as_2_42(self):
+        # what Ubuntu 24.04's GCC 13.2 (GNU as 2.42) produced in CI: ee8c 0f41 (VQRSHRNB) and ee3f 0e11
+        gcc = self.gcc("gcc-bad", "\\214\\356\\101\\017\\077\\356\\021\\016")
+        problem = toolchains._gcc_mve_problem(gcc)
+        self.assertIn("VQSHRNB", problem)
+        self.assertIn("VCVTB/VCVTT", problem)
+        self.assertIn("GCC 14", problem)
+
+    def test_assembler_without_helium(self):
+        gcc = fake_tool(self.dir, "gcc-old", 'echo "unknown cpu cortex-m55" >&2; exit 1')
+        self.assertIsNone(toolchains._gcc_mve_problem(gcc))
+
+
 class DefaultChoice(unittest.TestCase):
     def test_incomplete_toolchain_is_not_the_default(self):
         listed = [

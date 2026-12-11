@@ -1634,6 +1634,10 @@ h2.sect {
   grid-column: 2;
   color: var(--bad);
 }
+.tc small.warn {
+  grid-column: 2;
+  color: var(--warn);
+}
 /* learn */
 .learn {
   display: grid;

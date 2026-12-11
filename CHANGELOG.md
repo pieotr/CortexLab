@@ -83,6 +83,14 @@ liczy.
   emulator nie liczy już drugi raz cykli wykonanych przed przerwaniem.
 - `board.py` czyta wyniki płytki w częściach po 32 KB (tyle STM32_Programmer_CLI odczytuje naraz).
 - Ranking w Przeglądzie: przy czasach różniących się ponad ×20 (np. M0 obok M7) paski w skali logarytmicznej.
+- **GCC ze starszym asemblerem a Helium.** GNU as 2.39–2.42 (np. GCC 13.2 z Ubuntu 24.04, Arm GNU Toolchain
+  12.2–13.3) źle koduje dwie instrukcje MVE: VQSHRNB/VQSHRUNB jako zaokrąglające VQRSHRNB/VQRSHRUNB, a VCVTB/VCVTT
+  .F16.F32 na rejestrach Q jako słowo niezdefiniowane. Taki program działa źle także na sprzęcie. CortexLab sprawdza
+  asembler przy wykrywaniu toolchainów i ostrzega w Ustawieniach, w logu i po buildzie dla Cortex-M55, a komunikat
+  emulatora o niezdefiniowanej instrukcji podaje przyczynę. Test `t_mve` pomija takie GCC.
+- Testy przechodzą z narzędziami Ubuntu 24.04 (CI): build programu płytki nie podaje clangowi 18 zbędnej flagi
+  `-nostartfiles`, a test pętli sprzętowych M55 porównuje dekoder z GNU objdump tego samego pliku, zamiast zakładać,
+  że GCC wygeneruje DLS/LE (GCC 13 przy `-Os` ich nie generuje).
 
 ### Znane ograniczenia
 
