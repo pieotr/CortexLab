@@ -244,6 +244,9 @@ int main(void) { static int buf[8]; return process(buf, 8, 3); }
   'proj/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_gpio.c': `int HAL_Toggle(int v) { return v ^ 1; }`,
 };
 function buildTiny(cc, args, src, libs) {
+  return CL.ELF.parseELF(fs.readFileSync(buildTinyFile(cc, args, src, libs)));
+}
+function buildTinyFile(cc, args, src, libs) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-elfan-'));
   const files = [];
   for (const [rel, code] of Object.entries(src || SRC)) {
@@ -258,7 +261,7 @@ function buildTiny(cc, args, src, libs) {
     encoding: 'utf8',
   });
   assert.equal(r.status, 0, r.stderr);
-  return CL.ELF.parseELF(fs.readFileSync(out));
+  return out;
 }
 
 const HAVE_CLANG = have('clang') && have('ld.lld');
@@ -531,23 +534,32 @@ int main(void) { return Servo_Init(1) + Servo_Step(2) + Mix_Run(3) + HAL_TIM_Bas
 test(
   'GCC for Cortex-M55: hardware loops become loops, the core is detected',
   { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
-  () => {
-    // a loop without calls: LR is free, so GCC closes it with DLS/LE
-    const elf = buildTiny('arm-none-eabi-gcc', ['-mcpu=cortex-m55', '-mthumb', '-mfloat-abi=hard', '-Os'], {
+  (t) => {
+    // a loop without calls: LR is free, so GCC 14 closes it with DLS/LE; GCC 13 (Ubuntu 24.04, CI) keeps a compare
+    // and a branch. GNU objdump of the same file says which one this compiler made.
+    const file = buildTinyFile('arm-none-eabi-gcc', ['-mcpu=cortex-m55', '-mthumb', '-mfloat-abi=hard', '-Os'], {
       'm55/sum.c': `int process(const int *x, int n) { int s = 0; for (int i = 0; i < n; i++) s += x[i] * 3 + (s >> 3); return s; }
 int main(void) { static int b[16]; return process(b, 16); }`,
     });
+    const elf = CL.ELF.parseELF(fs.readFileSync(file));
     const d = EA.detectCore(elf);
     assert.equal(d.name, 'Cortex-M55');
     assert.deepEqual([d.model, d.exact], ['m55', true]);
     assert.ok(d.feats.some((x) => /Helium/.test(x)));
     const A = EA.analyze(elf, { core: CL.Timing.CORES[d.model] });
     const p = byName(A, 'process');
-    assert.ok(
-      p.list.some((i) => i.mn === 'dls' || i.mn === 'wls'),
-      'loop start decoded',
+    const gnu = spawnSync('arm-none-eabi-objdump', ['-d', file], { encoding: 'utf8' }).stdout || '';
+    const lob = /\t(dls|wls)(tp\.\d+)?\t/.test(gnu);
+    assert.equal(
+      p.list.some((i) => /^(dls|wls)/.test(i.mn)),
+      lob,
+      lob ? 'loop start decoded as GNU objdump shows it' : 'no loop start where GNU objdump shows none',
     );
-    assert.ok(p.loops.length >= 1, 'loop closed by LE found');
+    if (!lob) {
+      const v = spawnSync('arm-none-eabi-gcc', ['-dumpversion'], { encoding: 'utf8' }).stdout.trim();
+      t.diagnostic(`GCC ${v} made no DLS/LE here: the loop is checked as an ordinary one`);
+    }
+    assert.ok(p.loops.length >= 1, lob ? 'loop closed by LE found' : 'loop found');
     assert.equal(A.unsup.unknown, 0);
   },
 );
