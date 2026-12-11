@@ -307,6 +307,44 @@ test('function renamed in several variants: followed per variant, testy.c change
   );
 });
 
+test('project renamed before it was opened: testy.c still calls the old name, found before compiling', () => {
+  const H = CL.Harness;
+  const fn = (name) =>
+    `float ${name}(const float *x, int n) { float s = 0; for (int i = 0; i < n; i++) s += x[i]; return s; }\n`;
+  const vs = [
+    { id: 'A', files: [{ name: 'a.c', code: '// rms: suma\n' + fn('remes') }] },
+    { id: 'B', files: [{ name: 'b.c', code: fn('remes') }] },
+  ];
+  const spec = { calls: [H.guessSpec(CL.C.scanTop(fn('remes')).funcs[0])] };
+  const tests =
+    'float rms(const float *x, int n);\nTEST(t) { float x[4] = {1, 2, 3, 4}; EXPECT_NEAR(rms(x, 4), 10.0f, 1e-6f); }\n';
+  // no history of the rename (no `renamed`, no `partial`): every variant fails to link, the fix renames testy.c
+  const e = H.crossCheck(spec, vs, tests, {}).find((x) => x.xfix);
+  assert.equal(e.level, 'err');
+  assert.equal(e.all, true);
+  assert.deepEqual(e.variants, ['A', 'B']);
+  assert.match(e.msg, /testy\.c woła rms, a takiej funkcji nie ma w żadnym wariancie\. Mierzona funkcja remes/);
+  assert.deepEqual(e.xfix, { key: 'tests', from: 'rms', to: 'remes', label: 'Zmień rms na remes w testy.c' });
+  // other argument count, a library function, or the measured function already used: no guess
+  const two = 'TEST(t) { EXPECT_NEAR(rms(0, 4, 1), 1.0f, 1e-6f); }\n';
+  const w = H.crossCheck(spec, vs, two, {});
+  assert.deepEqual(
+    w.map((x) => [x.level, x.xfix]),
+    [['warn', null]],
+  );
+  assert.match(w[0].msg, /linker zgłosi brak rms/);
+  assert.deepEqual(H.crossCheck(spec, vs, 'TEST(t) { EXPECT_NEAR(sqrtf(2.0f) + fabsf(1.0f), 2.4f, 0.1f); }\n', {}), []);
+  assert.equal(
+    H.crossCheck(spec, vs, 'TEST(t) { float x[2] = {0}; EXPECT_NEAR(rms(x, 2) + remes(x, 2), 0.0f, 1e-6f); }\n', {})[0]
+      .xfix,
+    null,
+  );
+  // a name the variants define some other way (macro, variable): not a missing function
+  vs[0].files[0].code = '#define rms(x, n) remes(x, n)\n' + fn('remes');
+  vs[1].files[0].code = '#define rms(x, n) remes(x, n)\n' + fn('remes');
+  assert.deepEqual(H.crossCheck(spec, vs, tests, {}), []);
+});
+
 test('renames told from new functions: same file and signature, file order, two minutes to type a name anew', () => {
   const H = CL.Harness;
   const f = (n, p) => `int ${n}(${p || 'int a'}) { return a; }\n`;
@@ -371,7 +409,7 @@ test('no bundled example trips the cross-variant check', () => {
   for (const ex of CL.Examples.list) {
     const xs = H.crossCheck(H.migrateSpec(ex.bench), ex.variants, ex.tests, {});
     assert.deepEqual(
-      xs.filter((x) => x.level === 'err').map((x) => x.msg),
+      xs.filter((x) => x.level === 'err' || /testy\.c woła/.test(x.msg)).map((x) => x.msg),
       [],
       ex.id,
     );

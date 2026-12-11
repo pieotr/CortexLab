@@ -1587,10 +1587,58 @@
    *  run: functions, loops, stalls and categories then count only what the benchmark measured. */
   function windowAnalysis(e, b) {
     const base = CL.ElfView.analysisOf(e);
-    if (e._W && e._W.base === base && e._W.b === b) return e._W.A;
-    const A = EA.analyze(e.elf, { core: base.core, iters: base.iters, stats: b.stats, overrides: base.overrides });
+    if (e._W && e._W.base === base && e._W.b === b) {
+      if (e._W.err) throw e._W.err;
+      return e._W.A;
+    }
+    // the same analysis already running in the background (pending) is finished, not started again
+    const j = CL.ElfView.bgJob ? CL.ElfView.bgJob(e, 'W', [base, b], null, Infinity) : null;
+    if (j) return keepWindow(e, base, b, j);
+    const A = EA.analyze(e.elf, windowOpts(base, b));
     e._W = { base, b, A };
     return A;
+  }
+  const windowOpts = (base, b) => ({ core: base.core, iters: base.iters, stats: b.stats, overrides: base.overrides });
+  function keepWindow(e, base, b, j) {
+    e._W = { base, b, A: j.A, err: j.err };
+    if (j.err) throw j.err;
+    return j.A;
+  }
+  /** Starts or continues the analyses the comparison needs (both files, and the benchmark window of each when both
+   *  measured it) for up to left() ms now; true while one of them still runs in the background. A failed analysis
+   *  counts as done: render() shows its error. */
+  function pending(left) {
+    const d = S.elfDiff,
+      EV = CL.ElfView;
+    const bases = [];
+    for (const e of [d.a, d.b])
+      try {
+        const A = EV.analysisSoon(e, left());
+        if (!A) return true;
+        bases.push(A);
+      } catch (err) {
+        return false;
+      }
+    const bench = benchName(d.a);
+    const wa = benchOf(d.a, bench),
+      wb = benchOf(d.b, bench);
+    if (!wa || !wb) return false;
+    let busy = false;
+    [
+      [d.a, wa, bases[0]],
+      [d.b, wb, bases[1]],
+    ].forEach(([e, b, base]) => {
+      if (e._W && e._W.base === base && e._W.b === b) return;
+      const j = EV.bgJob(e, 'W', [base, b], windowOpts(base, b), left());
+      if (!j) busy = true;
+      else
+        try {
+          keepWindow(e, base, b, j);
+        } catch (err) {
+          /* shown by render() */
+        }
+    });
+    return busy;
   }
   function sideOf(e, win) {
     const b = win ? benchOf(e, win) : null;
@@ -2218,6 +2266,7 @@
     compare,
     result,
     active,
+    pending,
     bar,
     bind,
     render,

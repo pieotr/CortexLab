@@ -783,7 +783,7 @@
       }
       if (t.t === 'op' && t.v === ';') {
         const toks = T.slice(stmtStart, i);
-        if (toks.length) items.push({ kind: 'decl', a: stmtStart, b: i, s: toks[0].s, e: t.e });
+        if (toks.length) items.push({ kind: 'decl', a: stmtStart, b: i, s: toks[0].s, e: t.e, externC: externC > 0 });
         if (toks.length && toks[0].v === 'typedef') typedefs.push(toks[toks.length - 1].v);
         else if (toks.length) parseGlobal(src, toks, globals);
         i++;

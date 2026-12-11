@@ -788,7 +788,7 @@
     }
     // sort rows by address, keep end_sequence markers to split
     rows.sort((a, b) => a[0] - b[0] || (b[1] === -2) - (a[1] === -2));
-    elf.lines = rows;
+    elf.lines = new LineRows(rows);
     elf.lineFiles = files;
     elf.lineUnitFile = unitFile;
   }
@@ -1015,24 +1015,66 @@
     return out;
   }
 
-  function lineFor(elf, addr) {
+  // ---------------------------------------------------------------- line table rows
+  /** One column of the rows in a typed array: the given type when it holds every value exactly, else Float64Array. */
+  function column(rows, k, Type) {
+    const a = new Type(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      a[i] = rows[i][k];
+      if (a[i] !== rows[i][k]) return Float64Array.from(rows, (r) => r[k]);
+    }
+    return a;
+  }
+  /**
+   * Rows of the line table in address order, as columns: addr, file (index into elf.lineFiles; -2 marks the end of a
+   * sequence), line, unit (offset of the line program). A large program has a million rows: as arrays of four
+   * numbers they took ~70 MB of the page's memory. row(i) gives the row as [addr, file, line, unit].
+   */
+  class LineRows {
+    constructor(rows) {
+      this.length = rows.length;
+      this.addr = column(rows, 0, Uint32Array);
+      this.file = column(rows, 1, Int32Array);
+      this.line = column(rows, 2, Int32Array);
+      this.unit = column(rows, 3, Uint32Array);
+    }
+    row(i) {
+      return [this.addr[i], this.file[i], this.line[i], this.unit[i]];
+    }
+  }
+  const packed = new WeakMap();
+  /** The line table of elf as LineRows (also when elf.lines is a plain array of rows), or null. */
+  function lineRows(elf) {
     const L = elf.lines;
-    if (!L || !L.length) return null;
+    if (!L || L instanceof LineRows) return L || null;
+    let t = packed.get(L);
+    if (!t) packed.set(L, (t = new LineRows(L)));
+    return t;
+  }
+  /** Index of the last row at or below addr, -1 when there is none. */
+  function lineIndex(L, addr) {
+    const A = L.addr;
     let lo = 0,
       hi = L.length - 1,
       best = -1;
     while (lo <= hi) {
       const m = (lo + hi) >> 1;
-      if (L[m][0] <= addr) {
+      if (A[m] <= addr) {
         best = m;
         lo = m + 1;
       } else hi = m - 1;
     }
+    return best;
+  }
+
+  function lineFor(elf, addr) {
+    const L = lineRows(elf);
+    if (!L || !L.length) return null;
+    const best = lineIndex(L, addr);
     if (best < 0) return null;
     // walk back over end-of-sequence markers at same address
-    const r = L[best];
-    if (r[1] === -2) return null;
-    return { file: elf.lineFiles[r[1]] || '?', line: r[2], unit: r[3] };
+    if (L.file[best] === -2) return null;
+    return { file: elf.lineFiles[L.file[best]] || '?', line: L.line[best], unit: L.unit[best] };
   }
 
   /** Primary source file of the compile unit that owns a line program (unit = offset of the program, as in the rows):
@@ -1147,6 +1189,8 @@
   CL.ELF = {
     parseELF,
     lineFor,
+    lineRows,
+    LineRows,
     unitAt,
     unitSource,
     funcAt,

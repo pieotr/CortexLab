@@ -189,15 +189,16 @@
    *  compiler scheduled inlined code (with -O2 and LTO: code of another file, e.g. main() inlined into Reset_Handler)
    *  into the first instruction; the first of them is the function's own opening line. */
   function entryLine(elf, addr) {
-    const L = elf.lines;
+    const L = ELF.lineRows(elf);
     if (!L || !L.length) return null;
+    const A = L.addr;
     let lo = 0,
       hi = L.length - 1,
       at = -1;
     while (lo <= hi) {
       const m = (lo + hi) >> 1;
-      if (L[m][0] >= addr) {
-        if (L[m][0] === addr) at = m;
+      if (A[m] >= addr) {
+        if (A[m] === addr) at = m;
         hi = m - 1;
       } else lo = m + 1;
     }
@@ -205,15 +206,26 @@
     // rows that still belong to the previous function: its unit's sequence ends here, or GCC repeats its last line
     // at the end address (with LTO the next function follows in the same sequence)
     const rows = [];
-    for (let k = at; k < L.length && L[k][0] === addr; k++) rows.push(L[k]);
+    for (let k = at; k < L.length && A[k] === addr; k++) rows.push(L.row(k));
     const ended = new Set(rows.filter((r) => r[1] < 0).map((r) => r[3]));
-    const prev = at > 0 ? L[at - 1] : null;
+    const prev = at > 0 ? L.row(at - 1) : null;
     const tail = (x) => ended.has(x[3]) || (prev && x[1] === prev[1] && x[2] === prev[2] && x[3] === prev[3]);
     const r = rows.find((x) => x[1] >= 0 && !tail(x)) || rows.find((x) => x[1] >= 0);
     if (!r) return ELF.lineFor(elf, addr);
     return { file: elf.lineFiles[r[1]] || '?', line: r[2], unit: r[3] };
   }
 
+  /** Index of the first row at or above addr (L.length when there is none). */
+  function lineFrom(L, addr) {
+    let lo = 0,
+      hi = L.length;
+    while (lo < hi) {
+      const m = (lo + hi) >> 1;
+      if (L.addr[m] < addr) lo = m + 1;
+      else hi = m;
+    }
+    return lo;
+  }
   /** A function is defined in the own source of its compile unit or in a header. A row of another .c file at its entry
    *  is code inlined across units (LTO; clang keeps one unit per source), so the first row of the function in the
    *  unit's own source names its file. */
@@ -222,14 +234,20 @@
     const src = ELF.unitSource(elf, lf.unit);
     if (!src || !SRC.test(src) || !SRC.test(lf.file) || baseFile(src) === baseFile(lf.file)) return lf;
     const own = baseFile(src);
-    const r = (elf.lines || []).find(
-      (x) =>
-        x[0] >= fn.addr &&
-        x[0] < fn.addr + fn.size &&
-        x[1] >= 0 &&
-        x[3] === lf.unit &&
-        baseFile(elf.lineFiles[x[1]] || '') === own,
-    );
+    // the first row of the function (rows are in address order) in that file
+    const L = ELF.lineRows(elf);
+    let r = null;
+    if (L)
+      for (let k = Math.max(0, lineFrom(L, fn.addr)); k < L.length && L.addr[k] < fn.addr + fn.size; k++)
+        if (
+          L.addr[k] >= fn.addr &&
+          L.file[k] >= 0 &&
+          L.unit[k] === lf.unit &&
+          baseFile(elf.lineFiles[L.file[k]] || '') === own
+        ) {
+          r = L.row(k);
+          break;
+        }
     return r ? { file: elf.lineFiles[r[1]], line: r[2], unit: r[3] } : { file: src, line: 0, unit: lf.unit };
   }
 
@@ -238,8 +256,11 @@
     overrides = overrides || {};
     const harness = elf.symbols.some((s) => s.name === 'cl_exit' || s.name === 'cl_run_tests');
     const hasDebug = !!(elf.lines && elf.lines.length);
+    // names and the two neighbouring files are kept beside the records: a property removed with delete would turn
+    // every record into a slow dictionary object (~1.5 kB each)
+    const allNames = elf.funcs.map((fn) => [fn.name].concat(fn.aliases || []));
+    const between = new Map();
     const out = elf.funcs.map((fn, i) => {
-      const names = [fn.name].concat(fn.aliases || []);
       const e = entryLine(elf, fn.addr);
       const lf = e ? ownRow(elf, fn, e) : null;
       const unit = lf ? ELF.unitAt(elf, fn.addr) : null;
@@ -262,7 +283,7 @@
         abi: pinfo ? pinfo.abi : '',
         comp: pinfo ? pinfo.comp : '',
       };
-      return Object.assign(info, { names });
+      return info;
     });
     // FreeRTOS kernel files have generic names (tasks.c, list.c, port.c): trust them only in an ELF with FreeRTOS
     const rtos = elf.symbols.some((s) => s.name === 'vTaskStartScheduler' || s.name === 'xTaskCreateStatic');
@@ -270,12 +291,14 @@
       classifyPath(f) ||
       (rtos && FREERTOS_FILE.test(f.toLowerCase()) ? { cat: 'mw', sub: '', why: 'plik jądra FreeRTOS' } : null);
     const userFile = (f) => !!f && /\.(c|cc|cpp|cxx)$/i.test(f) && !fileCat(f);
-    inferFiles(out, userFile);
+    inferFiles(out, userFile, allNames, between);
     for (const info of out) {
-      const { path, names, fn } = info;
-      const ownFile = userFile(info.objFile) || !!info.userBetween;
-      const from = info.userBetween
-        ? `bez informacji debug; leży między funkcjami z Twoich plików ${info.userBetween.join(' i ')}`
+      const { path, fn } = info;
+      const names = allNames[info.i],
+        userBetween = between.get(info);
+      const ownFile = userFile(info.objFile) || !!userBetween;
+      const from = userBetween
+        ? `bez informacji debug; leży między funkcjami z Twoich plików ${userBetween.join(' i ')}`
         : info.objGuess
           ? `bez informacji debug; ${info.objGuess === 'name' ? 'nazwa pasuje do pliku' : 'leży wśród funkcji z pliku'} ${info.objFile} (linker układa funkcje plikami)`
           : 'symbol lokalny z pliku ' + info.objFile;
@@ -308,8 +331,6 @@
           sub: '',
           why: 'kategoria ustawiona ręcznie (' + (path ? baseFile(path) : info.objFile || fn.name) + ')',
         };
-      delete info.names;
-      delete info.userBetween;
       Object.assign(info, c, { key, manual });
     }
     fillByNeighbours(out);
@@ -324,7 +345,7 @@
    *  without debug info and without a file takes the file of its neighbours when both sides agree, or of the side
    *  whose file name matches its name prefix (Servo_Init next to servo.c). Between two different files of the user
    *  it is the user's code without a known file. A second pass also uses the guessed files as neighbours. */
-  function inferFiles(out, userFile) {
+  function inferFiles(out, userFile, names, between) {
     const stem = (f) =>
       f
         .replace(/\.\w+$/, '')
@@ -351,15 +372,15 @@
         if (a && a === b) {
           f.objFile = a;
           f.objGuess = 'between';
-          delete f.userBetween;
+          between.delete(f);
         } else if (guesses) return;
-        else if (a && f.names.some((n) => matches(n, a))) {
+        else if (a && names[f.i].some((n) => matches(n, a))) {
           f.objFile = a;
           f.objGuess = 'name';
-        } else if (b && f.names.some((n) => matches(n, b))) {
+        } else if (b && names[f.i].some((n) => matches(n, b))) {
           f.objFile = b;
           f.objGuess = 'name';
-        } else if (userFile(a) && userFile(b)) f.userBetween = [a, b];
+        } else if (userFile(a) && userFile(b)) between.set(f, [a, b]);
       });
   }
   /** Functions without debug info and without a known name, placed between two functions of one category
@@ -386,18 +407,20 @@
   }
 
   // ================================================================ kod maszynowy funkcji
+  /** What the analyses of one ELF share: its memory image and the decoded instructions (cache: address →
+   *  instruction; pool: texts and register lists shared by the instructions, ops: parsed operands by text). */
   function context(elf) {
     if (elf._an) return elf._an;
     const { mem } = CL.Machine.buildMemory(elf);
     // also at the run address of sections copied to RAM at start-up: functions in .data (.RamFunc) or ITCM
     CL.Machine.loadSegments(elf, mem, true);
-    return (elf._an = { elf, mem, cache: new Map() });
+    return (elf._an = { elf, mem, cache: new Map(), pool: T.sharePool(), ops: new Map() });
   }
   function disasmFn(ctx, fn) {
     let list = [];
     for (const [s, e] of ELF.codeRanges(ctx.elf, fn.addr, fn.addr + fn.size)) {
       try {
-        list = list.concat(T.disasm(ctx.mem, s, e, ctx.cache));
+        list = list.concat(T.disasm(ctx.mem, s, e, ctx.cache, undefined, ctx.pool));
       } catch (err) {
         /* data or unsupported encoding: skip the range */
       }
@@ -571,7 +594,8 @@
     const blocks = [];
     const blockOf = new Int32Array(n);
     for (let i = 0; i < n; i++) {
-      if (lead[i] || !blocks.length) blocks.push({ id: blocks.length, s: i, e: i + 1, succ: [], pred: [] });
+      if (lead[i] || !blocks.length)
+        blocks.push({ id: blocks.length, s: i, e: i + 1, succ: [], pred: [], exit: false });
       else blocks[blocks.length - 1].e = i + 1;
       blockOf[i] = blocks.length - 1;
     }
@@ -719,6 +743,12 @@
       });
       L.ifs = ifb.length;
       L.ifBranches = ifb.map((k) => list[blocks[k].e - 1]);
+      L.ins = L.ins.slice();
+    }
+    // arrays filled by push keep spare room (~70 B each): exact copies, the graph stays with the analysis
+    for (const b of blocks) {
+      b.succ = b.succ.slice();
+      b.pred = b.pred.slice();
     }
     return { blocks, blockOf, loops, depth, idom, rpo, pos };
   }
@@ -771,11 +801,25 @@
     }
     return out;
   }
-  /** Operands of an instruction from its text (cached on the decoded instruction). */
-  function parseOps(ins) {
+  /** Operands of an instruction from its text (cached on the decoded instruction; with pool, a Map text → operands,
+   *  instructions with the same text share one frozen copy: a large program repeats most operand texts). */
+  function parseOps(ins, pool) {
     if (ins._sx) return ins._sx;
+    if (!pool) return (ins._sx = opsOf(ins.ops || ''));
+    let out = pool.get(ins.ops);
+    if (!out) {
+      out = opsOf(ins.ops || '');
+      for (const o of out) {
+        if (o.list) Object.freeze(o.list);
+        Object.freeze(o);
+      }
+      pool.set(ins.ops, Object.freeze(out));
+    }
+    return (ins._sx = out);
+  }
+  function opsOf(text) {
     const out = [];
-    for (const t of splitOps(ins.ops || '')) {
+    for (const t of splitOps(text)) {
       const sh = /^(lsl|lsr|asr|ror) #(\d+)$/.exec(t);
       if ((sh || t === 'rrx') && out.length) {
         out[out.length - 1].sh = sh ? sh[1] : 'ror';
@@ -799,7 +843,7 @@
       else if (immOf(t) !== null) out.push({ imm: immOf(t) });
       else out.push({ other: t });
     }
-    return (ins._sx = out);
+    return out;
   }
 
   // expression trees: {o:'c', v} constant, {o:'s', s} symbol, {o: op, a, b}; null = unknown
@@ -1034,11 +1078,13 @@
 
   /** Caller-saved registers (r0-r3, r12, lr) each function may change, with the functions it calls; the full AAPCS
    *  set for indirect calls, unknown callees and code the decoder does not know. lists: Map(function → its code). */
-  function clobberSets(ctx, fns, lists) {
+  function* clobberSets(ctx, fns, lists) {
     const byAddr = new Map(fns.map((f) => [f.addr >>> 0, f]));
     const own = new Map(),
       callees = new Map();
+    let k = 0;
     for (const f of fns) {
+      if (!(++k & 255)) yield;
       const set = new Set([14]),
         cs = [];
       const list = lists.get(f) || [];
@@ -1086,7 +1132,7 @@
    * pointer kept in a register for a whole loop is seen; values from other paths may be missed (then a variable that
    * is written in an unusual way may look constant). Returns (address, bytes) → true when some code may write there.
    */
-  function globalWrites(ctx, fns, lists) {
+  function* globalWrites(ctx, fns, lists) {
     const elf = ctx.elf;
     const objs = (elf.objects || []).filter((o) => o.size > 0).sort((a, b) => a.addr - b.addr);
     const wr = []; // written ranges [lo, hi)
@@ -1107,7 +1153,9 @@
     const bounds = new Set();
     for (const s of elf.sections)
       if (s.flags & 2 && !(s.flags & 4) && s.size) bounds.add(s.addr >>> 0).add((s.addr + s.size) >>> 0);
+    let k = 0;
     for (const f of fns) {
+      if (!(++k & 255)) yield;
       const R = new Map(); // register → constant address
       const startup = f.name === 'Reset_Handler';
       const esc = (r) => {
@@ -1125,7 +1173,7 @@
           if (R.size) for (const r of ins.wi || []) R.delete(r);
           continue;
         }
-        const ops = parseOps(ins);
+        const ops = parseOps(ins, ctx.ops);
         const stem = ins.mn.replace(/\.(w|n)$/, '').replace(/\.\w+$/, '');
         const d0 = ops[0] && ops[0].reg !== undefined ? ops[0].reg : -1;
         const set = new Map(); // registers this instruction sets to a constant address
@@ -1336,7 +1384,7 @@
   function absExec(ins, st, X) {
     const sm = ins.mn.replace(/\.(w|n)$/, '');
     const stem = sm.replace(/\.\w+$/, '');
-    const ops = parseOps(ins);
+    const ops = parseOps(ins, X.ctx && X.ctx.ops);
     const W = new Map(); // register → new value
     const cond = ins.itc !== undefined && ins.itc >= 0 && !ins.isIT && ins.cond < 0;
     const F0 = st.f; // flags before the instruction (they decide an instruction in an IT block)
@@ -1968,7 +2016,7 @@
             for (let i = blocks[x].s; i < blocks[x].e; i++) {
               const ins = list[i];
               if (!/^(store|stored|storem|fpstore|fpstored|fpstorem|vst)$/.test(ins.cls)) continue;
-              const ops = parseOps(ins);
+              const ops = parseOps(ins, ctx.ops);
               const m = ops.find((o) => o.mem);
               if (m && m.base >= 0 && !regs.has(m.base) && m.idx < 0) {
                 const k = X.slot(tn('add', st.r[m.base], K(m.imm)));
@@ -2795,41 +2843,109 @@
     return f ? f.name : '';
   }
 
+  /** The timing model keeps its per-instruction record in the instruction (Timer.stat: ins._st, ins._stT); a
+   *  record left there keeps the timer and its statistics alive (~200 MB on 20 000 functions), and the analysis
+   *  never reads it. */
+  function unstat(list) {
+    for (const ins of list)
+      if (ins._stT) {
+        ins._st = null;
+        ins._stT = null;
+      }
+  }
+  /** TM.staticLoop without the timer left in the instructions of the loop. */
+  function loopTiming(ins, core, iters) {
+    try {
+      return TM.staticLoop(ins, core, iters);
+    } finally {
+      unstat(ins);
+    }
+  }
+
   // ================================================================ analiza całego ELF
+  /** Phases of the analysis with their share of the time (a large ELF), for a progress bar. */
+  const PHASES = [
+    ['dis', 'dekodowanie instrukcji', 8],
+    ['cfg', 'graf przepływu', 6],
+    ['est', 'szacunek cykli', 60],
+    ['fn', 'koszt linii i pętli', 18],
+    ['incl', 'koszt z wywołanymi funkcjami', 4],
+    ['sug', 'sugestie', 4],
+  ];
+  /** Progress of an analysis from the value analyzeSteps yields (phase index + fraction done): { pct, label }. */
+  function progressOf(v) {
+    const k = Math.min(PHASES.length - 1, Math.floor(v));
+    let pct = 0;
+    for (let i = 0; i < k; i++) pct += PHASES[i][2];
+    pct += PHASES[k][2] * Math.min(1, v - k);
+    return { pct: Math.min(100, pct), label: PHASES[k][1] };
+  }
   /**
    * opts: { core: timing model, iters: assumed loop trips, stats: Map addr→{n,cyc,stall,br,why} (emulator run),
    *         overrides: categories set by hand }
    */
   function analyze(elf, opts) {
+    const it = analyzeSteps(elf, opts);
+    for (;;) {
+      const r = it.next();
+      if (r.done) return r.value;
+    }
+  }
+  /** Runs a helper generator inside analyzeSteps, reporting progress v at each of its pauses; returns its result. */
+  function* steps(it, v) {
+    for (;;) {
+      const r = it.next();
+      if (r.done) return r.value;
+      yield v;
+    }
+  }
+  /**
+   * analyze() in steps: a generator that yields between functions (the value: phase index + fraction done, see
+   * progressOf) and returns the analysis. A large ELF (tens of thousands of functions) takes seconds; run in slices
+   * it does not block the page. The state of one analysis is its own (ctx below): analyses of the same ELF may run
+   * interleaved and share only the memory image and the decoded instructions.
+   */
+  function* analyzeSteps(elf, opts) {
     opts = opts || {};
     const core = opts.core || TM.CORES.m4;
     const N = opts.iters || 16;
     const stats = opts.stats || null;
-    const ctx = context(elf);
+    const ctx = Object.create(context(elf));
     const fns = classify(elf, opts.overrides);
+    const nf = fns.length || 1;
     const byAddr = new Map(fns.map((f) => [f.addr, f]));
     const lines = new Map();
     const loops = [];
     let totDyn = 0;
-    const lists = new Map(fns.map((f) => [f, disasmFn(ctx, f.fn)]));
-    ctx.clobber = clobberSets(ctx, fns, lists);
-    ctx.gw = globalWrites(ctx, fns, lists);
+    const lists = new Map();
+    for (let i = 0; i < fns.length; i++) {
+      lists.set(fns[i], disasmFn(ctx, fns[i].fn));
+      yield (i + 1) / nf;
+    }
+    ctx.clobber = yield* steps(clobberSets(ctx, fns, lists), 1);
+    ctx.gw = yield* steps(globalWrites(ctx, fns, lists), 1);
     const gs = new Map();
-    for (const f of fns)
+    for (let i = 0; i < fns.length; i++) {
+      const f = fns[i];
       try {
         gs.set(f, cfg(ctx, f.fn, lists.get(f)));
       } catch (e) {
         gs.set(f, null);
       }
+      yield 1 + (i + 1) / nf;
+    }
     ctx.cold = coldFns(fns, lists, gs);
     // rare by name (not merely never returning: main and a task loop never return either)
     ctx.rare = new Set(fns.filter((f) => COLD_RE.test(f.base || f.name)).map((f) => f.addr >>> 0));
     ctx.recur = recursiveFns(fns, lists);
+    yield 2;
     // callees first: what each one writes through its pointer arguments is known when its callers are estimated
     ctx.sums = new Map();
     const ses = new Map();
+    let k = 0;
     for (const f of bottomUp(fns, lists)) {
       const g = gs.get(f);
+      yield 2 + k++ / nf;
       if (!g) continue;
       try {
         const se = staticEstimate(ctx, f, lists.get(f), g, core, N);
@@ -2842,13 +2958,18 @@
         }
       } catch (e) {
         /* code the estimate cannot follow: no estimate (below) */
+      } finally {
+        unstat(lists.get(f));
       }
     }
+    k = 0;
     for (const f of fns) {
+      yield 3 + k++ / nf;
       const list = lists.get(f);
       f.nIns = list.length;
       let g = gs.get(f),
         se = ses.get(f) || null;
+      ses.delete(f);
       if (!g || !se) {
         g = g || { blocks: [], blockOf: new Int32Array(list.length), loops: [], depth: new Uint8Array(0) };
         se = null;
@@ -2978,7 +3099,7 @@
         }
         if (L.ins.length > 1 && L.ins.length < 400) {
           try {
-            const r = TM.staticLoop(L.ins, core, 4);
+            const r = loopTiming(L.ins, core, 4);
             lp.perIter = r.perIter;
             lp.reasons = r.reasons;
             lp.nonPipe = r.nonPipe;
@@ -3060,6 +3181,7 @@
       } finally {
         stack.pop();
         busy.delete(id);
+        unstat(t.list);
       }
       if (Number.isNaN(s)) s = inclOf(t);
       spec.set(id, s);
@@ -3096,7 +3218,10 @@
       incl.set(f, s);
       return s;
     };
-    for (const f of fns) f.estIncl = inclOf(f);
+    for (let i = 0; i < fns.length; i++) {
+      fns[i].estIncl = inclOf(fns[i]);
+      yield 4 + (i + 1) / nf;
+    }
     for (const L of loops) {
       L.estIncl = L.est;
       for (const ins of L.ins) {
@@ -3137,7 +3262,7 @@
       lines: [...lines.values()],
       loops,
     };
-    res.suggestions = suggest(res, ctx);
+    res.suggestions = yield* suggest(res, ctx);
     return res;
   }
 
@@ -3180,7 +3305,27 @@
           work.push(t);
         }
     }
-    return (f._frame = { sp, fp, idx: new Map(list.map((x, i) => [x.addr, i])) });
+    return (f._frame = { sp, fp, idx: addrIndex(list) });
+  }
+  /** Position of an instruction in list by its address (get(addr), like a Map): a binary search when the list is in
+   *  address order, which it is unless code ranges overlap (a Map for every function of a large program: ~20 MB). */
+  function addrIndex(list) {
+    for (let i = 1; i < list.length; i++)
+      if (!(list[i].addr > list[i - 1].addr)) return new Map(list.map((x, i) => [x.addr, i]));
+    return {
+      get(a) {
+        let lo = 0,
+          hi = list.length - 1;
+        while (lo <= hi) {
+          const m = (lo + hi) >> 1,
+            v = list[m].addr;
+          if (v === a) return m;
+          if (v < a) lo = m + 1;
+          else hi = m - 1;
+        }
+        return undefined;
+      },
+    };
   }
   function spStep(ins, s, fp) {
     if (s === null || !ins.wi || !ins.wi.includes(13)) return s;
@@ -3347,6 +3492,15 @@
   const KEEP = new Set([
     0x02, 0x03, 0x0b, 0x11, 0x12, 0x2f, 0x31, 0x37, 0x40, 0x47, 0x49, 0x55, 0x72, 0x73, 0x74, 0x8c,
   ]);
+  const NONE = Object.freeze([]);
+  /** Attribute n of a DIE (undefined when absent). The attributes are a flat list [n, value, n, value, …]: an object
+   *  with numeric keys up to 0x8c would keep room for every index (~500 B for each DIE). */
+  function av(d, n) {
+    const a = d.at;
+    for (let i = 0; i < a.length; i += 2) if (a[i] === n) return a[i + 1];
+    return undefined;
+  }
+
   function readForm(dw, cu, r, form, ic) {
     const blk = (n) => {
       r.p += n;
@@ -3465,7 +3619,8 @@
     const ab = abbrevs(dw, cu.abOff),
       r = new Rd(dw.info, cu.first),
       list = [],
-      stack = [];
+      stack = [],
+      at = [];
     while (r.p < cu.end) {
       const off = r.p,
         code = r.uleb();
@@ -3475,28 +3630,42 @@
       }
       const a = ab.get(code);
       if (!a) break;
-      const d = { off, tag: a.tag, parent: stack[stack.length - 1] || null, at: {}, hiForm: 0, kids: [], cu };
+      const d = { off, tag: a.tag, parent: stack[stack.length - 1] || null, at: NONE, hiForm: 0, kids: [], cu };
       for (const [n, form, ic] of a.attrs) {
         const v = readForm(dw, cu, r, form, ic);
-        if (KEEP.has(n)) d.at[n] = v;
+        if (KEEP.has(n)) {
+          // the last value of an attribute that repeats, like a property set twice
+          let k = 0;
+          while (k < at.length && at[k] !== n) k += 2;
+          if (k < at.length) at[k + 1] = v;
+          else at.push(n, v);
+        }
         if (n === 0x12) d.hiForm = form;
+      }
+      if (at.length) {
+        d.at = at.slice();
+        at.length = 0;
       }
       if (d.parent) d.parent.kids.push(d);
       list.push(d);
       if (!cu.top) {
         cu.top = d;
-        cu.strBase = typeof d.at[0x72] === 'number' ? d.at[0x72] : 8;
-        cu.addrBase = typeof d.at[0x73] === 'number' ? d.at[0x73] : 8;
-        cu.locBase = typeof d.at[0x8c] === 'number' ? d.at[0x8c] : 12;
-        cu.rngBase = typeof d.at[0x74] === 'number' ? d.at[0x74] : 12;
+        cu.strBase = typeof av(d, 0x72) === 'number' ? av(d, 0x72) : 8;
+        cu.addrBase = typeof av(d, 0x73) === 'number' ? av(d, 0x73) : 8;
+        cu.locBase = typeof av(d, 0x8c) === 'number' ? av(d, 0x8c) : 12;
+        cu.rngBase = typeof av(d, 0x74) === 'number' ? av(d, 0x74) : 12;
         cu.base = 0;
-        cu.base = addrVal(dw, cu, d.at[0x11]);
+        cu.base = addrVal(dw, cu, av(d, 0x11));
         if (onlyTop) return null;
       }
       if (a.kids) stack.push(d);
       if (!stack.length) break;
     }
-    for (const d of list) dw.dies.set(d.off, d);
+    for (const d of list) {
+      // push leaves spare room in an array: exact copies (a program with -g3 has hundreds of thousands of DIEs)
+      d.kids = d.kids.length ? d.kids.slice() : NONE;
+      dw.dies.set(d.off, d);
+    }
     cu.all = list;
     return list;
   }
@@ -3534,15 +3703,15 @@
   }
   /** Address ranges of a DIE: low_pc/high_pc or DW_AT_ranges (.debug_ranges, .debug_rnglists). */
   function rangesOf(dw, cu, d) {
-    const lo = d.at[0x11],
-      hi = d.at[0x12];
+    const lo = av(d, 0x11),
+      hi = av(d, 0x12);
     if (lo !== undefined && hi !== undefined) {
       const a = addrVal(dw, cu, lo);
       const isAddr =
         d.hiForm === 0x01 || d.hiForm === 0x1b || d.hiForm === 0x1f01 || (d.hiForm >= 0x29 && d.hiForm <= 0x2c);
       return [[a, isAddr ? addrVal(dw, cu, hi) : a + hi]];
     }
-    const rg = d.at[0x55];
+    const rg = av(d, 0x55);
     if (rg === undefined) return [];
     const out = [];
     if (cu.ver >= 5) {
@@ -3664,7 +3833,7 @@
     return { base, off, piece };
   }
   function frameBase(d) {
-    const e = d.at[0x40];
+    const e = av(d, 0x40);
     if (!(e instanceof Uint8Array) || !e.length) return null;
     if (e[0] === 0x9c) return { reg: 'cfa', off: 0 };
     if (e[0] === 0x5d) return { reg: 13, off: 0 };
@@ -3674,33 +3843,33 @@
   }
   function originOf(dw, d) {
     for (let x = d, g = 0; x && g < 6; g++) {
-      const ref = x.at[0x31] || x.at[0x47];
+      const ref = av(x, 0x31) || av(x, 0x47);
       if (!ref || ref.ref === undefined) return x;
       const y = dieAt(dw, ref.ref);
       if (!y) return x;
-      if (y.at[0x03] !== undefined) return y;
+      if (av(y, 0x03) !== undefined) return y;
       x = y;
     }
     return d;
   }
   const nameOfDie = (dw, d) => {
-    const o = d.at[0x03] !== undefined ? d : originOf(dw, d);
-    return strVal(dw, o.cu, o.at[0x03]);
+    const o = av(d, 0x03) !== undefined ? d : originOf(dw, d);
+    return strVal(dw, o.cu, av(o, 0x03));
   };
   /** Byte size of a type and whether it is an array, a struct or a union. */
   function typeInfo(dw, ref, depth) {
     const t = ref && ref.ref !== undefined ? dieAt(dw, ref.ref) : null;
     if (!t || (depth || 0) > 8) return { size: 0, agg: false };
-    if ([0x16, 0x26, 0x35, 0x37, 0x47].includes(t.tag)) return typeInfo(dw, t.at[0x49], (depth || 0) + 1);
+    if ([0x16, 0x26, 0x35, 0x37, 0x47].includes(t.tag)) return typeInfo(dw, av(t, 0x49), (depth || 0) + 1);
     if (t.tag === 0x01) {
-      const el = typeInfo(dw, t.at[0x49], (depth || 0) + 1);
+      const el = typeInfo(dw, av(t, 0x49), (depth || 0) + 1);
       let n = 1;
       for (const k of t.kids)
         if (k.tag === 0x21)
-          n *= typeof k.at[0x37] === 'number' ? k.at[0x37] : typeof k.at[0x2f] === 'number' ? k.at[0x2f] + 1 : 0;
+          n *= typeof av(k, 0x37) === 'number' ? av(k, 0x37) : typeof av(k, 0x2f) === 'number' ? av(k, 0x2f) + 1 : 0;
       return { size: el.size * n, agg: true };
     }
-    const size = typeof t.at[0x0b] === 'number' ? t.at[0x0b] : t.tag === 0x0f ? t.cu.asz : 0;
+    const size = typeof av(t, 0x0b) === 'number' ? av(t, 0x0b) : t.tag === 0x0f ? t.cu.asz : 0;
     return { size, agg: t.tag === 0x13 || t.tag === 0x17 };
   }
   /** Index of address intervals [a, b, order, payload]: sorted by start, with the running maximum of the ends. */
@@ -3775,14 +3944,14 @@
           all = 0;
         const walk = (d, scope, inl) => {
           for (const k of d.kids) {
-            const lv = k.at[0x02];
+            const lv = av(k, 0x02);
             // static locals (DW_OP_addr, DW_OP_addrx) live in RAM at any optimisation level
             const stat = lv instanceof Uint8Array && (lv[0] === 0x03 || lv[0] === 0xa1);
             if ((k.tag === 0x05 || k.tag === 0x34) && lv !== undefined && !stat) {
               all++;
-              const o = k.at[0x49] !== undefined ? k : originOf(dw, k);
-              const ti = typeInfo(dw, o.at[0x49]);
-              const ll = locList(dw, cu, k.at[0x02]);
+              const o = av(k, 0x49) !== undefined ? k : originOf(dw, k);
+              const ti = typeInfo(dw, av(o, 0x49));
+              const ll = locList(dw, cu, av(k, 0x02));
               if (ll.length && ll[0].lo !== null) lists++;
               const locs = [];
               for (const l of ll) {
@@ -3935,7 +4104,7 @@
   }
   const KB = (b) => (b >= 1024 ? (b / 1024).toFixed(b >= 10240 ? 0 : 1).replace('.', ',') + ' KiB' : b + ' B');
 
-  function suggest(A, ctx) {
+  function* suggest(A, ctx) {
     const out = [];
     const elf = A.elf;
     const userish = (f) => f.cat === 'user' || f.cat === 'unk';
@@ -3956,7 +4125,9 @@
     const fpu = F.fpu || F.soft; // the core has an FPU (maybe unused by this build)
     // code without optimisation: -O0 recorded by GCC; clang records no options, so DWARF decides (every variable
     // lives in memory for the whole function, no location lists), and without DWARF the share of stack accesses
+    let k = 0;
     for (const f of A.fns) {
+      yield 5 + (0.3 * k++) / (A.fns.length || 1);
       const sv = userish(f) && f.opt !== 'O0' ? stackVars(elf, f) : null;
       f.o0dwarf = !f.opt && !!(sv && sv.unopt);
       f.o0like =
@@ -4137,7 +4308,9 @@
     const v6base = v6m || arch(elf) === 'v8-M.base';
     const dpFpu = F.dp;
     const m7like = (A.core && A.core.id === 'm7') || /M(7|85)$/.test(detectCore(elf).name);
+    k = 0;
     for (const L of A.loops) {
+      yield 5.3 + (0.7 * k++) / (A.loops.length || 1);
       const f = L.fn;
       tag();
       tagL = L;
@@ -4836,6 +5009,9 @@
     classifyName,
     producerInfo,
     analyze,
+    analyzeSteps,
+    progressOf,
+    loopTiming,
     cfg,
     disasmFn,
     context,

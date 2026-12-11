@@ -930,6 +930,52 @@
     }
     return out;
   }
+  /**
+   * Members of a structure with an enum member (also nested, in an array of structures or a bit-field of enum type),
+   * in order, for an output that does not depend on the layout: [{k: 'raw'|'enum'|'bits'|'rec', path, dims, w,
+   * items}]. The size of an enum, so also the offsets of the members after it, is chosen by the compiler (GCC
+   * arm-none-eabi: -fshort-enums, clang: int). Pointers and flexible array members stay out, as in maskPaths.
+   * null without an enum member (the bytes with padding masked are compared then) or when the layout is not known.
+   */
+  function packPlan(fields, env) {
+    const p = packItems(fields, env, 0);
+    return p && p.enums ? p.items : null;
+  }
+  function packItems(fields, env, depth) {
+    if (!fields || depth > 3) return null;
+    const items = [];
+    let enums = false;
+    for (const f of fields) {
+      const b = baseOf(f.spec, env, 0);
+      if (f.anon) {
+        // anonimowa unia: bez nazwy nie ma czego skopiować; anonimowa struktura: jej pola jak pola tej
+        if (b.cat !== 'rec' || b.ptr || b.uni) return null;
+        const p = packItems(b.fields, env, depth + 1);
+        if (!p) return null;
+        items.push(...p.items);
+        enums = enums || p.enums;
+        continue;
+      }
+      for (const d of f.decls) {
+        if (d.ptr || b.ptr || b.fnptr || d.flex) continue; // adres zależy od buildu; data[] jest poza sizeof
+        const dims = (d.dims || 0) + b.dims.length;
+        if (d.bits) {
+          // wartość pola bitowego: 4 bajty (8 dla typu 64-bitowego); pole typu enum też zmienia układ
+          items.push({ k: 'bits', path: d.name, w: b.cat === 'num' && ESIZE[b.type] === 8 ? 8 : 4 });
+          if (b.cat === 'enum') enums = true;
+        } else if (b.cat === 'enum') {
+          items.push({ k: 'enum', path: d.name, dims });
+          enums = true;
+        } else if (b.cat === 'rec' && !b.uni) {
+          const p = packItems(b.fields, env, depth + 1);
+          if (!p) return null;
+          items.push({ k: 'rec', path: d.name, dims, items: p.items });
+          enums = enums || p.enums;
+        } else items.push({ k: 'raw', path: d.name }); // liczby, tablice liczb, unie, typy spoza kodu: bajty
+      }
+    }
+    return { items, enums };
+  }
   // pola liczników, indeksów i rozmiarów w strukturze: 0 (pusty bufor, początek), losowa wartość wskazałaby poza tablicę
   const IDX_FIELD =
     /^(i|j|k|n|m|idx|index|pos|position|head|tail|count|cnt|len|length|size|num|wr|rd|top|used|fill|level|offset|ofs|shift|state)$|(idx|index|count|cnt|len|length|size|pos|head|tail|num|offset|shift)$/i;
@@ -1095,6 +1141,7 @@
       } else if (r.cat === 'enum') {
         a._ctype = r.ctype || 'int';
         a._bytes = true; // rozmiar enuma zależy od kompilatora (GCC: -fshort-enums w arm-none-eabi)
+        a._enum = true; // wyjście: elementy typu, który wybrał kompilator (CL_ENUM_T w cl_main.c), nie bajty
         if (r.consts && r.consts.length) {
           a._consts = r.consts.map((c) => c.name);
           if (!out) a.fill = 'enum'; // dane: stałe enuma (a nie dowolne liczby)
@@ -1104,6 +1151,9 @@
         a._rec = true; // struktura albo typ spoza kodu: bajty, sizeof(typ) × długość
         const mask = r.cat === 'rec' && maskPaths(r.fields, env, '', 0);
         if (mask) a._mask = mask;
+        // pole enum: wyjście pole po polu (układ struktury zależy od kompilatora), nie bajty struktury
+        const pack = r.cat === 'rec' && !r.uni && packPlan(r.fields, env);
+        if (pack) a._pack = pack;
         const plan = r.cat === 'rec' && !r.uni && fieldPlan(r.fields, env, '', 0);
         if (plan && plan.length) {
           a._fields = plan;
@@ -1258,6 +1308,8 @@
       spec._retCt = r.ctype.trim();
       const mask = r.cat === 'rec' && maskPaths(r.fields, env, '', 0);
       if (mask) spec._retMask = mask;
+      const pack = r.cat === 'rec' && !r.uni && packPlan(r.fields, env);
+      if (pack) spec._retPack = pack;
       // struktura z polem const: wynik kopiowany przez memcpy (przypisanie by się nie skompilowało)
       if (r.cat === 'rec' && hasConstField(r.fields, env, 0)) spec._retConst = true;
     }
@@ -1319,6 +1371,7 @@
     if (g._proto) out._proto = g._proto;
     if (g._retCt) out._retCt = g._retCt;
     if (g._retMask) out._retMask = g._retMask;
+    if (g._retPack) out._retPack = g._retPack;
     if (g._retConst) out._retConst = g._retConst;
     return out;
   }
@@ -1661,6 +1714,40 @@
     return cand.length === 1 ? { to: cand[0], left: P.map((v) => v.id), done: Q.map((v) => v.id) } : null;
   }
   const idList = (ids) => (ids.length > 1 ? 'wariantach ' : 'wariancie ') + ids.join(', ');
+  // funkcje biblioteki C (math.h z wersjami f i l, string.h, stdlib.h, stdio.h, ctype.h…), które testy.c może wołać
+  // bez definicji w wariantach
+  const MATH_FN =
+    'sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh exp exp2 expm1 log log10 log2 log1p logb ilogb pow sqrt cbrt hypot fabs floor ceil round lround llround trunc rint lrint llrint nearbyint fmod remainder remquo fmin fmax fdim fma ldexp frexp modf scalbn scalbln copysign nan nextafter nexttoward erf erfc tgamma lgamma';
+  const LIBC = new Set([
+    ...MATH_FN.split(' ').flatMap((n) => [n, n + 'f', n + 'l']),
+    ...'isnan isinf isfinite isnormal signbit fpclassify isgreater isless memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy strcat strncat strcmp strncmp strchr strrchr strstr strtok strspn strcspn strpbrk strerror strdup abs labs llabs div ldiv lldiv malloc calloc realloc free aligned_alloc atoi atol atoll atof strtol strtoul strtoll strtoull strtod strtof strtold qsort bsearch rand srand exit abort atexit getenv printf sprintf snprintf vsnprintf vsprintf puts putchar fprintf fputs isdigit isalpha isalnum isspace isupper islower isxdigit isprint ispunct iscntrl isgraph toupper tolower assert offsetof va_start va_end va_arg va_copy setjmp longjmp static_assert _Static_assert sizeof alignof'.split(
+      ' ',
+    ),
+  ]);
+  /** Name testy.c can use without a definition in the variants: C library, cl_harness.h, CMSIS, compiler builtins. */
+  const libName = (x) => LIBC.has(x) || /^(cl_|CL_|SIM_|TEST|EXPECT_|ASSERT|arm_|__|_[A-Z])/.test(x);
+  /** Number of arguments at each call of `name` in code (not obj.name(…) or p->name(…)). */
+  function callArgs(code, name) {
+    const T = C.lex(String(code || ''));
+    const out = [];
+    T.forEach((t, i) => {
+      if (t.t !== 'id' || t.v !== name || !T[i + 1] || T[i + 1].v !== '(') return;
+      const p = T[i - 1];
+      if (p && p.t === 'op' && (p.v === '.' || p.v === '->')) return;
+      const close = C.matchClose(T, i + 1);
+      let n = close > i + 2 ? 1 : 0;
+      for (let k = i + 2, d = 0; k < close; k++) {
+        const v = T[k].t === 'op' ? T[k].v : '';
+        if (v === '(' || v === '[' || v === '{') d++;
+        else if (v === ')' || v === ']' || v === '}') d--;
+        else if (v === ',' && d === 0) n++;
+      }
+      // prototyp „f(void)”
+      if (n === 1 && close === i + 3 && T[i + 2].v === 'void') n = 0;
+      out.push(n);
+    });
+    return out;
+  }
   /**
    * Problems between files that stop builds from compiling, found before compiling: testy.c, the hand-written
    * harness or the measurement uses a function that some variants do not define (usually one renamed in some
@@ -1712,6 +1799,52 @@
         xfix: { key: 'rename', from: a, to: b, vids: left, label: `Zmień ${a} → ${b} w ${idList(left)}` },
       };
     };
+    // kod wariantów bez komentarzy: nazwa, która w nim jest (makro, zmienna, typ), nie jest brakującą funkcją
+    let plain = null;
+    const nParams = (y) => {
+      const at = idx[0].get(y);
+      const f = at && (vs[0].files || []).find((g) => g.name === at.file);
+      const fn = f && scanOf(String(f.code || '')).funcs.find((g) => g.name === y);
+      return fn ? fn.params.length : -1;
+    };
+    /** testy.c calls x, which no variant, file of the build or library defines: the link fails. With the measured
+     *  function unused by testy.c and taking as many arguments, x is its old name (fix: x → it in testy.c). */
+    const staleCall = (x) => {
+      const ac = callArgs(tests, x);
+      if (!ac.length || libName(x)) return null;
+      if (!plain) plain = vs.map((v) => (v.files || []).map((f) => C.stripComments(String(f.code || ''))).join('\n'));
+      const re = new RegExp('\\b' + x + '\\b');
+      if (plain.some((s) => re.test(s))) return null;
+      const cand = [...measured].filter(
+        (y) =>
+          y !== x &&
+          isCIdent(y) &&
+          idx.every((m) => (m.get(y) || {}).vis) &&
+          !testsUse.has(y) &&
+          ac.every((n) => n === nParams(y)),
+      );
+      const y = cand.length === 1 ? cand[0] : null;
+      const r = y ? renameIdent(tests, x, y) : null;
+      const many = vs.length > 1;
+      return {
+        ci: 0,
+        ai: null,
+        field: 'func',
+        level: y ? 'err' : 'warn',
+        msg: y
+          ? `testy.c woła ${x}, a takiej funkcji nie ma w ${many ? 'żadnym wariancie' : 'kodzie'}. Mierzona funkcja ${y} przyjmuje tyle samo argumentów, a testy.c jej nie używa: to pewnie dawna nazwa ${y}. ${many ? 'Żaden wariant się nie skompiluje' : 'Build się nie skompiluje'}.`
+          : `testy.c woła ${x}, a takiej funkcji nie ma w ${many ? 'żadnym wariancie' : 'kodzie'}, w cl_harness.h ani wśród znanych funkcji biblioteki C: linker zgłosi brak ${x}.`,
+        hint:
+          r && r.clash
+            ? `W testy.c nazwa ${y} jest też użyta inaczej (zmienna?): zmień ją najpierw.`
+            : y
+              ? ''
+              : `Dopisz ${x} albo popraw nazwę w testy.c.`,
+        variants: vs.map((v) => v.id),
+        all: true,
+        xfix: y && !(r && r.clash) ? { key: 'tests', from: x, to: y, label: `Zmień ${x} na ${y} w testy.c` } : null,
+      };
+    };
     const users = [['testy.c', tests]];
     if (opts.manualMain) users.push(['harness', String(opts.manualMain)]);
     for (const [who, code] of users) {
@@ -1721,7 +1854,12 @@
         if (has.every(Boolean)) continue;
         if (!has.some(Boolean)) {
           const y = renamed.get(x);
-          if (!y || !idx.every((m) => m.has(y))) continue;
+          if (!y || !idx.every((m) => m.has(y))) {
+            // zmiana nazwy sprzed wczytania projektu (tej sesja nie widziała): testy.c woła funkcję, której nie ma nigdzie
+            const s = who === 'testy.c' ? staleCall(x) : null;
+            if (s) out.push(s);
+            continue;
+          }
           const r = who === 'testy.c' ? renameIdent(code, x, y) : null;
           out.push({
             ci: 0,
@@ -2525,16 +2663,30 @@
       top: new Set(), // nagłówki wariantu dołączone (albo rozwinięte) bezwarunkowo
     };
     const safeMemo = new Map();
-    /** Header without definitions of functions/variables (also in the headers it includes). */
+    /**
+     * Header without definitions of functions/variables (also in the headers it includes) and without typedefs of
+     * <stdint.h> names (own uint32_t: cl_user.h has <stdint.h>, so it copies the rest of such a header instead).
+     */
     function safe(h, seen) {
       if (safeMemo.has(h.name)) return safeMemo.get(h.name);
       seen = seen || new Set();
       if (seen.has(h.name)) return true;
       seen.add(h.name);
       const m = model(h.code);
-      const ok = !m.dirty && m.items.every((it) => it.k !== 'inc' || !variantHdr(it) || safe(variantHdr(it), seen));
+      const ok =
+        !m.dirty &&
+        !scanOf(h.code).typedefs.some((n) => STD_TYPE_RE.test(n)) &&
+        m.items.every((it) => it.k !== 'inc' || !variantHdr(it) || safe(variantHdr(it), seen));
       safeMemo.set(h.name, ok);
       return ok;
+    }
+    /** Header (or a variant header it includes) with definitions of functions or variables. */
+    function hasDefs(h, seen) {
+      seen = seen || new Set();
+      if (seen.has(h.name)) return false;
+      seen.add(h.name);
+      const m = model(h.code);
+      return m.dirty || m.items.some((it) => it.k === 'inc' && variantHdr(it) && hasDefs(variantHdr(it), seen));
     }
     /** Header (with the variant headers it includes) that may include something beyond the C library. */
     function foreign(h, seen) {
@@ -2585,7 +2737,9 @@
         if (foreign(h)) st.unknown = true;
         const body = emitFile(model(h.code), 'h', ctx, h.name);
         out.push(
-          `/* ${path}: same deklaracje (ma definicje funkcji/zmiennych, które zostają w swoim pliku) */`,
+          hasDefs(h)
+            ? `/* ${path}: same deklaracje (ma definicje funkcji/zmiennych, które zostają w swoim pliku) */`
+            : `/* ${path}: bez własnych typedef nazw z <stdint.h> (cl_user.h ma <stdint.h>) */`,
           ...body,
         );
         out.push(`/* koniec ${path} */`);
@@ -2674,18 +2828,282 @@
           seen = new Set();
         for (const fn of scanOf(f.code).funcs) (seen.has(fn.name) ? many : seen).add(fn.name);
         const cOk = (it) => !many.has(it.name) && !/\btemplate\b|::|\boperator\b|&/.test(it.text);
-        out = m.items
-          .filter((it) => (it.k === 'proto' && it.name !== 'main' && cOk(it)) || it.k === 'var')
-          .map((it) => it.text)
-          .filter((t) => !st.keys.has('\n' + norm(t)) && st.keys.add('\n' + norm(t)));
+        const decl = m.items.filter((it) => (it.k === 'proto' && it.name !== 'main' && cOk(it)) || it.k === 'var');
+        // typy z nagłówka wariantu w tych prototypach (real_t, mode_t): nagłówek, jeśli nie ma w nim nic z C++
+        const refs = new Set(decl.flatMap((it) => [...(it.refs || [])]));
+        out = [];
+        for (const it of m.items) {
+          const h = it.k === 'inc' ? variantHdr(it) : null;
+          if (h && cHeader(h, hdrs) && [...hdrTypes(h, hdrs)].some((n) => refs.has(n))) emitInclude(it, '', out);
+        }
+        out.push(
+          ...decl.map((it) => it.text).filter((t) => !st.keys.has('\n' + norm(t)) && st.keys.add('\n' + norm(t))),
+        );
       } else out = emitFile(m, 'c', '', f.name);
       if (out.length) lines.push(`/* z pliku ${f.name} */`, ...out);
     }
-    return { text: lines.join('\n') + '\n', unknown: st.unknown, inc: st.top };
+    // nagłówki biblioteki C, które mają też nazwę z kodu (globalne y1, własne index): na początku, z tą nazwą zmienioną
+    const text = lines.join('\n') + '\n';
+    const names = codeNames(text, hdrs);
+    const reach = libcReach(text, hdrs);
+    const libc = LIBC_ORDER.filter((h) => reach.has(h) && libcClash(h, names).length);
+    // deklaracje z kodu pod nazwą z biblioteki C (y1, index), którą harness zmienia przy jej nagłówku (tu albo w
+    // testy.c, a GCC zna ją jako wbudowaną i bez nagłówka): bez ostrzeżeń GCC o innym typie, tylko w tym pliku
+    const renamed = libcRenamed(LIBC_ORDER, names);
+    if (renamed.length) lines.push(...builtinWarn('on'));
+    if (libc.length || renamed.length)
+      lines.splice(
+        4,
+        0,
+        ...libc.flatMap((h) => libcInclude(h, names)),
+        ...(renamed.length ? builtinWarn('off', renamed) : []),
+      );
+    return { text: lines.join('\n') + '\n', unknown: st.unknown, inc: st.top, names };
   }
   /** Builds cl_user.h text for given variant sources (array of {name, code}). */
   function userHeader(files) {
     return buildHeader(files).text;
+  }
+
+  /** Variant headers by name, as #include "…" finds them (the name without directories). */
+  function hdrMap(files) {
+    const hdrs = new Map();
+    for (const f of files || []) if (HDR_RE.test(f.name) && !hdrs.has(base(f.name))) hdrs.set(base(f.name), f);
+    return hdrs;
+  }
+  /** Variant header an #include item names (null for the C library and headers from outside the variant). */
+  const incHdr = (it, hdrs) =>
+    it.k === 'inc' && it.path && !(it.sys && STD_HEADERS.has(it.path)) ? hdrs.get(base(it.path)) || null : null;
+  /** Calls fn(header) for every variant header the code includes, also through other headers (each one once). */
+  function eachHdr(code, hdrs, fn, seen) {
+    seen = seen || new Set();
+    for (const it of model(code).items) {
+      const h = incHdr(it, hdrs);
+      if (!h || seen.has(h.name)) continue;
+      seen.add(h.name);
+      fn(h);
+      eachHdr(h.code, hdrs, fn, seen);
+    }
+    return seen;
+  }
+  /** Ordinary identifiers the code declares at file scope (functions, variables, types, enumerators; no macros). */
+  function codeNames(code, hdrs) {
+    const out = new Set();
+    const add = (c) => {
+      for (const it of model(c).items) {
+        if (it.k === 'def' || it.k === 'undef') continue;
+        if (it.name) out.add(it.name);
+        for (const n of it.names || []) if (!/^(m|tag):/.test(n)) out.add(n);
+      }
+    };
+    add(code);
+    eachHdr(code, hdrs, (h) => add(h.code));
+    return out;
+  }
+  /** Names of types, tags, enumerators and macros a variant header gives (with the headers it includes). */
+  function hdrTypes(h, hdrs) {
+    const out = new Set();
+    const add = (c) => {
+      for (const it of model(c).items)
+        if (it.k === 'type' || it.k === 'def') for (const n of it.names || []) out.add(n.replace(/^(m|tag):/, ''));
+    };
+    add(h.code);
+    eachHdr(h.code, hdrs, (x) => add(x.code));
+    return out;
+  }
+  /** Code without the parts for C++ only (#ifdef __cplusplus … #else/#endif; #ifndef __cplusplus keeps its part). */
+  function noCxx(code) {
+    const out = [],
+      st = []; // otwarte #if: 1 = gałąź tylko dla C++, 0 = tylko dla C, null = inny warunek
+    for (const line of C.stripComments(String(code)).split('\n')) {
+      const m = /^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$/.exec(line);
+      if (!m) {
+        if (!st.includes(1)) out.push(line);
+        continue;
+      }
+      const cx = /__cplusplus/.test(m[2]);
+      if (m[1] === 'endif') st.pop();
+      else if (m[1] === 'else' || m[1] === 'elif') {
+        if (st.length && st[st.length - 1] != null) st[st.length - 1] = 1 - st[st.length - 1];
+      } else st.push(!cx ? null : m[1] === 'ifndef' || /!\s*(defined\s*\(?\s*)?__cplusplus/.test(m[2]) ? 0 : 1);
+    }
+    return out.join('\n');
+  }
+  // słowa, których nie ma w C: nagłówka z nimi (poza #ifdef __cplusplus) nie dołącza cl_user.h
+  const CXX_WORDS = new Set(
+    (
+      'class template typename namespace using operator virtual nullptr constexpr decltype static_cast const_cast ' +
+      'reinterpret_cast dynamic_cast public private protected friend mutable explicit noexcept'
+    ).split(' '),
+  );
+  /** Variant header (with the variant headers it includes) that C can include: no C++ outside #ifdef __cplusplus. */
+  function cHeader(h, hdrs, seen) {
+    seen = seen || new Set();
+    if (seen.has(h.name)) return true;
+    seen.add(h.name);
+    const code = noCxx(h.code);
+    const sc = scanOf(code);
+    const T = sc.T;
+    if (T.some((t) => (t.t === 'id' && CXX_WORDS.has(t.v)) || t.v === '::')) return false;
+    // bool bez <stdbool.h> (C17), nagłówki C++ (<cstdint>, <vector>)
+    if (T.some((t) => t.v === 'bool') && !/stdbool\.h|\b(typedef\b[^;]*|define\s+)bool\b/.test(code)) return false;
+    // argumenty domyślne i referencje w deklaracjach: int f(int a = 0), void g(int &x)
+    for (const it of sc.items) {
+      if (it.kind !== 'decl') continue;
+      for (let k = it.a, d = 0; k < it.b; k++) {
+        const v = T[k].v;
+        if (d === 0 && (v === '=' || v === '{')) break;
+        if (d > 0 && (v === '=' || v === '&' || v === '&&')) return false;
+        if (v === '(' || v === '[') d++;
+        else if (v === ')' || v === ']') d--;
+      }
+    }
+    // przeciążenia: ta sama nazwa w dwóch różnych deklaracjach
+    const seenDecl = new Map();
+    for (const it of model(code).items)
+      if (it.k === 'hdr')
+        for (const n of it.names || []) {
+          if (seenDecl.has(n) && seenDecl.get(n) !== norm(it.text)) return false;
+          seenDecl.set(n, norm(it.text));
+        }
+    return model(code).items.every((it) => {
+      if (it.k !== 'inc' || !it.path) return true;
+      if (it.sys && !/\.h$/i.test(it.path)) return false;
+      const x = incHdr(it, hdrs);
+      return !x || cHeader(x, hdrs, seen);
+    });
+  }
+
+  // nazwy z nagłówków biblioteki C (newlib z GCC 14, z -D_GNU_SOURCE; minimalne nagłówki clang z runtime/clang to
+  // podzbiór): funkcje, zmienne i typy | same makra; bez nazw z podkreśleniem i bez nazw z <stdint.h>/<stddef.h>.
+  // Kod z taką nazwą (globalne y1, własne index, log2, round) nie skompiluje się razem z tym nagłówkiem
+  const LIBC_NAMES = {
+    'math.h':
+      'acos acosf acosh acoshf acoshl acosl asin asinf asinh asinhf asinhl asinl atan atan2 atan2f atan2l atanf ' +
+      'atanh atanhf atanhl atanl cbrt cbrtf cbrtl ceil ceilf ceill copysign copysignf copysignl cos cosf cosh ' +
+      'coshf coshl cosl double_t drem dremf erf erfc erfcf erfcl erff erfl exp exp10 exp10f exp2 exp2f exp2l ' +
+      'expf expl expm1 expm1f expm1l fabs fabsf fabsl fdim fdimf fdiml finite finitef finitel float_t floor ' +
+      'floorf floorl fma fmaf fmal fmax fmaxf fmaxl fmin fminf fminl fmod fmodf fmodl frexp frexpf frexpl gamma ' +
+      'gamma_r gammaf gammaf_r hypot hypotf hypotl ilogb ilogbf ilogbl infinity infinityf isinf isinff isnan ' +
+      'isnanf j0 j0f j1 j1f jn jnf ldexp ldexpf ldexpl lgamma lgamma_r lgammaf lgammaf_r lgammal llrint llrintf ' +
+      'llrintl llround llroundf llroundl log log10 log10f log10l log1p log1pf log1pl log2 log2f log2l logb ' +
+      'logbf logbl logf logl lrint lrintf lrintl lround lroundf lroundl modf modff modfl nan nanf nanl ' +
+      'nearbyint nearbyintf nearbyintl nextafter nextafterf nextafterl nexttoward nexttowardf nexttowardl pow ' +
+      'pow10 pow10f powf powl remainder remainderf remainderl remquo remquof remquol rint rintf rintl round ' +
+      'roundf roundl scalbln scalblnf scalblnl scalbn scalbnf scalbnl sin sincos sincosf sinf sinh sinhf sinhl ' +
+      'sinl sqrt sqrtf sqrtl tan tanf tanh tanhf tanhl tanl tgamma tgammaf tgammal trunc truncf truncl y0 y0f ' +
+      'y1 y1f yn ynf | FP_ILOGB0 FP_ILOGBNAN FP_INFINITE FP_NAN FP_NORMAL FP_SUBNORMAL FP_ZERO HUGE_VAL ' +
+      'HUGE_VALF HUGE_VALL INFINITY MATH_ERREXCEPT MATH_ERRNO MAXFLOAT M_1_PI M_2_PI M_2_SQRTPI M_3PI_4 M_E ' +
+      'M_INVLN2 M_IVLN10 M_LN10 M_LN2 M_LN2HI M_LN2LO M_LOG10E M_LOG2E M_LOG2_E M_PI M_PI_2 M_PI_4 M_PI_F ' +
+      'M_SQRT1_2 M_SQRT2 M_SQRT3 M_SQRTPI M_TWOPI NAN fpclassify isfinite isgreater isgreaterequal isless ' +
+      'islessequal islessgreater isnormal isunordered math_errhandling signbit signgam',
+    'string.h':
+      'basename bcmp bcopy bzero explicit_bzero ffs ffsl ffsll fls flsl flsll index memccpy memchr memcmp ' +
+      'memcpy memmem memmove mempcpy memrchr memset rawmemchr rindex stpcpy stpncpy strcasecmp strcasecmp_l ' +
+      'strcasestr strcat strchr strchrnul strcmp strcoll strcoll_l strcpy strcspn strdup strerror strerror_l ' +
+      'strerror_r strlcat strlcpy strlen strlwr strncasecmp strncasecmp_l strncat strncmp strncpy strndup ' +
+      'strnlen strnstr strpbrk strrchr strsep strsignal strspn strstr strtok strtok_r strupr strverscmp strxfrm ' +
+      'strxfrm_l timingsafe_bcmp timingsafe_memcmp | strcmpi strdupa stricmp strncmpi strndupa strnicmp',
+    'strings.h':
+      'bcmp bcopy bzero explicit_bzero ffs ffsl ffsll fls flsl flsll index rindex strcasecmp strcasecmp_l ' +
+      'strncasecmp strncasecmp_l',
+    'stdlib.h':
+      'a64l abort abs aligned_alloc arc4random arc4random_buf arc4random_uniform at_quick_exit atexit atof ' +
+      'atoff atoi atol atoll bsearch calloc cfree div div_t drand48 erand48 exit free getenv getsubopt ' +
+      'initstate itoa jrand48 l64a labs lcong48 ldiv ldiv_t llabs lldiv lldiv_t lrand48 malloc mblen mbstowcs ' +
+      'mbtowc mkdtemp mkostemp mkostemps mkstemp mkstemps mktemp mrand48 nrand48 on_exit posix_memalign putenv ' +
+      'qsort qsort_r quick_exit rand rand_r random realloc reallocarray reallocf realpath rpmatch secure_getenv ' +
+      'seed48 setenv setkey setstate srand srand48 srandom strtod strtod_l strtof strtof_l strtol strtol_l ' +
+      'strtold strtold_l strtoll strtoll_l strtoul strtoul_l strtoull strtoull_l suboptarg system unsetenv utoa ' +
+      'wcstombs wctomb | EXIT_FAILURE EXIT_SUCCESS MB_CUR_MAX RAND_MAX alloca strtodf',
+    'stdio.h':
+      'FILE asiprintf asniprintf asnprintf asprintf clearerr clearerr_unlocked cookie_io_functions_t ctermid ' +
+      'cuserid diprintf dprintf fclose fcloseall fdopen feof feof_unlocked ferror ferror_unlocked fflush ' +
+      'fflush_unlocked fgetc fgetc_unlocked fgetpos fgets fgets_unlocked fileno fileno_unlocked fiprintf ' +
+      'fiscanf flockfile fmemopen fopen fopencookie fpos_t fprintf fpurge fputc fputc_unlocked fputs ' +
+      'fputs_unlocked fread fread_unlocked freopen fscanf fseek fseeko fsetpos ftell ftello ftrylockfile ' +
+      'funlockfile funopen fwrite fwrite_unlocked getc getc_unlocked getchar getchar_unlocked gets getw iprintf ' +
+      'iscanf off_t open_memstream pclose perror popen printf putc putc_unlocked putchar putchar_unlocked puts ' +
+      'putw remove rename renameat rewind scanf setbuf setbuffer setlinebuf setvbuf siprintf siscanf sniprintf ' +
+      'snprintf sprintf sscanf ssize_t tempnam tmpfile tmpnam ungetc vasiprintf vasniprintf vasnprintf ' +
+      'vasprintf vdiprintf vdprintf vfiprintf vfiscanf vfprintf vfscanf viprintf viscanf vprintf vscanf ' +
+      'vsiprintf vsiscanf vsniprintf vsnprintf vsprintf vsscanf | BUFSIZ EOF FILENAME_MAX FOPEN_MAX L_ctermid ' +
+      'L_cuserid L_tmpnam P_tmpdir SEEK_CUR SEEK_END SEEK_SET TMP_MAX fast_putc fropen fwopen stderr stdin ' +
+      'stdout',
+    'ctype.h':
+      'isalnum isalnum_l isalpha isalpha_l isascii isascii_l isblank isblank_l iscntrl iscntrl_l isdigit ' +
+      'isdigit_l isgraph isgraph_l islower islower_l isprint isprint_l ispunct ispunct_l isspace isspace_l ' +
+      'isupper isupper_l isxdigit isxdigit_l toascii toascii_l tolower tolower_l toupper toupper_l',
+  };
+  const LIBC_ORDER = Object.keys(LIBC_NAMES);
+  const libcMemo = new Map();
+  /** Names a C library header gives: {decl: functions, variables, types; mac: macros only}; null for other headers. */
+  function libcNames(h) {
+    if (!Object.prototype.hasOwnProperty.call(LIBC_NAMES, h)) return null;
+    return memo(libcMemo, h, () => {
+      const [d, m] = LIBC_NAMES[h].split('|').map((s) => s.trim().split(/\s+/).filter(Boolean));
+      return { decl: new Set(d), mac: new Set(m || []) };
+    });
+  }
+  /** Names of the code (Set) that the C library header h also has, sorted. */
+  function libcClash(h, names) {
+    const L = libcNames(h);
+    return L && names ? [...names].filter((n) => L.decl.has(n) || L.mac.has(n)).sort() : [];
+  }
+  /**
+   * #include <h> in a file that also sees the code's names: a function, variable or type of the header with a name
+   * of the code gets another name in the header (#define y1 cl_libc_y1 … #undef y1), a macro of the header with
+   * such a name is removed after it. Include guards keep it so for later #include <h> lines (the tests' own).
+   */
+  function libcInclude(h, names) {
+    const clash = libcClash(h, names);
+    if (!clash.length) return [`#include <${h}>`];
+    const L = libcNames(h);
+    return [
+      `/* CortexLab: <${h}> bez nazw, które ma też kod (${clash.join(', ')}) */`,
+      ...clash.filter((n) => L.decl.has(n)).map((n) => `#define ${n} cl_libc_${n}`),
+      `#include <${h}>`,
+      ...clash.map((n) => `#undef ${n}`),
+    ];
+  }
+  /** Function or variable names of the code that libcInclude renames in some of the headers hs (sorted). */
+  const libcRenamed = (hs, names) =>
+    [...new Set(hs.flatMap((h) => libcClash(h, names).filter((n) => libcNames(h).decl.has(n))))].sort();
+  /**
+   * GCC knows the C library functions as built-ins (also without the header) and warns at a declaration of such a
+   * name with another type (-Wbuiltin-declaration-mismatch): the code's y1 is not Bessel's. Only GCC (clang
+   * -ffreestanding has no such built-ins); 'off' with push, 'on' with pop, 'rest' to the end of the file.
+   */
+  function builtinWarn(mode, renamed) {
+    const G = '#if defined(__GNUC__) && !defined(__clang__)';
+    if (mode === 'on') return [G, '#pragma GCC diagnostic pop', '#endif'];
+    return [
+      `/* CortexLab: ${renamed.join(', ')} z kodu to nie funkcje biblioteki C (GCC zna je jako wbudowane): bez ostrzeżeń o innym typie */`,
+      G,
+      ...(mode === 'off' ? ['#pragma GCC diagnostic push'] : []),
+      '#pragma GCC diagnostic ignored "-Wbuiltin-declaration-mismatch"',
+      '#endif',
+    ];
+  }
+  /**
+   * C library headers of LIBC_NAMES that the #include lines of the code may bring in, also through the variant's
+   * headers. CMSIS (arm_math.h) and headers from outside the variant: <math.h> and <string.h>.
+   */
+  function libcReach(code, hdrs) {
+    const out = new Set();
+    const scan = (c) => {
+      for (const it of model(c).items) {
+        if (it.k !== 'inc' || (it.path && OWN_HEADERS.has(base(it.path)))) continue;
+        if (it.sys && libcNames(it.path)) out.add(it.path);
+        else if (!(it.path && ((it.sys && STD_HEADERS.has(it.path)) || incHdr(it, hdrs)))) {
+          out.add('math.h');
+          out.add('string.h');
+        }
+      }
+    };
+    scan(code);
+    eachHdr(code, hdrs, (h) => scan(h.code));
+    return out;
   }
   /** Source file needs CL_NO_INTRINSICS: it includes CMSIS directly or through a variant header. */
   function includesCmsis(code, files, seen) {
@@ -2866,6 +3284,13 @@
     '  return *s >> 8;',
     '}',
   ];
+  const CL_ENUM = [
+    '/* typ elementu enuma w CL_OUTPUT: rozmiar wybiera kompilator (GCC arm-none-eabi: -fshort-enums, clang: int;',
+    '   8 bajtów, gdy stała nie mieści się w 32 bitach) */',
+    '#define CL_ENUM_T(T) (sizeof(T) == 1 ? ((T)-1 < 0 ? CL_T_I8 : CL_T_U8) : \\',
+    '  sizeof(T) == 2 ? ((T)-1 < 0 ? CL_T_I16 : CL_T_U16) : \\',
+    '  sizeof(T) == 8 ? ((T)-1 < 0 ? CL_T_I64 : CL_T_U64) : ((T)-1 < 0 ? CL_T_I32 : CL_T_U32))',
+  ];
   /**
    * Value of a structure member chosen by the user ("" = random): {c} or {bad} (not a number nor a constant
    * main() sees).
@@ -2970,6 +3395,73 @@
             : `${ind}  __builtin_memset((void *)&cl_m.${p}, 0xff, sizeof cl_m.${p});`, // (void *): także pole const
       ),
       `${ind}  cl_mask(${addr}, sizeof ${target}, &cl_m, sizeof cl_m); }`,
+    ];
+  }
+  const CL_PACK = [
+    '/* struktura z enumem: pola po kolei, bez wypełnienia; enum i pole bitowe jako liczba na 4 bajtach (8, gdy enum',
+    '   albo typ pola ma 8), little-endian; rozmiar enuma, więc i układ struktury, wybiera kompilator (GCC',
+    '   arm-none-eabi: -fshort-enums, clang: int), a te bajty są w każdym buildzie takie same */',
+    'static __attribute__((unused)) size_t cl_put(uint8_t *d, size_t n, const void *p, size_t k)',
+    '{',
+    '  __builtin_memcpy(d + n, p, k);',
+    '  return n + k;',
+    '}',
+    'static __attribute__((unused)) size_t cl_put_e(uint8_t *d, size_t n, int64_t x, size_t k)',
+    '{',
+    '  const uint32_t w[2] = { (uint32_t)x, (uint32_t)((uint64_t)x >> 32) };',
+    '  for (size_t i = 0; i < k; i++) d[n + i] = (uint8_t)(w[i >> 2] >> (8 * (i & 3)));',
+    '  return n + k;',
+    '}',
+  ];
+  /** Bytes packCode writes for one element B of a structure (a constant expression of C). */
+  function packSize(items, B) {
+    const parts = items.map((it) => {
+      const X = `${B}.${it.path}`,
+        EL = X + '[0]'.repeat(it.dims || 0);
+      if (it.k === 'raw') return `sizeof ${X}`;
+      if (it.k === 'bits') return String(it.w);
+      const one = it.k === 'enum' ? `(sizeof ${EL} == 8 ? 8 : 4)` : `(${packSize(it.items, EL)})`;
+      return it.dims ? `sizeof ${X} / sizeof ${EL} * ${one}` : one;
+    });
+    return parts.join(' + ') || '0';
+  }
+  /** Statements that append the members of element B (packPlan) to cl_pk at cl_n. */
+  function packCode(items, B, ind, depth) {
+    const L = [];
+    for (const it of items) {
+      const X = `${B}.${it.path}`,
+        EL = X + '[0]'.repeat(it.dims || 0),
+        k = `cl_k${depth}`;
+      // tablica: elementy po kolei; wielowymiarowa przez wskaźnik na element (z kwalifikatorami pola)
+      const each = it.dims ? `for (size_t ${k} = 0; ${k} < sizeof ${X} / sizeof ${EL}; ${k}++) ` : '';
+      const at = !it.dims ? X : it.dims === 1 ? `${X}[${k}]` : `((__typeof__(&${EL}))${X})[${k}]`;
+      if (it.k === 'raw') L.push(`${ind}cl_n = cl_put(cl_pk, cl_n, (const void *)&${X}, sizeof ${X});`);
+      else if (it.k === 'bits') L.push(`${ind}cl_n = cl_put_e(cl_pk, cl_n, (int64_t)${X}, ${it.w});`);
+      else if (it.k === 'enum')
+        L.push(`${ind}${each}cl_n = cl_put_e(cl_pk, cl_n, (int64_t)${at}, sizeof ${EL} == 8 ? 8 : 4);`);
+      else if (it.dims) L.push(`${ind}${each}{`, ...packCode(it.items, at, ind + '  ', depth + 1), `${ind}}`);
+      else L.push(...packCode(it.items, X, ind, depth));
+    }
+    return L;
+  }
+  /**
+   * Code that fills the bytes buffer buf with the members of `target` (n elements when isArr, else one object) for a
+   * bytewise output; buf is declared at file scope with the size packSize gives.
+   */
+  function packFill(items, target, isArr, buf, ind) {
+    const B = isArr ? `${target}[cl_i]` : target;
+    const body = packCode(items, B, ind + (isArr ? '    ' : '  '), 0);
+    return [
+      `${ind}{ uint8_t *cl_pk = ${buf};   /* pola struktury po kolei (układ zależy od kompilatora) */`,
+      `${ind}  size_t cl_n = 0;`,
+      ...(isArr
+        ? [
+            `${ind}  for (size_t cl_i = 0; cl_i < sizeof ${target} / sizeof ${target}[0]; cl_i++) {`,
+            ...body,
+            `${ind}  }`,
+          ]
+        : body),
+      `${ind}  (void)cl_n; }`,
     ];
   }
 
@@ -3202,7 +3694,9 @@
     const head = L.length;
     let needFill = false,
       needMask = false,
-      needRnd = false;
+      needRnd = false,
+      needEnum = false,
+      needPack = false;
     const body = [];
     const problems = [];
     // spec.opaque: argumenty przez zmienne volatile, jak wywołanie z innego modułu (LTO nie zna stałych ani adresów)
@@ -3349,15 +3843,28 @@
           } else argE.push(v);
           plainE.push(v);
           if (watched(a)) {
-            const bytes = bytesOf(a);
+            // enumy: cnt elementów typu z CL_ENUM_T (GCC 1, 2 albo 4 bajty, clang 4), więc buildy mają te same liczby
+            const en = !!a._enum && !a._rec && !inner;
+            const bytes = bytesOf(a) && !en;
+            if (en) needEnum = true;
+            // struktura z enumem: bajty pól po kolei z bufora (te same w każdym buildzie), nie bajty struktury
+            const pk = a._rec && a._pack ? V('pk') : null;
+            if (pk) {
+              L.push(`static uint8_t ${pk}[${n} * (${packSize(a._pack, `${v}[0]`)})];`);
+              needPack = true;
+            }
             outs.push({
               base: `${call.func} → ${a.name}`,
-              ptr: v,
-              cnt: bytes ? `sizeof ${v}` : cnt,
-              t: bytes ? 7 : OUTT[a.type],
-              mask: a._rec && a._mask ? maskCode(v, v, ct, a._mask, '    ') : null,
+              ptr: pk || v,
+              cnt: pk ? `sizeof ${pk}` : bytes ? `sizeof ${v}` : cnt,
+              t: en ? `CL_ENUM_T(${ct})` : bytes ? 7 : OUTT[a.type],
+              mask: pk
+                ? packFill(a._pack, v, true, pk, '    ')
+                : a._rec && a._mask
+                  ? maskCode(v, v, ct, a._mask, '    ')
+                  : null,
             });
-            if (a._rec && a._mask) needMask = true;
+            if (a._rec && a._mask && !pk) needMask = true;
           }
         } else if (a.kind === 'obj') {
           // struktura (albo typ spoza kodu) przez wartość: zera albo bajty z generatora; ta sama w każdym zestawie
@@ -3461,6 +3968,16 @@
         kind === 'rec' && call._retConst
           ? `{ ${recT} cl_t = ${e}; __builtin_memcpy((void *)&${dst}, &cl_t, sizeof cl_t); }`
           : `${dst} = ${e};`;
+      // wynik: struktura z enumem, bufor na jej pola po kolei (jeden na wynik i wynik funkcji referencyjnej)
+      let retPk = null;
+      const retPack = () => {
+        if (!retPk) {
+          retPk = `${P}pr`;
+          L.push(`static uint8_t ${retPk}[${packSize(call._retPack, `(*(${recT} *)0)`)}];`);
+          needPack = true;
+        }
+        return retPk;
+      };
       // wyjścia po wywołaniu: wynik, potem bufory (ta sama kolejność co w observed())
       const emitOuts = (ind, isRef, retVar) => {
         const o = [];
@@ -3472,7 +3989,13 @@
                 ? `${ind}{ ${rct} cl_out = ${retVar}; CL_OUTPUT(${n}, &cl_out, 1, ${OUTT[rt]}); }`
                 : `${ind}{ ${rct} cl_out = ${retVar}; CL_OUTPUT(${n}, &cl_out, sizeof cl_out, 7); }`,
             );
-          else {
+          else if (call._retPack) {
+            const pk = retPack();
+            o.push(
+              ...packFill(call._retPack, retVar, false, pk, ind),
+              `${ind}CL_OUTPUT(${n}, ${pk}, sizeof ${pk}, 7);  /* pola po kolei, bajt po bajcie */`,
+            );
+          } else {
             if (call._retMask) {
               o.push(...maskCode(retVar, `(void *)&${retVar}`, recT, call._retMask, ind));
               needMask = true;
@@ -3512,7 +4035,13 @@
             `    ${recSet('cl_ret', callStr)}`,
             `    CL_BENCH_END(${ci});`,
           );
-          if (kind === 'rec' && wRet) {
+          if (kind === 'rec' && wRet && call._retPack) {
+            const pk = retPack();
+            body.push(
+              ...packFill(call._retPack, 'cl_ret', false, pk, '    '),
+              `    CL_OUTPUT(${nameOf(retBase)}, ${pk}, sizeof ${pk}, 7); }  /* pola po kolei, bajt po bajcie */`,
+            );
+          } else if (kind === 'rec' && wRet) {
             if (call._retMask) {
               body.push(...maskCode('cl_ret', '(void *)&cl_ret', recT, call._retMask, '    '));
               needMask = true;
@@ -3584,8 +4113,10 @@
     if (ramUsed > RAM_DATA)
       problems.push(`Bufory zajmują ${Math.round(ramUsed / 1024)} KiB RAM, a jest ${RAM_DATA / 1024} KiB: zmniejsz N.`);
     if (needMask) L.splice(head, 0, ...CL_MASK, '');
+    if (needPack) L.splice(head, 0, ...CL_PACK, '');
     if (needFill) L.splice(head, 0, ...CL_FILL, '');
     if (needRnd) L.splice(head, 0, ...CL_RND, '');
+    if (needEnum) L.splice(head, 0, ...CL_ENUM, '');
     L.push('');
     const irqs = irqTable(handlers || []);
     if (irqs.length) {
@@ -3634,20 +4165,64 @@
 
   // typedef nazwy z <stdint.h>/<stddef.h> w kodzie (własne uint32_t): <stdint.h> z cl_harness.h dałby konflikt typów
   const STD_TYPE_RE = /^(u?int(8|16|32|64|ptr|max)_t|u?int_(least|fast)(8|16|32|64)_t|size_t|ptrdiff_t|wchar_t)$/;
-  function prefixed(name, code, cmsis) {
+  // nazwy z cl_harness.h, których używa kod użytkownika (makra CL_IRQ_PEND, CL_LOG…, intrinsics DSP bez CMSIS)
+  const HARNESS_USE_RE = /\b(?:CL_[A-Z][A-Z0-9_]*|SIM_EXTERNAL_WRITE|__SMLAD|__SMUAD|__QADD16|__SSAT|cl_read_q15x2)\b/;
+  /**
+   * A source file and the variant headers it includes: {own: names of <stdint.h>/<stddef.h> they typedef (own
+   * uint32_t), uses: they use something from cl_harness.h}.
+   */
+  function stdUse(code, hdrs) {
+    const own = new Set();
+    let uses = false;
+    const add = (c) => {
+      for (const n of scanOf(c).typedefs) if (STD_TYPE_RE.test(n)) own.add(n);
+      uses = uses || HARNESS_USE_RE.test(C.stripComments(c));
+    };
+    add(code);
+    eachHdr(code, hdrs, (h) => add(h.code));
+    return { own, uses };
+  }
+  function prefixed(name, code, cmsis, std) {
     const sc = scanOf(code);
     // własny main() w kodzie: pod inną nazwą (main programu jest w cl_main.c), zamiast „multiple definition”
     const mainDef = sc.funcs.some((f) => f.name === 'main') ? '#define main cl_user_main\n' : '';
-    // plik z własnymi typami <stdint.h> nie dostaje cl_harness.h (cl_user.h zostawia wtedy typy z <stdint.h>)
-    if (sc.typedefs.some((n) => STD_TYPE_RE.test(n))) return `${mainDef}#line 1 "${name}"\n${code}`;
-    return `${cmsis ? '#define CL_NO_INTRINSICS 1\n' : ''}#include "cl_harness.h"\n${mainDef}#line 1 "${name}"\n${code}`;
+    const own = std ? [...std.own].sort() : [];
+    // plik z własnymi typami <stdint.h> (także z nagłówka) nie dostaje cl_harness.h (cl_user.h ma typy z <stdint.h>);
+    // gdy go używa, w <stdint.h> z cl_harness.h te typy mają inną nazwę (typedef w nagłówku pod #ifndef UINT32_MAX
+    // zostałby wtedy pominięty, więc tylko w tym przypadku)
+    if (own.length && !std.uses) return `${mainDef}#line 1 "${name}"\n${code}`;
+    const inc = own.length
+      ? `${own.map((n) => `#define ${n} cl_std_${n}\n`).join('')}#include "cl_harness.h"\n${own.map((n) => `#undef ${n}\n`).join('')}`
+      : '#include "cl_harness.h"\n';
+    return `${cmsis ? '#define CL_NO_INTRINSICS 1\n' : ''}${inc}${mainDef}#line 1 "${name}"\n${code}`;
+  }
+  /** The declaration (scanTop item) declares a function named name (not static, not inside an initializer). */
+  function declares(T, it, name) {
+    for (let k = it.a, d = 0; k < it.b; k++) {
+      const v = T[k].v;
+      if (d === 0 && (v === '=' || v === 'static' || v === '{')) return false;
+      if (d === 0 && T[k].t === 'id' && v === name && T[k + 1] && T[k + 1].v === '(') return true;
+      if (v === '(' || v === '[') d++;
+      else if (v === ')' || v === ']') d--;
+    }
+    return false;
+  }
+  /** word (extern "C", CL_EXTERN_C) put before the declarations at the positions at; it replaces a leading extern. */
+  function linkWord(code, at, word) {
+    let out = code;
+    for (const p of [...at].sort((x, y) => y - x)) {
+      // extern "C" extern int f(); nie kompiluje się w g++ („invalid use of 'extern' in linkage specification”)
+      const ext = /^extern\s(?!\s*")/.test(out.slice(p, p + 64));
+      out = out.slice(0, p) + (ext ? word : word + ' ') + out.slice(ext ? p + 6 : p);
+    }
+    return out;
   }
   /**
    * C++ file: functions C code calls (measured, reference, used in tests) get extern "C", also on earlier
    * declarations in the file; cl_main.c and testy.c are C and look for the unmangled name. Not for overloads,
-   * templates, members, static functions or ones already extern "C".
+   * templates, members, static functions or ones already extern "C". linked (Set): gets the names changed.
    */
-  function cppLinkage(code, names) {
+  function cppLinkage(code, names, linked) {
     const sc = scanOf(code);
     const T = sc.T;
     const count = new Map();
@@ -3657,24 +4232,47 @@
       if (!names.has(f.name) || f.isStatic || f.externC || f.name === 'main' || count.get(f.name) > 1) continue;
       if (/\btemplate\b|::|\boperator\b/.test(f.sigText || '')) continue;
       at.add(f.s);
+      if (linked) linked.add(f.name);
       // deklaracja przed definicją: powiązanie musi być to samo (późniejsze deklaracje dziedziczą pierwsze)
-      for (const it of sc.items) {
-        if (it.kind !== 'decl' || it.s >= f.s || T[it.a].v === 'typedef') continue;
-        for (let k = it.a, d = 0; k < it.b; k++) {
-          const v = T[k].v;
-          if (d === 0 && (v === '=' || v === 'static' || v === '{')) break;
-          if (d === 0 && T[k].t === 'id' && v === f.name && T[k + 1] && T[k + 1].v === '(') {
-            at.add(it.s);
-            break;
-          }
-          if (v === '(' || v === '[') d++;
-          else if (v === ')' || v === ']') d--;
-        }
-      }
+      for (const it of sc.items)
+        if (it.kind === 'decl' && it.s < f.s && T[it.a].v !== 'typedef' && declares(T, it, f.name)) at.add(it.s);
     }
-    let out = code;
-    for (const p of [...at].sort((x, y) => y - x)) out = `${out.slice(0, p)}extern "C" ${out.slice(p)}`;
-    return out;
+    return linkWord(code, at, 'extern "C"');
+  }
+  const LINK_C = [
+    '/* CortexLab: funkcje wołane z C mają tu powiązanie "C", jak ich definicje w plikach C++ (bez zmian w C) */',
+    '#ifndef CL_EXTERN_C',
+    '#ifdef __cplusplus',
+    '#define CL_EXTERN_C extern "C"',
+    '#else',
+    '#define CL_EXTERN_C extern',
+    '#endif',
+    '#endif',
+  ];
+  /**
+   * Variant header that a C++ file includes, with declarations of functions that got extern "C" in a C++ file
+   * (linked) outside extern "C" { … }: the first declaration decides the linkage, so a C++ one here and the
+   * extern "C" definition do not compile ("conflicting declaration … with 'C' linkage"), and other C++ files would
+   * call the mangled name. Such declarations get CL_EXTERN_C; line numbers stay. null: nothing to change.
+   */
+  function linkHeader(code, name, linked) {
+    const sc = scanOf(code);
+    const T = sc.T;
+    const decls = sc.items.filter(
+      (it) =>
+        it.kind === 'decl' &&
+        !it.externC &&
+        T[it.a].v !== 'typedef' &&
+        !(T[it.a].v === 'extern' && T[it.a + 1] && T[it.a + 1].t === 'str'),
+    );
+    const at = new Set();
+    for (const n of linked) {
+      const mine = decls.filter((it) => declares(T, it, n));
+      // przeciążenia (różne deklaracje) zostają w C++, jak w cppLinkage
+      if (new Set(mine.map((it) => norm(code.slice(it.s, it.e)))).size === 1) for (const it of mine) at.add(it.s);
+    }
+    if (!at.size) return null;
+    return `${LINK_C.join('\n')}\n#line 1 "${name}"\n${linkWord(code, at, 'CL_EXTERN_C')}`;
   }
   // nazwy z <math.h> i <string.h>: testy.c dołącza te nagłówki tylko dla testów, które ich używają (dołączane
   // zawsze psuły kod z globalnymi y1, index albo własnym log2); j0/j1/y0/y1/index nie włączają nagłówka
@@ -3682,12 +4280,30 @@
     /^(?:(?:a?(?:sin|cos|tan)h?|atan2|exp2?|expm1|log(?:10|2|1p|b)?|pow|sqrt|cbrt|hypot|fabs|floor|ceil|l?l?round|trunc|fmod|fmin|fmax|fdim|fma|copysign|ldexp|frexp|modf|remainder|remquo|l?l?rint|nearbyint|erfc?|[lt]gamma|nan|scalbl?n|ilogb|nextafter|nexttoward)[fl]?|is(?:nan|inf|finite|normal|greater|greaterequal|less|lessequal|lessgreater|unordered)|signbit|fpclassify|NAN|INFINITY|HUGE_VAL[FL]?|M_\w+|FP_\w+|float_t|double_t)$/;
   const STRING_NAME_RE =
     /^(?:mem(?:cpy|move|set|cmp|chr)|str(?:n?cpy|n?cat|n?cmp|r?chr|str|n?len|c?spn|pbrk|tok|coll|error|n?dup))$/;
-  /** #include lines of <math.h>/<string.h> for the tests: names they use that cl_user.h does not declare. */
-  function testIncludes(testsCode, hdrText) {
+  /**
+   * #include lines of testy.c before cl_user.h: <math.h>/<string.h> for names the tests use that cl_user.h does not
+   * declare. names (Set): names of the code that testy.c sees (cl_user.h, the tests, headers they include); a C
+   * library header with one of them comes with that name changed (libcInclude), also one the tests include
+   * themselves (it is then here first, and their #include adds nothing). self (Set): names the tests declare
+   * themselves (also in headers they include); a renamed one of them: GCC without -Wbuiltin-declaration-mismatch
+   * for the rest of testy.c (cl_user.h turns it off for its own declarations).
+   */
+  function testIncludes(testsCode, hdrText, names, hdrs, self) {
     const words = new Set(C.stripComments(String(testsCode || '')).match(/[A-Za-z_]\w*/g) || []);
     const own = new Set(String(hdrText).match(/[A-Za-z_]\w*/g) || []);
     const uses = (re) => [...words].some((w) => re.test(w) && !own.has(w));
-    return (uses(MATH_NAME_RE) ? '#include <math.h>\n' : '') + (uses(STRING_NAME_RE) ? '#include <string.h>\n' : '');
+    const inc = [];
+    if (uses(MATH_NAME_RE)) inc.push('math.h');
+    if (uses(STRING_NAME_RE)) inc.push('string.h');
+    if (names && names.size) {
+      const reach = libcReach(String(testsCode || ''), hdrs || new Map());
+      for (const h of LIBC_ORDER) if (reach.has(h) && !inc.includes(h) && libcClash(h, names).length) inc.push(h);
+    }
+    const mine = self ? libcRenamed(inc, names).filter((n) => self.has(n)) : [];
+    return (
+      inc.map((h) => libcInclude(h, names).join('\n') + '\n').join('') +
+      (mine.length ? builtinWarn('rest', mine).join('\n') + '\n' : '')
+    );
   }
 
   /** Files for one variant to send to helper */
@@ -3717,6 +4333,8 @@
     // funkcje wołane z C (pomiar, referencja, testy): w pliku C++ dostają extern "C"
     const cNames = new Set(rs.calls.flatMap((c) => [c.func, String(c.ref || '').trim()]).filter(Boolean));
     const tWords = new Set(C.stripComments(String(testsCode || '')).match(/[A-Za-z_]\w*/g) || []);
+    const hdrs = hdrMap(srcFiles);
+    const linked = new Set();
     for (const f of srcFiles) {
       if (!SRC_RE.test(f.name)) {
         files[f.name] = f.code;
@@ -3729,9 +4347,17 @@
             .funcs.map((fn) => fn.name)
             .filter((n) => cNames.has(n) || tWords.has(n)),
         );
-        if (names.size) code = cppLinkage(code, names);
+        if (names.size) code = cppLinkage(code, names, linked);
       }
-      files[f.name] = prefixed(shown.get(f.name) || f.name, code, includesCmsis(f.code, srcFiles));
+      const name = shown.get(f.name) || f.name;
+      files[f.name] = prefixed(name, code, includesCmsis(f.code, srcFiles), stdUse(f.code, hdrs));
+    }
+    // nagłówki, które czytają pliki C++: deklaracje funkcji z extern "C" też z powiązaniem "C"
+    if (linked.size) {
+      const cxxHdrs = new Set();
+      for (const f of srcFiles) if (CPP_RE.test(f.name)) eachHdr(f.code, hdrs, (h) => cxxHdrs.add(h.name));
+      for (const f of srcFiles)
+        if (cxxHdrs.has(f.name)) files[f.name] = linkHeader(f.code, shown.get(f.name) || f.name, linked) || f.code;
     }
     const hdr = buildHeader(srcFiles);
     files['cl_user.h'] = hdr.text;
@@ -3746,8 +4372,18 @@
         )
       : testsCode;
     // tabela testów przed testami (słabe deklaracje): cl_main.c, także ręczny, woła cl_run_tests(cl_test_list, …)
+    // nazwy kodu, które widzi testy.c: z cl_user.h, z testów i z nagłówków wariantu, które dołączają testy
+    const tNames = new Set([...hdr.names, ...codeNames(String(testsCode || ''), hdrs)]);
+    const tSelf = codeNames(String(tcode || ''), hdrs);
+    // własne typedef uint32_t itp. w testach albo w nagłówku, który dołączają (a cl_user.h nie): <stdint.h> z
+    // cl_harness.h i cl_user.h widzą te typy pod inną nazwą, jak pliki kodu w prefixed()
+    const tStd = [...stdUse(String(tcode || ''), hdrs).own].sort();
+    const stdOn = tStd.length
+      ? `/* CortexLab: ${tStd.join(', ')} z testów — w <stdint.h> pod inną nazwą */\n${tStd.map((n) => `#define ${n} cl_std_${n}\n`).join('')}`
+      : '';
+    const stdOff = tStd.map((n) => `#undef ${n}\n`).join('');
     files['testy.c'] =
-      `${pre}#include "cl_harness.h"\n${testIncludes(testsCode, hdr.text)}#include "cl_user.h"\n${testTable(tests)}#line 1 "testy.c"\n${tcode}\n`;
+      `${pre}${stdOn}#include "cl_harness.h"\n${testIncludes(testsCode, hdr.text, tNames, hdrs, tSelf)}#include "cl_user.h"\n${stdOff}${testTable(tests)}#line 1 "testy.c"\n${tcode}\n`;
     const handlers = findHandlers(srcFiles);
     // struktura wyniku z polem const (syncCall nie przenosi _retConst): wynik kopiowany przez memcpy
     const env = typeEnv(srcFiles);

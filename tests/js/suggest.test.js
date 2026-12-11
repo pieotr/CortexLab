@@ -363,3 +363,59 @@ void sc(const float *x, float *y, int n)
 `;
   assert.deepEqual(cand(more), [], 'another start value, a scaled result or other statements would be lost');
 });
+
+test('restrict: added in place, #if lines and comments in the parameter list stay, C++ gets __restrict', () => {
+  const pp = `void mix(const float *x, /* gain table */ const float *g,
+#ifdef WIDE
+         double *y,
+#else
+         float *y,
+#endif
+         int n)
+{
+    for (int i = 0; i < n; i++) y[i] = x[i] * g[i];
+}
+`;
+  const r = run(pp, 'm7').find((s) => s.rule === 'restrict');
+  assert.ok(r, 'restrict suggested');
+  assert.equal(
+    r.code.split('{')[0],
+    `void mix(const float *restrict x, /* gain table */ const float *restrict g,
+#ifdef WIDE
+         double *restrict y,
+#else
+         float *restrict y,
+#endif
+         int n)
+`,
+  );
+  // tablica jako parametr i kwalifikator za gwiazdką
+  const arr = `void sc(const float x[], float * const y, int n)
+{
+    for (int i = 0; i < n; i++) y[i] = x[i] * 0.5f;
+}
+`;
+  const a = run(arr, 'm7').find((s) => s.rule === 'restrict');
+  assert.match(a.code, /^void sc\(const float x\[restrict\], float \* const restrict y, int n\)/);
+  // C++ nie zna „restrict”
+  const cpp = CL.Suggest.analyze({ name: 'x', files: [{ name: 'k.cpp', code: arr }] }, { tests: '', core: 'm7' });
+  assert.match(
+    cpp.find((s) => s.rule === 'restrict').code,
+    /^void sc\(const float x\[__restrict\], float \* const __restrict y, int n\)/,
+  );
+  // definicja K&R: bez przepisywania na prototyp
+  const knr = `void cp(x, y, n) const float *x; float *y; int n;
+{
+    for (int i = 0; i < n; i++) y[i] = x[i] * 0.5f;
+}
+`;
+  assert.ok(!run(knr, 'm7').some((s) => s.rule === 'restrict'));
+  if (HAVE_CLANG)
+    for (const code of [r.code, '#define WIDE\n' + r.code, a.code]) {
+      const res = spawnSync('clang', ['--target=arm-none-eabi', '-mcpu=cortex-m7', '-fsyntax-only', '-x', 'c', '-'], {
+        input: code,
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stderr);
+    }
+});

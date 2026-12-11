@@ -638,3 +638,72 @@ test('run-time ABI helper names (RTABI32 floating-point helpers, incl. compares 
   for (const n of ['__aeabi_i2f', '__aeabi_d2iz', '__aeabi_f2d']) assert.doesNotMatch(n, S.CVT64);
   for (const n of ['__aeabi_uidiv', '__aeabi_idivmod', '__aeabi_uldivmod', '__udivmoddi4']) assert.match(n, S.DIV);
 });
+
+test('analysis in steps: the same result as analyze(), progress only grows, the steps are short', () => {
+  const elf = demo('fir', 'A|O2');
+  const core = CL.Timing.CORES[EA.coreIdFor(elf)];
+  const it = EA.analyzeSteps(elf, { core, iters: 16 });
+  let r,
+    last = -1,
+    n = 0;
+  for (;;) {
+    r = it.next();
+    if (r.done) break;
+    assert.ok(r.value >= last && r.value < 6, `progress ${r.value} after ${last}`);
+    last = r.value;
+    n++;
+  }
+  assert.ok(n > 3 * elf.funcs.length, `${n} steps`);
+  const p = EA.progressOf(last);
+  assert.ok(p.pct > 90 && p.pct <= 100 && p.label, JSON.stringify(p));
+  assert.deepEqual(EA.progressOf(0), { pct: 0, label: 'dekodowanie instrukcji' });
+  const A = r.value,
+    B = EA.analyze(demo('fir', 'A|O2'), { core, iters: 16 });
+  const sum = (X) => ({
+    fns: X.fns.map((f) => [f.name, f.cat, f.est, f.estIncl, f.nIns, f.loops.map((L) => [L.addr, L.est, L.perIter])]),
+    lines: X.lines.map((l) => [l.key, l.est, l.bytes]),
+    sugg: X.suggestions.map((s) => [s.rule, s.fn, s.title, s.why]),
+  });
+  assert.deepEqual(sum(A), sum(B));
+});
+
+test('memory of a large analysis: shared instruction texts and operands, no timer left in the instructions', () => {
+  const elf = demo('cm_fft', Object.keys(CL.DEMO.examples.cm_fft.builds)[0]);
+  const core = CL.Timing.CORES[EA.coreIdFor(elf)];
+  const A = EA.analyze(elf, { core, iters: 16 });
+  const all = A.fns.flatMap((f) => f.list);
+  assert.ok(all.length > 1000);
+  // Timer.stat keeps its record in the instruction: none is left (it kept the timers of every function alive)
+  assert.ok(
+    all.every((i) => i._st === null && i._stT === null),
+    'no timer statistics in the instructions',
+  );
+  // analysed, never executed: no closure; texts, register lists and parsed operands shared between instructions
+  assert.ok(all.every((i) => i.x === null));
+  const byOps = new Map();
+  for (const i of all) if (i._sx) (byOps.get(i.ops) || byOps.set(i.ops, []).get(i.ops)).push(i);
+  const rep = [...byOps.values()].filter((l) => l.length > 1);
+  assert.ok(rep.length > 50, 'repeated operand texts');
+  for (const l of rep)
+    assert.ok(
+      l.every((i) => i._sx === l[0]._sx && Object.isFrozen(i._sx)),
+      l[0].ops,
+    );
+  const lists = new Map();
+  for (const i of all)
+    if (i.ri.length) {
+      const k = i.ri.join(',');
+      if (!lists.has(k)) lists.set(k, i.ri);
+      assert.equal(i.ri, lists.get(k), 'one copy of each register list');
+    }
+  // the instructions are cached per ELF: a second analysis (another core) uses the same objects
+  const B = EA.analyze(elf, { core: CL.Timing.CORES.m7, iters: 16 });
+  assert.equal(B.fns[0].list[0], A.fns[0].list[0]);
+  // the emulator decodes its own instructions: they keep their closures
+  const run = CL.Machine.run(elf, { core, maxIns: 2e5 });
+  assert.ok(run.halted, 'the program still runs');
+  // the loop timing used by the views leaves no timer either
+  const L = A.loops.find((x) => x.ins.length > 2);
+  EA.loopTiming(L.ins, core, 4);
+  assert.ok(L.ins.every((i) => i._stT === null));
+});

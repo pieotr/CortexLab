@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import threading
 import time
 import webbrowser
 
-from . import __version__, paths, provision
-from .jobs import Job, prune, start
+from . import __version__, paths, procs, provision
+from .jobs import POOL, Job, prune, start
 from .paths import WORK_DIR
 from .server import bind
 from .toolchains import detect
@@ -54,7 +55,11 @@ def main(argv: list[str] | None = None) -> int:
         print(paths.WORK_DIR_WARNING)
     prune()  # job folders left by earlier runs
     if args.get_gcc:
-        return _download_gcc()
+        try:
+            return _download_gcc()
+        except KeyboardInterrupt:
+            print("\nPrzerwano.")
+            return procs.STOPPED
     try:
         srv = bind(args.port)
     except OSError as exc:
@@ -70,10 +75,23 @@ def main(argv: list[str] | None = None) -> int:
         print("  (Z wiersza poleceń: python -m cortexlab --get-gcc)")
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _terminate)  # kill/systemctl stop: the same clean exit as Ctrl+C
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\nKoniec.")
     finally:
         srv.server_close()
+        _stop_builds()
     return 0
+
+
+def _terminate(_signum, _frame) -> None:
+    raise KeyboardInterrupt
+
+
+def _stop_builds() -> None:
+    """Drop queued compiler calls and kill the running ones, so exiting does not wait for the builds."""
+    POOL.shutdown(wait=False, cancel_futures=True)
+    procs.stop_all()

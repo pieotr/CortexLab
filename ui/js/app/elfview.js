@@ -24,27 +24,49 @@
   function entryCore(e) {
     return S.elfOpt.core || e.coreId || EA.coreIdFor(e.elf, S.coreId);
   }
-  function analysisOf(e) {
+  /** Settings of the analysis of e and their key (a changed key means a new analysis). */
+  function wanted(e) {
     const core = A.coreFor(entryCore(e));
     const key = [core.id, JSON.stringify(core), S.elfOpt.iters, JSON.stringify(S.elfOpt.overrides), e.run ? 1 : 0].join(
       '|',
     );
+    const opts = { core, iters: S.elfOpt.iters, stats: e.run ? e.run.stats : null, overrides: S.elfOpt.overrides };
+    return { key, opts };
+  }
+  /** Analysis of e (computed now when it is not ready); throws when it fails. */
+  function analysisOf(e) {
+    const { key, opts } = wanted(e);
     if (e._A && e._key === key) return e._A;
     // a failed analysis is not repeated on every redraw with the same settings and run: the error is kept for the
     // file list
     if (e._fail && e._fail.key === key && e._fail.run === e.run) throw e._fail.err;
+    // an analysis of these settings already running in the background is finished, not started again
+    const j = bgJob(e, 'A', key, null, Infinity);
+    if (j) return settle(e, key, j);
+    let A0, err;
     try {
-      e._A = EA.analyze(e.elf, {
-        core,
-        iters: S.elfOpt.iters,
-        stats: e.run ? e.run.stats : null,
-        overrides: S.elfOpt.overrides,
-      });
-    } catch (err) {
-      console.error(err);
-      e._fail = { key, run: e.run, err };
-      throw err;
+      A0 = EA.analyze(e.elf, opts);
+    } catch (x) {
+      err = x;
     }
+    return settle(e, key, { A: A0, err });
+  }
+  /** Analysis of e when it is ready or gets ready within ms of work now; else null, while it goes on in the background
+   *  (the tab is drawn again when it ends). Throws when it fails. */
+  function analysisSoon(e, ms) {
+    const { key, opts } = wanted(e);
+    if (e._A && e._key === key) return e._A;
+    if (e._fail && e._fail.key === key && e._fail.run === e.run) throw e._fail.err;
+    const j = bgJob(e, 'A', key, opts, ms);
+    return j ? settle(e, key, j) : null;
+  }
+  function settle(e, key, r) {
+    if (r.err) {
+      console.error(r.err);
+      e._fail = { key, run: e.run, err: r.err };
+      throw r.err;
+    }
+    e._A = r.A;
     e._key = key;
     e._fail = null;
     return e._A;
@@ -56,6 +78,95 @@
     } catch (err) {
       return null;
     }
+  }
+
+  // ---- analysis in slices: a large ELF (tens of thousands of functions) takes seconds. It runs in slices of ~40 ms
+  // with the page responsive in between and its progress in the tab. The first slice runs at once, so a small file
+  // (all examples) is ready before the tab is drawn. A Web Worker would need the result copied back (instructions,
+  // graphs, maps) and does not run in the single-file version of the page.
+  const slice = { first: 120, ms: 40 }; // ms of work: at once when the tab is drawn, then in each slice
+  const bg = { queue: [], timer: 0 };
+  const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const sameKey = (a, b) =>
+    a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i]));
+  /**
+   * Analysis job of entry e in slot ('A': the tab's analysis, 'W': a benchmark window in elfdiff.js) for key
+   * (a string or an array compared item by item) and the emulator run of e. Works on it for up to ms now; returns
+   * { A } or { err } when it is done, else null (it goes on in the background). opts null: only an existing job is
+   * continued (null when there is none).
+   */
+  function bgJob(e, slot, key, opts, ms) {
+    const jobs = e._jobs || (e._jobs = {});
+    let j = jobs[slot];
+    if (j && (!sameKey(j.key, key) || j.run !== e.run)) j = jobs[slot] = null;
+    if (!j) {
+      if (!opts) return null;
+      j = jobs[slot] = { e, slot, key, run: e.run, it: EA.analyzeSteps(e.elf, opts), v: 0, done: false };
+    }
+    if (!j.done && ms > 0) advance(j, ms);
+    if (j.done) {
+      jobs[slot] = null;
+      return j;
+    }
+    if (!bg.queue.includes(j)) bg.queue.push(j);
+    schedule();
+    return null;
+  }
+  function advance(j, ms) {
+    const end = now() + ms;
+    try {
+      for (;;) {
+        const r = j.it.next();
+        if (r.done) {
+          j.done = true;
+          j.A = r.value;
+          return;
+        }
+        j.v = r.value;
+        if (now() >= end) return;
+      }
+    } catch (err) {
+      j.done = true;
+      j.err = err;
+    }
+  }
+  function schedule() {
+    if (!bg.timer) bg.timer = setTimeout(pump, 0);
+  }
+  /** One slice of the first job in the queue; the tab is drawn again when a job ends. Jobs nobody waits for any more
+   *  (file removed, settings changed) are dropped. */
+  function pump() {
+    bg.timer = 0;
+    bg.queue = bg.queue.filter((j) => !j.done && S.elfs.includes(j.e) && j.e._jobs && j.e._jobs[j.slot] === j);
+    const j = bg.queue[0];
+    if (!j) return;
+    advance(j, slice.ms);
+    if (j.done) {
+      bg.queue.shift();
+      if (S.tab === 'elf') A.render();
+    } else showProgress();
+    if (bg.queue.length) schedule();
+  }
+  /** Progress of the running analyses, as HTML ('' when nothing runs). */
+  function progressHtml() {
+    const js = bg.queue.filter((j) => !j.done);
+    if (!js.length) return '';
+    return js
+      .map((j) => {
+        const p = EA.progressOf(j.v);
+        const what = j.slot === 'W' ? 'pomiar benchmarku w pliku' : 'plik';
+        return `<div class="prog"><span>Analiza: ${what} <b>${esc(j.e.name)}</b></span><div class="pbar"><i style="width:${p.pct.toFixed(1)}%"></i></div><span>${esc(p.label)} · ${Math.floor(p.pct)}%</span></div>`;
+      })
+      .join('');
+  }
+  function showProgress() {
+    if (typeof document === 'undefined') return;
+    const box = document.getElementById('elfBusy');
+    if (box) box.innerHTML = progressHtml();
+  }
+  /** Panel shown while the analyses the tab needs run in the background. */
+  function busyPanel() {
+    return `<div class="panel"><h2>Analizuję kod maszynowy</h2><p class="sub">Duży plik: dekoduję instrukcje, buduję graf przepływu i szacuję cykle każdej funkcji. Strona działa w tym czasie normalnie, wyniki pojawią się same.</p><div id="elfBusy">${progressHtml()}</div></div>`;
   }
   const costOf = (Aa, x) => (Aa.dynamic ? x.dyn : x.est);
   /** Iterations of a loop in the static estimate: from the code, for the assumed size N, or unknown (counted once). */
@@ -159,14 +270,27 @@
     const ED = E.length > 1 ? CL.ElfDiff : null; // porównanie dwóch plików (elfdiff.js)
     const diffOn = !!(ED && ED.active());
     // buildy ostatniego porównania: otwarcie bez szukania linku „ELF” w tabeli Porównania
-    const resKeys = S.results ? CL.ViewsHelpers.keysOk().filter((k) => M(k).b.bytes) : [];
+    const resKeys = elfKeys();
     const cur = E[ei] && E[ei].stamp === (S.results && S.results.stamp) ? E[ei].fromKey : '';
     const resPick = resKeys.length
       ? `<div class="row"><label class="fld" data-tip="Build z ostatniego uruchomienia „Kompiluj i porównaj”: cykle z emulatora, źródła z edytora.">Build z porównania <select id="elfRes"><option value="">— wybierz —</option>${resKeys.map((k) => `<option value="${esc(k)}"${k === cur ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div>`
       : '';
     // analyses of the files shown below, before the file list: a file whose analysis fails is marked there and
-    // skipped in the table of differences, and the rest of the tab (removing the file too) keeps working
-    if (E.length && !diffOn) for (const e of E.length > 1 ? E : [E[ei]]) analysisOrNull(e);
+    // skipped in the table of differences, and the rest of the tab (removing the file too) keeps working. A large
+    // file is analysed in the background: the tab shows the progress until it is done.
+    let busy = false;
+    if (E.length) {
+      const until = now() + slice.first,
+        left = () => Math.max(0, until - now());
+      if (diffOn) busy = ED.pending(left);
+      else
+        for (const e of E.length > 1 ? E : [E[ei]])
+          try {
+            if (!analysisSoon(e, left())) busy = true;
+          } catch (err) {
+            /* marked in the file list */
+          }
+    }
     el.innerHTML = `<section class="band">
     <div class="head2"><div><h1>Analiza ELF: kod, rozmiar i cykle</h1><p class="lede">Przeciągnij pliki .elf (np. Debug i Release z CubeIDE) razem ze źródłami albo wskaż folder projektu. Rozdzielę funkcje na Twój kod, HAL i biblioteki, pokażę, co zajmuje najwięcej miejsca i cykli, które linie C kosztują najwięcej, i co można poprawić. ${resKeys.length ? 'Build z ostatniego porównania wybierzesz z listy obok' : 'Build z zakładki Porównanie otworzysz tu przyciskiem „ELF”'}: wtedy cykle pochodzą z emulatora, a nie z szacunku.</p></div>${resPick}</div>
     <div class="row elfin"><label class="drop grow" id="drop"><input type="file" id="elfIn" multiple><b>Upuść pliki .elf i źródła .c/.h</b> albo kliknij, żeby wybrać</label>
@@ -174,8 +298,8 @@
       <small class="muted">${S.elfSrc.size ? `${S.elfSrc.size} plików źródłowych` : 'Źródła są potrzebne tylko do widoku C'}${R.helper.online ? '. Helper doczyta pliki z dysku sam.' : '.'}</small></div></div>
     ${E.length ? filesPanel(E, ei) : ''}
     ${ED ? ED.bar(E, ei) : ''}
-    <div id="elfMain"></div>
-    ${E.length > 1 && !diffOn ? `<div class="panel"><h2>Funkcje: różnice rozmiaru między plikami</h2><p class="sub">Najpierw funkcje, które zmieniły się najbardziej.</p><div class="scroll tall" id="elfF"></div></div>` : ''}
+    <div id="elfMain">${busy ? busyPanel() : ''}</div>
+    ${E.length > 1 && !diffOn && !busy ? `<div class="panel"><h2>Funkcje: różnice rozmiaru między plikami</h2><p class="sub">Najpierw funkcje, które zmieniły się najbardziej.</p><div class="scroll tall" id="elfF"></div></div>` : ''}
   </section>`;
     bindInput(el);
     const rs = U.$('#elfRes', el);
@@ -183,6 +307,7 @@
     if (!E.length) return;
     bindFiles(el, E);
     if (ED) ED.bind(el, E, ei);
+    if (busy) return;
     if (diffOn) return ED.render(U.$('#elfMain', el));
     if (E.length > 1) diffTable(U.$('#elfF', el), E);
     renderMain(U.$('#elfMain', el), E[ei]);
@@ -841,7 +966,7 @@
           () => {
             if (d.dataset.done) return;
             d.dataset.done = 1;
-            const r = CL.Timing.staticLoop(L.ins, Aa.core, 4);
+            const r = EA.loopTiming(L.ins, Aa.core, 4);
             P.diagram(d, r.trace, { rows: 40, elf: e.elf });
           },
           { once: true },
@@ -968,6 +1093,15 @@
   }
 
   // =================================================================== z zakładki Porównanie
+  /** Builds of the last comparison that have an ELF, in the comparison's order. Also those without a benchmark
+   *  measurement (0 cycles in the window, an interrupt overload, no window at all): the ELF tab needs only the file. */
+  function elfKeys() {
+    if (!S.results) return [];
+    return S.results.order.filter((k) => {
+      const m = M(k);
+      return !!(m && m.b.bytes);
+    });
+  }
   /** Opens a build from the comparison in the ELF tab, with the emulator profile and the variant's sources. */
   A.openElf = (key) => {
     const i = entryFor(key);
@@ -1024,5 +1158,16 @@
     }
   }
   // dla porównania dwóch plików (elfdiff.js)
-  CL.ElfView = { analysisOf, srcText, fetchSrc, entryCore, entryFor, syncEntries };
+  CL.ElfView = {
+    analysisOf,
+    analysisSoon,
+    bgJob,
+    slice,
+    srcText,
+    fetchSrc,
+    entryCore,
+    entryFor,
+    syncEntries,
+    elfKeys,
+  };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

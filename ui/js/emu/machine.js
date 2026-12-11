@@ -32,7 +32,7 @@
     CLOSE: 0x63,
   };
   const FILE_LIMIT = 1 << 20; // tyle bajtów pliku/strumienia trzymamy do podglądu
-  const OUT_TYPES = ['f32', 'i32', 'i16', 'u32', 'f64', 'i8', 'u16', 'u8'];
+  const OUT_TYPES = ['f32', 'i32', 'i16', 'u32', 'f64', 'i8', 'u16', 'u8', 'i64', 'u64'];
   function decodeText(bytes) {
     const u8 = Uint8Array.from(bytes);
     if (typeof TextDecoder !== 'undefined') return new TextDecoder('utf-8').decode(u8);
@@ -632,11 +632,15 @@
           return (mem.r8(a) << 24) >> 24;
         case 6:
           return mem.r16(a);
+        case 8: // i64, u64 (enum z 8 bajtami): liczba JS, dokładna do 2^53
+          return (mem.r32(a + 4) | 0) * 4294967296 + (mem.r32(a) >>> 0);
+        case 9:
+          return (mem.r32(a + 4) >>> 0) * 4294967296 + (mem.r32(a) >>> 0);
         default:
           return mem.r8(a);
       }
     };
-    const tsize = [4, 4, 2, 4, 8, 1, 2, 1];
+    const tsize = [4, 4, 2, 4, 8, 1, 2, 1, 8, 8];
     cpu.onBkpt = (imm, c) => {
       const r0 = c.r[0],
         r1 = c.r[1],
@@ -842,7 +846,7 @@
         case BK.OUTPUT: {
           const name = mem.cstr(r0),
             n = Math.min(r2, 100000),
-            type = r3 & 7,
+            type = (r3 & 15) <= 9 ? r3 & 15 : r3 & 7, // 0…7 jak dawniej, 8/9: i64/u64
             sz = tsize[type];
           const vals = new Array(n);
           for (let i = 0; i < n; i++) vals[i] = rdVal(type, (r1 + i * sz) >>> 0);

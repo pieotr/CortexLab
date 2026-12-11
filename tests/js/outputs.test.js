@@ -8,7 +8,15 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { CL, load } = require('./helpers.js');
 
-load(['app/util.js', 'app/cparse.js', 'app/harness.js', 'app/examples.js', 'app/runner.js']);
+load([
+  'emu/thumb.js',
+  'app/util.js',
+  'app/cparse.js',
+  'app/harness.js',
+  'app/examples.js',
+  'app/runner.js',
+  'app/outputs.js',
+]);
 const R = CL.Runner;
 
 const f32 = (name, values) => ({ name, type: 'f32', values: values.map(Math.fround) });
@@ -123,6 +131,57 @@ test('compareOutputs keeps its shape and handles f64', () => {
   assert.equal(r[0].diff, 1);
   assert.ok(r[0].scaleUlp > 0 && r[0].scaleUlp < 4, 'f64 ULP of scale');
   assert.equal(R.compareOutputs([], [f32('x', [1])])[0].missing, true);
+});
+
+test('enum buffers: elements typed per build (GCC u8/i16, clang u32/i32) match, and the expected value is checked', () => {
+  const O = CL.Outputs;
+  const out = (name, type, values) => ({ name, type, values });
+  const builds = [
+    build('A|gcc', [out('f → m', 'u8', [5, 5, 5, 5]), out('f → s', 'i16', [-3, 300])]),
+    build('A|clang', [out('f → m', 'u32', [5, 5, 5, 5]), out('f → s', 'i32', [-3, 300])]),
+    build('A|bad', [out('f → m', 'u32', [5, 6, 5, 5]), out('f → s', 'i32', [-3, 300])]),
+  ];
+  const specs = new Map([
+    ['f → m', { tol: { kind: 'exact' }, type: 'u8', bytes: true, expect: [5], enumElems: 4, func: 'f' }],
+    ['f → s', { tol: { kind: 'exact' }, type: 'u8', bytes: true, expect: [-3, 300], enumElems: 2, func: 'f' }],
+  ]);
+  const c = O.consistency(builds, 'A|gcc', specs);
+  assert.equal(c.cells.get('A|clang').cls, 'same', 'te same wartości, inny rozmiar elementu');
+  assert.equal(c.cells.get('A|bad').cls, 'int');
+  for (const k of ['A|gcc', 'A|clang'])
+    assert.deepEqual(
+      [...c.checks.cells.get(k).values()].map((x) => x.cls),
+      ['same', 'same'],
+      k,
+    );
+  assert.equal([...c.checks.cells.get('A|bad').values()][0].cls, 'int');
+  // bez liczby elementów (enumElems -1) elementy z typem i tak są sprawdzane
+  const unk = new Map([['f → m', Object.assign({}, specs.get('f → m'), { enumElems: -1 })]]);
+  assert.equal(O.extraChecks([builds[1]], unk).cells.get('A|clang').get(0).cls, 'same');
+});
+
+test('enums with 8 bytes: i64/u64 outputs compare as integers, the expected value is checked in the type', () => {
+  const O = CL.Outputs;
+  const out = (name, type, values) => ({ name, type, values });
+  const big = [1, 4294967296, -4294967297];
+  const builds = [
+    build('A|gcc', [out('f → s', 'i64', big), out('f → u', 'u64', [1, 2 ** 63])]),
+    build('A|clang', [out('f → s', 'i64', big), out('f → u', 'u64', [1, 2 ** 63])]),
+    build('A|bad', [out('f → s', 'i64', [1, 4294967296, -1]), out('f → u', 'u64', [1, 2 ** 63])]),
+  ];
+  const specs = new Map([
+    ['f → s', { tol: { kind: 'exact' }, type: 'u8', bytes: true, expect: big, enumElems: 3, func: 'f' }],
+    ['f → u', { tol: { kind: 'exact' }, type: 'u8', bytes: true, expect: [1, -(2 ** 63)], enumElems: 2, func: 'f' }],
+  ]);
+  const c = O.consistency(builds, 'A|gcc', specs);
+  assert.equal(c.cells.get('A|clang').cls, 'same');
+  assert.equal(c.cells.get('A|bad').cls, 'int');
+  assert.equal(c.cells.get('A|bad').row.get(0).first, 2);
+  // u64: -2^63 wpisane jako oczekiwana wartość to 2^63, jak przypisanie w C
+  assert.deepEqual(
+    [...c.checks.cells.get('A|gcc').values()].map((x) => x.cls),
+    ['same', 'same'],
+  );
 });
 
 // ---- printf / fopen in a real GCC build (newlib-nano), executed by the emulator

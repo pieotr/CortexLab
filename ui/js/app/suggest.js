@@ -103,6 +103,49 @@
     return x === '*' || y === '*' || x === y;
   }
 
+  /**
+   * Source with "restrict" added to the pointer parameters of fn that do not have it, edited in place in the
+   * parameter list: comments, #if lines and the other parameters stay as written. Each declaration of a parameter
+   * gets it (with #if inside the list a parameter can be declared once per branch). "float *x" →
+   * "float *restrict x", "float x[]" → "float x[restrict]". C++ has no "restrict": there it is "__restrict".
+   * null when no declaration could be changed.
+   */
+  function addRestrict(src, T, fn, cpp) {
+    const want = new Set(fn.params.filter((p) => p.ptr === 1 && p.name && !p.restrict).map((p) => p.name));
+    if (!want.size) return null;
+    const kw = cpp ? '__restrict' : 'restrict';
+    const pc = T.findIndex((t) => t.e === fn.sigEnd && t.v === ')');
+    if (pc < 0) return null;
+    let po = pc;
+    for (let d = 0; po >= 0; po--) {
+      if (T[po].t !== 'op') continue;
+      if (T[po].v === ')') d++;
+      else if (T[po].v === '(' && --d === 0) break;
+    }
+    if (po < 0) return null;
+    const ins = []; // [offset, text]
+    const QUALS = new Set(['const', 'volatile']);
+    for (let k = po + 1, d = 0; k < pc; k++) {
+      const t = T[k];
+      if (t.t === 'op' && (t.v === '(' || t.v === '[')) d++;
+      else if (t.t === 'op' && (t.v === ')' || t.v === ']')) d--;
+      if (d !== 0 || t.t !== 'id' || !want.has(t.v)) continue;
+      const nx = T[k + 1];
+      if (!nx || nx.t !== 'op' || ![',', ')', '['].includes(nx.v)) continue;
+      let j = k - 1;
+      while (j > po && T[j].t === 'id' && QUALS.has(T[j].v)) j--;
+      if (T[j].t === 'op' && T[j].v === '*') ins.push([t.s, kw + ' ']);
+      else if (nx.v === '[') {
+        const after = T[k + 2];
+        ins.push([nx.e, after && after.v === ']' ? kw : kw + ' ']);
+      }
+    }
+    if (!ins.length) return null;
+    let out = src;
+    for (const [at, text] of ins.sort((a, b) => b[0] - a[0])) out = out.slice(0, at) + text + out.slice(at);
+    return out;
+  }
+
   function analyzeFile(file, ctx) {
     const src = file.code,
       scan = C.scanTop(src),
@@ -111,7 +154,8 @@
     const core = ctx.core || coreOf(),
       cn = cname(core);
     const v6m = core.arch === 'v6m';
-    const cyc = (n) => (n === 1 ? 'cykl' : n >= 2 && n <= 4 ? 'cykle' : 'cykli');
+    const cpp = /\.(cc|cpp|cxx|hpp|hh)$/i.test(file.name);
+    const cyc = (n) => U.plw(n, 'cykl', 'cykle', 'cykli');
     /** Constant trip count of a canonical loop (numbers or simple #define), else 0. */
     const tripOf = (canon) => {
       const num = (x) => {
@@ -451,17 +495,8 @@
         // with strict aliasing (GCC and clang from -O2) pointers to different types already do not alias
         const clash = written.some((w) => ptrs.some((p) => p !== w && !(p.restrict && w.restrict) && mayAlias(w, p)));
         // Cortex-M0/M0+ has too few registers to keep reordered loads: measured gain is nil there
-        if (written.length && hasLoop && clash && !v6m) {
-          const sig = src.slice(fn.s, fn.sigEnd);
-          const open = sig.indexOf('(', sig.indexOf(fn.name));
-          const newParams = fn.params
-            .map((p) =>
-              p.ptr === 1 && !p.restrict
-                ? p.text.replace(/\*(?!.*\*)/, '*restrict ').replace(/\*restrict\s+/, '*restrict ')
-                : p.text,
-            )
-            .join(', ');
-          const newSig = sig.slice(0, open + 1) + newParams + ')';
+        const fixed = written.length && hasLoop && clash && !v6m && !fn.knr ? addRestrict(src, T, fn, cpp) : null;
+        if (fixed) {
           out.push({
             rule: 'restrict',
             impact: core.dual || core.mve ? 'średni' : 'mały',
@@ -470,7 +505,7 @@
             file: file.name,
             title: `Dodaj „restrict” do wskaźników ${fn.name}()`,
             why: `Funkcja zapisuje przez <code>${U.esc(written.map((p) => p.name).join(', '))}</code>, a kompilator musi zakładać, że ten zapis może nadpisać dane wskazywane przez inne wskaźniki (aliasing). Wtedy po każdym zapisie odczytuje je od nowa i nie może przesunąć odczytów przed zapis. <code>restrict</code> to obietnica, że bufory się nie nakładają. Efekt zależy od kompilatora i rdzenia: często żaden, czasem kilkadziesiąt procent, zdarza się też wolniejszy kod, więc porównaj warianty. Uwaga: jeśli bufory jednak się nakładają (np. przetwarzanie w miejscu, y == x), wynik będzie błędny.`,
-            code: src.slice(0, fn.s) + newSig + src.slice(fn.sigEnd),
+            code: fixed,
           });
         }
       }

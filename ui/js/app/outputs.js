@@ -269,16 +269,19 @@
         return v >>> 0;
       case 'i32':
         return v | 0;
+      case 'u64': // enum z 8 bajtami; liczby JS dokładne do 2^53
+        return v < 0 ? v + 18446744073709551616 : v;
       default:
         return v === 0 ? 0 : v; // -0 z „-0” w polu liczby całkowitej to 0
     }
   }
   /**
-   * Bufor n enumów wysłany jako bajty: elementy po 1, 2 albo 4 bajty (GCC arm-none-eabi: -fshort-enums, clang: int),
+   * Bufor n enumów wysłany jako bajty (wyniki sprzed CL_ENUM_T; teraz harness wysyła elementy typu, który wybrał
+   * kompilator, i te zostają bez zmian): elementy po 1, 2 albo 4 bajty (GCC arm-none-eabi: -fshort-enums, clang: int),
    * złożone little-endian w liczby ze znakiem. null, gdy liczba bajtów nie pasuje do n elementów.
    */
   function widenEnum(o, n) {
-    if (o.type !== 'u8' || !(n >= 1)) return o;
+    if (o.type !== 'u8' || !(n >= 1) || o.values.length === n) return o;
     const w = o.values.length / n;
     if (![1, 2, 4].includes(w)) return null;
     const vals = [];
@@ -325,8 +328,9 @@
           row.set(i, { cls: 'shape', why: 'build nie wysłał tego wyjścia' });
           continue;
         }
-        // bufor enumów przychodzi jako bajty (rozmiar enuma zna tylko kompilator), oczekiwane wartości są na element
-        if (s.enumElems) {
+        // bufor enumów z harnessu sprzed CL_ENUM_T przychodzi jako bajty (rozmiar enuma zna tylko kompilator),
+        // oczekiwane wartości są na element; teraz przychodzą elementy (u8 z GCC, i16/u32/i32…), wtedy bez zmian
+        if (s.enumElems && o.type === 'u8') {
           o = s.enumElems > 0 ? widenEnum(o, s.enumElems) : null;
           if (!o) {
             row.set(i, {

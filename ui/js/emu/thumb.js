@@ -1186,6 +1186,9 @@
     this._stT = null;
     this._ci = -1;
     this._mem = null;
+    // operands parsed by the ELF analysis (elfan.js parseOps), declared here like the timing caches: a property
+    // added later would need its own backing store in every instruction of a large program
+    this._sx = null;
   }
   function undef(ins, why) {
     // VCVTB/VCVTT.F16.F32 (Q form) with bit 4 set: GNU as 2.39-2.42 (GCC 12.2-13.3) encodes the instruction like this;
@@ -5128,9 +5131,50 @@
     }
   }
 
+  // ---- shared parts of decoded instructions kept for long (ELF analysis of a large program: ~800 000 instructions
+  // for 20 000 functions)
+  /** Pool for disasm(): the texts and register lists of the instructions decoded with it are stored once and shared
+   *  (they are not modified after decoding; the shared lists are frozen), and the executable closure ins.x is dropped,
+   *  because these instructions are only read (analysis, timing model), never executed. */
+  function sharePool() {
+    return { str: new Map(), arr: new Map() };
+  }
+  function shareStr(P, s) {
+    const v = P.str.get(s);
+    if (v !== undefined) return v;
+    P.str.set(s, s);
+    return s;
+  }
+  function shareArr(P, a) {
+    if (!a || !a.length || Object.isFrozen(a)) return a;
+    // key: up to four registers 0-63 as one number (the usual case), else the text of the list
+    let k = a.length <= 4 ? a.length : -1;
+    for (let i = 0; k >= 0 && i < a.length; i++) {
+      const v = a[i];
+      k = v === (v & 63) ? k * 64 + v : -1;
+    }
+    if (k < 0) k = a.join(',');
+    const v = P.arr.get(k);
+    if (v) return v;
+    P.arr.set(k, Object.freeze(a));
+    return a;
+  }
+  function share(ins, P) {
+    ins.mn = shareStr(P, ins.mn);
+    ins.ops = shareStr(P, ins.ops);
+    ins.ri = shareArr(P, ins.ri);
+    ins.wi = shareArr(P, ins.wi);
+    ins.rs = shareArr(P, ins.rs);
+    ins.ws = shareArr(P, ins.ws);
+    ins.ar = shareArr(P, ins.ar);
+    ins.x = null;
+    return ins;
+  }
+
   // Linear-sweep disassembly honoring IT blocks; ranges = [[start,end],...] of code ($t).
   // isa: instruction set of the core (isaOf); without it every encoding up to Armv8.1-M is decoded.
-  function disasm(mem, start, end, cache, isa) {
+  // pool (sharePool()): the new instructions share their texts and register lists and cannot be executed.
+  function disasm(mem, start, end, cache, isa, pool) {
     const out = [];
     let a = start >>> 0,
       it = 0,
@@ -5143,6 +5187,7 @@
       let ins = cache ? cache.get(a) : null;
       if (!ins) {
         ins = annotate(is32 ? d32(hw, mem.r16(a + 2), a, inIT, isa) : d16(hw, a, inIT, isa));
+        if (pool) share(ins, pool);
         if (cache) cache.set(a, ins);
       }
       ins.itc = inIT ? it >>> 4 : -1;
@@ -5183,6 +5228,7 @@
     Memory,
     MemFault,
     disasm,
+    sharePool,
     insText,
     REG,
     CC,

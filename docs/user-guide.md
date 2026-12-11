@@ -128,7 +128,9 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
   i ustawienia pomiaru. Gdy nazwa zmieniła się tylko w części wariantów, panel pokazuje, który wariant się nie
   skompiluje, i ma przycisk „Zmień … w wariancie B”. Wybranie nowej nazwy z listy też zachowuje ustawienia.
   Przed kompilacją CortexLab sprawdza, czy `testy.c`, harness i mierzona funkcja pasują do każdego wariantu,
-  i proponuje poprawkę, zanim buildy się nie udadzą. Okno logu buildu (`pełny log`) też ma przycisk poprawki
+  i proponuje poprawkę, zanim buildy się nie udadzą. Rozpoznaje też projekt zapisany przed zmianą nazwy w innej
+  sesji: `testy.c` woła funkcję, której nie ma w żadnym wariancie ani w bibliotece C, a mierzona funkcja ma tyle samo
+  parametrów. Okno zawsze ma też „Kompiluj mimo to”. Okno logu buildu (`pełny log`) też ma przycisk poprawki
   wywołań w `testy.c`.
 - **Rozmiar danych N**: długość buforów i wartość parametrów rozmiaru (`n`, `len`, `count`, `blockSize`…); parametry
   liczby współczynników (`taps`, `numTaps`, `h_len`…) dostają 32, a bufor wejściowy filtra `n + taps - 1`.
@@ -148,7 +150,10 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
 - **Wyjścia**: wynik funkcji i bufory, które funkcja może zmienić. „Obserwuj” decyduje, czy wyjście jest porównywane
   między buildami. **Tolerancja** jest osobna dla każdego wyjścia: dokładnie (domyślnie dla liczb całkowitych),
   względna (domyślnie dla float: 1e-5 największej wartości wyjścia, dla double 1e-12), bezwzględna albo w ULP.
-  Struktury są porównywane bajt po bajcie (bez wypełnienia między polami i bez wskaźników).
+  Struktury są porównywane bajt po bajcie (bez wypełnienia między polami i bez wskaźników). Enum ma w GCC dla
+  arm-none-eabi 1–2 bajty, a w clangu 4, więc bufory enumów są porównywane element po elemencie, a struktury z polem
+  enum pole po polu (enum i pole bitowe jako liczba 4- albo 8-bajtowa). Dzięki temu buildy GCC i clang dają te same
+  wyjścia.
 - **Zaawansowane** (zwinięte): **Powtórzenia** (to samo wywołanie na tych samych, przywracanych danych: pierwszy
   pomiar to zimny start, wynikiem jest najszybszy z kolejnych), **Ziarno danych** (ta sama liczba daje te same dane),
   **Mierz czas** zestawu 1 albo każdego zestawu (wtedy wynikiem jest mediana), **Ukryj wartości argumentów przed
@@ -407,7 +412,9 @@ Analiza gotowego programu: co zajmuje miejsce, gdzie idą cykle i co można popr
 pliki `.c`/`.h` albo cały folder projektu przyciskiem „Wskaż folder ze źródłami”. Źródła są dopasowywane do ścieżek
 zapisanych w informacjach debug po najdłuższej wspólnej końcówce ścieżki. Gdy helper działa, sam doczytuje źródła
 z dysku (ELF zbudowany na tym komputerze ma w sobie pełne ścieżki). Build z zakładki Porównanie otwiera przycisk
-**ELF** w tabeli: wtedy analiza ma źródła wariantu i profil z emulatora.
+**ELF** w tabeli: wtedy analiza ma źródła wariantu i profil z emulatora. Lista buildów z porównania obejmuje każdy
+build, który się skompilował, także bez pomiaru (0 cykli, przeciążenie przerwaniami). Duży plik (dziesiątki tysięcy
+funkcji) jest analizowany w tle z paskiem postępu; strona w tym czasie działa normalnie.
 
 **Kategorie funkcji.** Każda funkcja trafia do jednej kategorii: Twój kod, HAL/CMSIS/startup, RTOS i middleware,
 CMSIS-DSP, biblioteki C i kompilatora (newlib, libgcc) albo harness CortexLab. Kategorię wyznacza ścieżka pliku

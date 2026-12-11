@@ -331,7 +331,8 @@
         xs.map((x) => x.msg + (x.hint ? ' ' + x.hint : '')).join(' '),
         [
           ...(fx ? [{ id: 'fix', label: fx.xfix.label, pri: true }] : []),
-          ...(all ? [] : [{ id: 'go', label: 'Kompiluj mimo to', pri: !fx }]),
+          // zawsze: ocena „nie skompiluje się” bywa błędna (np. funkcja z biblioteki spoza znanych nazw)
+          { id: 'go', label: 'Kompiluj mimo to', pri: !fx },
         ],
       );
       if (ch === 'fix') {
@@ -479,8 +480,10 @@
   function irqOverloadText(b) {
     const ov = irqOverload(b);
     if (!ov) return '';
+    const cyk = (n) => U.plw(n, 'cykl', 'cykle', 'cykli');
+    const dur = Math.round(ov.dur);
     return ov.period
-      ? `${ov.handler} trwa ${U.fmt(ov.dur, 0)} cykli, a przerwanie przychodzi co ${U.fmt(ov.period)} cykli (${U.fmtUs(ov.period, ov.mhz)})`
+      ? `${ov.handler} trwa ${U.fmt(dur)} ${cyk(dur)}, a przerwanie przychodzi co ${U.fmt(ov.period)} ${cyk(ov.period)} (${U.fmtUs(ov.period, ov.mhz)})`
       : `${ov.handler} zajmuje cały czas procesora`;
   }
   CL.App.runToast = runToast;

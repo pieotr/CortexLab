@@ -62,7 +62,7 @@ test('demo irq: overloaded builds are an experiment result (warning), not a buil
     assert.equal(ov.handler, 'TIM2_IRQHandler');
     assert.equal(ov.period, 240, 'okres źródła w cyklach rdzenia M0');
     assert.ok(ov.dur > ov.period, `procedura ${ov.dur} cykli dłuższa niż okres`);
-    assert.match(A.irqOverloadText(b), /^TIM2_IRQHandler trwa \d+ cykli, a przerwanie przychodzi co 240 cykli \(/);
+    assert.match(A.irqOverloadText(b), /^TIM2_IRQHandler trwa \d+ cykl(i|e)?, a przerwanie przychodzi co 240 cykli \(/);
     assert.match(A.buildLabel(k), /^A · M0 /);
   }
   // build bez przeciążenia: brak opisu
@@ -141,4 +141,15 @@ test('scatter labels: no overlaps, inside the plot, not over other points; null 
   assert.ok(lab[0] && lab[1], 'oba punkty frontu mają etykiety');
   for (const r of lab) assert.ok(r.x >= 66 && r.y + r.h <= 149.8 - 7, 'nad punktem, w granicach wykresu');
   assert.ok(!hit(lab[0], lab[1]));
+});
+
+test('overload text: "cykl" agrees with the number (1 cykl, 2 cykle, 5 cykli, 22 cykle)', () => {
+  const A = CL.App;
+  const mk = (dur, period) => ({
+    run: { irq: { overload: true, clockMHz: 170, list: [{ name: 'H', busy: 1, durAvg: dur }] } },
+    irqOpts: { sources: [{ handler: 'H', period }] },
+  });
+  assert.match(A.irqOverloadText(mk(2, 1)), /^H trwa 2 cykle, a przerwanie przychodzi co 1 cykl \(/);
+  assert.match(A.irqOverloadText(mk(5.4, 22)), /^H trwa 5 cykli, a przerwanie przychodzi co 22 cykle \(/);
+  assert.match(A.irqOverloadText(mk(12, 112)), /^H trwa 12 cykli, a przerwanie przychodzi co 112 cykli \(/);
 });

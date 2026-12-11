@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import errno
 import hashlib
 import os
@@ -10,6 +11,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterable, Sequence
 
@@ -23,6 +25,31 @@ _POPEN_GROUP: dict = (
 )
 
 
+#: Running process groups. Compilers start in their own session (see ``_POPEN_GROUP``), so Ctrl+C in the terminal
+#: does not reach them: ``stop_all`` kills them when the helper quits.
+_LIVE: set[subprocess.Popen] = set()
+_LIVE_LOCK = threading.Lock()
+_STOPPING = threading.Event()
+#: Exit code of a program not started or killed because the helper is quitting (like a shell after SIGINT).
+STOPPED = 130
+
+
+def stop_all() -> None:
+    """Kill every running process tree and start no new one: the helper is quitting.
+
+    Builds run in the job pool, whose threads Python waits for on exit; without this a Ctrl+C would wait for
+    every queued compiler call to finish.
+    """
+    _STOPPING.set()
+    with _LIVE_LOCK:
+        live = list(_LIVE)
+    for proc in live:
+        _kill_tree(proc)
+
+
+atexit.register(stop_all)
+
+
 def run(cmd: Sequence[str], cwd=None, timeout: float = 600, env=None) -> tuple[int, str, float]:
     """Run ``cmd`` and return ``(exit code, stdout + stderr, seconds)``.
 
@@ -31,6 +58,8 @@ def run(cmd: Sequence[str], cwd=None, timeout: float = 600, env=None) -> tuple[i
     subprocess exceptions. On a timeout the whole process tree is killed, not only the compiler driver.
     """
     args = [str(c) for c in cmd]
+    if _STOPPING.is_set():
+        return STOPPED, f"Przerwano: CortexLab kończy pracę (nie uruchomiono {args[0] if args else '?'})", 0.0
     t0 = time.time()
     try:
         proc = subprocess.Popen(
@@ -48,6 +77,19 @@ def run(cmd: Sequence[str], cwd=None, timeout: float = 600, env=None) -> tuple[i
     except OSError as exc:
         code, message = _start_error(args, cwd, exc)
         return code, message, 0.0
+    with _LIVE_LOCK:
+        _LIVE.add(proc)
+    try:
+        if _STOPPING.is_set():  # stop_all ran between the check above and the start
+            _kill_tree(proc)
+        return _wait(proc, args, timeout, t0)
+    finally:
+        with _LIVE_LOCK:
+            _LIVE.discard(proc)
+
+
+def _wait(proc: subprocess.Popen, args: list[str], timeout: float, t0: float) -> tuple[int, str, float]:
+    """Output and exit code of a started ``proc``; the tree is killed on a timeout or an exception."""
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -60,6 +102,8 @@ def run(cmd: Sequence[str], cwd=None, timeout: float = 600, env=None) -> tuple[i
     except BaseException:
         _kill_tree(proc)
         raise
+    if _STOPPING.is_set() and proc.returncode != 0:
+        return STOPPED, "Przerwano: CortexLab kończy pracę\n" + (out or "") + (err or ""), time.time() - t0
     return proc.returncode, (out or "") + (err or ""), time.time() - t0
 
 

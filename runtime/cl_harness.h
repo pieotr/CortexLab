@@ -82,6 +82,8 @@ extern volatile uint32_t cl__bench_t0[16];
 #define CL_T_I8  5
 #define CL_T_U16 6
 #define CL_T_U8  7
+#define CL_T_I64 8
+#define CL_T_U64 9
 #define CL_OUTPUT(name, ptr, count, type) CL__SIM4(0x50, (name), (ptr), (count), (type))
 #define CL_OUTPUT_F32(name, p, n) CL_OUTPUT(name, p, n, 0)
 #define CL_OUTPUT_I32(name, p, n) CL_OUTPUT(name, p, n, 1)

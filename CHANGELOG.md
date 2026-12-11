@@ -97,6 +97,9 @@ liczy.
   w edytorze, i nie mówi „gotowe”, gdy build się nie uda. Nowe błędy: ta sama funkcja zdefiniowana w dwóch plikach
   jednego wariantu („multiple definition”), funkcja `inline` bez `static` (w C nie ma wtedy zwykłej definicji),
   funkcja referencyjna o innych parametrach niż mierzona (kompilowała się bez ostrzeżeń i psuła porównanie).
+  Wykrywa też projekt zepsuty przed tą poprawką i otwarty ponownie: `testy.c` woła funkcję, której nie ma w żadnym
+  wariancie ani w bibliotece, a mierzona funkcja przyjmuje tyle samo argumentów i `testy.c` jej nie używa, więc
+  poprawka zmienia nazwę w `testy.c`. Przycisk „Kompiluj mimo to” jest zawsze, bo ocena może być błędna.
 - **Lista funkcji** nie proponuje funkcji, których nie da się zmierzyć: z gałęzi `#if 0` (albo z warunkiem, który
   się nie spełnia) i z nagłówka, którego nie dołącza dokładnie jeden plik `.c`. Tak samo wybiera funkcję import.
 - **Ustawienia parametrów.** Bufor wyjściowy, któremu w kodzie dopisano `const`, staje się wejściem z danymi
@@ -121,11 +124,14 @@ liczy.
     widzi `cl_main.c` (makro, stała), a nie polem struktury;
   - definicje K&R, funkcje zwracające wskaźnik na funkcję i `#ifdef` w liście parametrów nie wklejają już ciał funkcji
     do `cl_user.h`;
-  - `testy.c` dołącza `<math.h>` i `<string.h>` tylko dla testów, które ich używają (globalne `y1`, `index`, własne
-    `log2` się kompilują); własne `typedef` dla `uint32_t` i `q31_t` działają;
+  - `testy.c` dołącza `<math.h>` i `<string.h>` tylko dla testów, które ich używają; funkcje i zmienne o nazwach
+    z biblioteki C (`y1`, `j0`, `index`, `log2`, `gamma`, `round`…) nie gryzą się z jej nagłówkami w plikach
+    generowanych, także gdy dołącza je nagłówek z projektu (bez ostrzeżeń GCC w `cl_user.h`);
+  - własne `typedef` dla `uint32_t` i `q31_t` działają, także w nagłówku dołączanym przez kod albo tylko przez
+    `testy.c`;
   - struktury z polem `const` i z tablicą elastyczną się kompilują (wypełnianie i zwracany wynik);
-  - funkcje z plików C++ linkują się z harnessem (`extern "C"`), a własny `main()` w kodzie nie daje
-    „multiple definition”;
+  - funkcje z plików C++ linkują się z harnessem (`extern "C"`), także gdy nagłówek deklaruje je bez `extern "C"`,
+    a własny `main()` w kodzie nie daje „multiple definition”;
   - tabela testów jest w `testy.c`: test wyłączony przez `#if` jest pomijany, a ręczny harness widzi nowe testy;
   - wypełnienie „impuls” dla typów bez znaku daje zera, a nie środek zakresu.
 - **Wyniki i analiza:**
@@ -138,14 +144,20 @@ liczy.
   - Porównanie: przy różnych rdzeniach ranking, „vs baza”, wykresy i nagłówek liczą czas, a nie cykle; -flto
     i soft-float są zestawiane tylko w parach z tym samym rdzeniem, poziomem optymalizacji i flagami; tak samo panel
     „Ostatni wynik” w zakładce Kod;
-  - procent przestojów jest taki sam w Porównaniu i Analizie, a przerwania nie są liczone dwa razy;
+  - procent przestojów jest taki sam w Porównaniu, Analizie i Potoku (tam był „Przestoje + skoki” bez wejścia
+    do przerwań i braku pary dual-issue), a przerwania nie są liczone dwa razy;
   - rady o soft-float, FPU, pobieraniu instrukcji i przerwaniach podają liczby z modelu wybranego rdzenia
     i uwzględniają konfigurację soft-float; eksperyment G4 (ART, CCM) jest tylko dla M4/M33;
   - brak fałszywych zwycięzców przy remisie, „×1,0”, zysku −0 % rozmiaru i „∞” przy 0 cyklach; jeden build ma osobny
     opis wyjść;
-  - porównanie wyjść: −0 i +0 są rozróżniane, Inf nie jest bliskie FLT_MAX, oczekiwana wartość jest dopasowana do typu,
-    a bufory enumów są czytane z właściwym rozmiarem elementu;
-  - poprawna odmiana liczebników (1 build, 2 buildy, 5 buildów; cykl, cykle, cykli).
+  - porównanie wyjść: −0 i +0 są rozróżniane, Inf nie jest bliskie FLT_MAX, oczekiwana wartość jest dopasowana do typu;
+  - wyjścia typu enum i struktury z polem enum są porównywalne między GCC i clangiem: GCC dla arm-none-eabi skraca
+    enum do 1–2 bajtów, clang ma 4, więc bufory enumów idą element po elemencie w typie wybranym przez kompilator,
+    a takie struktury pole po polu (wcześniej wynik „różne” albo zły rozmiar); enum 64-bitowy też działa;
+  - poprawna odmiana liczebników (1 build, 2 buildy, 5 buildów; cykl, cykle, cykli), także w opisie przeciążenia
+    przerwaniami i w poradach;
+  - podpowiedź „restrict” dopisuje słowo w miejscu: `#ifdef` i komentarze w liście parametrów zostają (wcześniej
+    znikały), tablica dostaje `x[restrict]`, plik C++ `__restrict`, a definicja K&R nie jest przepisywana.
 - **Pliki ELF:**
   - uszkodzona sekcja `.ARM.attributes` albo `.debug_line` nie zawiesza już karty;
   - linie kodu usuniętego przez `--gc-sections` nie nakładają się na prawdziwe funkcje, gdy flash zaczyna się od 0;
@@ -156,7 +168,10 @@ liczy.
   - funkcje z rozmiarem 0 (np. z asemblera) i funkcje `$Sub$$…`/`$Ven$…` nie znikają już z analizy;
   - skompresowane sekcje debug (zlib, `.zdebug`) są rozpakowywane; przy zstd jest podpowiedź
     `objcopy --decompress-debug-sections` zamiast „dodaj -g”;
-  - duże pliki ELF analizują się ponad 2× szybciej;
+  - duże pliki ELF analizują się ponad 2× szybciej i zajmują ponad 2× mniej pamięci (ELF 20 MB: ok. 1,1 GB → 0,5 GB);
+    analiza idzie w tle z paskiem postępu, więc strona się nie zawiesza;
+  - lista „Build z porównania” w zakładce ELF obejmuje też buildy z 0 cykli, bez okna pomiaru i z przeciążeniem
+    przerwaniami;
   - `.data` z funkcjami w RAM nie jest liczone jako kod, a zapisywalna tablica wektorów we flashu jako RAM;
   - kod z pico-sdk, PlatformIO i rdzenia Arduino trafia do SDK, a aplikacja w drzewie Zephyra nie jest liczona jako
     middleware; Armv7-A/R nie jest opisywany jako Armv7-M; ELF z `-gsplit-dwarf` jest rozpoznawany.
@@ -172,7 +187,8 @@ liczy.
   - dodatkowe flagi na Windows zachowują ukośniki wsteczne w ścieżkach (`-I C:\Users\…\inc`);
   - przerwane pobieranie GCC jest wykrywane, nieudane rozpakowanie nie zostawia niepełnego kompilatora, a opis
     problemu z GCC zawiera komunikat kompilatora;
-  - przekroczenie czasu kompilacji zatrzymuje też procesy potomne (cc1, lto1);
+  - przekroczenie czasu kompilacji zatrzymuje też procesy potomne (cc1, lto1); Ctrl+C albo SIGTERM kończy helpera
+    od razu i zatrzymuje kompilacje w toku (wcześniej helper czekał na wszystkie zakolejkowane);
   - pliki robocze są w prywatnym folderze użytkownika (`…/cortexlab-<uid>`, prawa 0700), stare zadania są usuwane,
     dwa jednoczesne autotesty kompilatora nie kasują sobie plików, a pamięć podręczna CMSIS-DSP uwzględnia wersję
     źródeł;
@@ -196,6 +212,8 @@ liczy.
 - Wyjątki przy 170 MHz z ART: 133 ze 178 pozycji (było 139): I-cache ART wymienia linie inaczej niż LRU modelu.
 - MVE (Helium): wektorowe instrukcje FP nie ustawiają skumulowanych flag FPSCR; FP16 (FZ16, VCVT stałoprzecinkowe
   do f16) według pseudokodu Arm, niesprawdzone na sprzęcie.
+- Unia z polem enum jest porównywana bajt po bajcie. GCC dla arm-none-eabi i clang dają jej różny rozmiar
+  i zawartość (zapis enuma zmienia 1 albo 4 bajty), więc wynik między nimi może się różnić; to cecha kompilatorów.
 
 ### Zmienione
 

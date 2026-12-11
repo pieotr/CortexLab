@@ -779,8 +779,11 @@
     )}</div>`;
   }
   function tolCtl(ai, o, st) {
+    const arg = ai === 'ret' ? null : S.bench.calls[0].args[ai];
+    if (o.bytes && arg && arg._enum && !arg._rec)
+      return '<span class="muted cfg-tol" data-tip="Wartości enuma porównujemy dokładnie, element po elemencie. Każdy kompilator wysyła je w swoim rozmiarze: GCC dla arm-none-eabi skraca enum do 1 albo 2 bajtów, clang używa 4.">dokładnie</span>';
     if (o.bytes)
-      return '<span class="muted cfg-tol" data-tip="Struktury porównujemy bajt po bajcie, bez wypełnienia między polami i bez wskaźników.">bajt po bajcie</span>';
+      return '<span class="muted cfg-tol" data-tip="Struktury i typy, których rozmiar zna tylko kompilator, porównujemy bajt po bajcie, bez wypełnienia między polami i bez wskaźników.">bajt po bajcie</span>';
     const kinds = H.TOL_KINDS.filter(([k]) => k !== 'ulp' || isF(o.type));
     const t = o.tol;
     const raw =
@@ -2132,8 +2135,9 @@
       let html = `<h3 class="kh">Pomiar: ${esc(b.name)}${same ? ` <small class="muted" data-tip="${esc(`Liczby ${subName} różnią się od pomiaru o ${U.fmt(Math.abs(b.cycles - sub.cycles))} cykli i ${U.fmt(Math.abs(b.ins - sub.ins))} instrukcji, więc pokazujemy jeden rząd.`)}">= ${esc(subName)} (${U.pct(sub.cycles, b.cycles)} pomiaru)</small>` : ''}</h3><div class="kpis">
       <div class="kpi"><span>Cykle</span><b>${U.fmt(b.cycles)}</b><small>${U.fmtUs(b.cycles, m.mhz)} @ ${m.mhz} MHz · ${esc(m.core.short)}</small></div>
       <div class="kpi"><span>Instrukcje</span><b>${U.fmt(b.ins)}</b><small>CPI ${U.fmt(b.cycles / Math.max(1, b.ins), 2)} · IPC ${U.fmt(b.ins / Math.max(1, b.cycles), 2)}</small></div>
-      <div class="kpi"><span>Przestoje + skoki</span><b>${U.pct(b.stall + b.branch, b.cycles)}</b><small>${
+      <div class="kpi" data-tip="Suma przestojów według przyczyny, razem z karami za skoki i wejściem/wyjściem z przerwań. Tak samo liczy Analiza."><span>Przestoje</span><b>${U.pct(stallOf(b), b.cycles)}</b><small>${
         reasons
+          .filter(([, v]) => v > 0)
           .slice(0, 2)
           .map(([k, v]) => esc(P.REASON_PL[k] || k) + ' ' + U.fmt(v))
           .join(' · ') || 'brak'
@@ -2147,8 +2151,9 @@
         html += `<h3 class="kh">${tg.kind === 'fn' ? `Wybrane wywołanie: ${esc(tg.name)} (${ps.nth}.)` : `Kod wstawiony: ${esc(tg.name)}`}${part ? ' — tylko wczytany fragment śladu' : ''}</h3><div class="kpis sm">
         <div class="kpi"><span>Cykle${tg.kind === 'fn' ? ' wywołania' : ''}</span><b>${fmtC(t.cycles)}</b><small>${U.pct(t.cycles, b.cycles)} pomiaru${tg.kind === 'fn' ? ', z wywoływanymi funkcjami' : ', tylko instrukcje tego kodu'}</small></div>
         <div class="kpi"><span>Instrukcje</span><b>${U.fmt(t.ins)}</b><small>CPI ${U.fmt(t.cycles / Math.max(1, t.ins), 2)}</small></div>
-        <div class="kpi"><span>Przestoje + skoki</span><b>${U.pct(t.stall + t.branch, t.cycles)}</b><small>${
+        <div class="kpi" data-tip="Suma przestojów według przyczyny, razem z karami za skoki i wejściem/wyjściem z przerwań. Tak samo liczy Analiza."><span>Przestoje</span><b>${U.pct(stallOf(t), t.cycles)}</b><small>${
           rs
+            .filter(([, v]) => v > 0)
             .slice(0, 2)
             .map(([k, v]) => esc(P.REASON_PL[k] || k) + ' ' + fmtC(v))
             .join(' · ') || 'brak'

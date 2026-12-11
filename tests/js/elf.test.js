@@ -94,6 +94,31 @@ test('DWARF 5 line program: the file register starts at 1, not at file 0 (DWARF 
   assert.equal(ELF.lineFor(elf, 0x08000102), null, 'end of sequence');
 });
 
+test('line table rows are kept in typed columns; a plain array of rows (older callers) reads the same', () => {
+  const elf = ELF.parseELF(makeELF({ '.debug_line': dwarf5Lines() }));
+  const L = elf.lines;
+  assert.ok(L instanceof ELF.LineRows);
+  assert.ok(L.addr instanceof Uint32Array && L.file instanceof Int32Array);
+  assert.equal(L.length, 2);
+  assert.deepEqual(L.row(0).slice(0, 3), [0x08000100, L.file[0], 4]);
+  assert.equal(L.file[1], -2, 'end of sequence');
+  // the same rows as arrays [addr, file, line, unit]
+  const rows = [
+    [0x100, 0, 7, 0],
+    [0x110, 1, 9, 0],
+    [0x120, -2, 0, 0],
+    [0x200, 1, 2 ** 40, 0],
+  ];
+  const fake = { lines: rows, lineFiles: ['a.c', 'b.c'] };
+  assert.deepEqual(ELF.lineFor(fake, 0x112), { file: 'b.c', line: 9, unit: 0 });
+  assert.equal(ELF.lineFor(fake, 0x120), null);
+  assert.equal(ELF.lineFor(fake, 0xff), null);
+  // a value that does not fit the usual column type keeps its exact value
+  assert.equal(ELF.lineFor(fake, 0x200).line, 2 ** 40);
+  assert.equal(ELF.lineRows(fake), ELF.lineRows(fake), 'packed once');
+  assert.equal(ELF.lineRows({ lines: null }), null);
+});
+
 /** .ARM.attributes with one file-scope subsection of the "aeabi" vendor. */
 function attrSection(tags) {
   const sub = [1, ...u32(5 + tags.length), ...tags];

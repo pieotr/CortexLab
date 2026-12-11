@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -122,6 +123,66 @@ class Run(unittest.TestCase):
             procs._kill_tree(proc)
         self.assertEqual(run.call_args[0][0], ["taskkill", "/T", "/F", "/PID", "4321"])
         proc.kill.assert_called_once()
+
+
+class StopAll(unittest.TestCase):
+    """Ctrl+C: compilers run in their own session, so the helper kills them itself and starts no new ones."""
+
+    def tearDown(self):
+        procs._STOPPING.clear()
+
+    @unittest.skipIf(sys.platform == "win32", "uses a shell script")
+    def test_kills_running_trees_and_refuses_new_ones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            script = Path(tmp) / "driver.sh"
+            script.write_text(f'#!/bin/sh\nsleep 30 &\necho $! > "{pid_file}"\nwait\n')
+            script.chmod(0o755)
+            got = []
+            worker = threading.Thread(target=lambda: got.append(procs.run([str(script)], timeout=60)))
+            t0 = time.time()
+            worker.start()
+            while not pid_file.exists() and time.time() - t0 < 10:
+                time.sleep(0.02)
+            time.sleep(0.1)
+            procs.stop_all()
+            worker.join(10)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(got[0][0], procs.STOPPED)
+            self.assertLess(time.time() - t0, 10)
+            child = int(pid_file.read_text())
+        deadline = time.time() + 5
+        while time.time() < deadline and _alive(child):
+            time.sleep(0.05)
+        self.assertFalse(_alive(child), "the compiler's child is still running")
+        self.assertEqual(procs._LIVE, set())
+        code, out, secs = procs.run([sys.executable, "-c", "print(1)"])
+        self.assertEqual((code, secs), (procs.STOPPED, 0.0))
+        self.assertIn("nie uruchomiono", out)
+
+    def test_cli_stops_builds_on_ctrl_c_and_sigterm(self):
+        from cortexlab import cli
+
+        for exc in (KeyboardInterrupt, cli._terminate):
+            srv = mock.Mock(server_address=("127.0.0.1", 1))
+            if exc is KeyboardInterrupt:
+                srv.serve_forever.side_effect = KeyboardInterrupt
+            else:
+                srv.serve_forever.side_effect = lambda f=exc: f(15, None)
+            with (
+                mock.patch.object(cli, "bind", return_value=srv),
+                mock.patch.object(cli, "detect", return_value=[{"kind": "gcc", "banner": "gcc", "source": "x"}]),
+                mock.patch.object(cli, "prune"),
+                mock.patch.object(cli, "signal") as sig,
+                mock.patch.object(cli, "POOL") as pool,
+                mock.patch.object(cli.procs, "stop_all") as stop,
+                mock.patch("builtins.print"),
+            ):
+                self.assertEqual(cli.main(["--no-browser", "--port", "1"]), 0)
+            stop.assert_called_once()
+            pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+            srv.server_close.assert_called_once()
+            sig.signal.assert_called_once()
 
 
 def _alive(pid: int) -> bool:
