@@ -140,6 +140,12 @@ def find_compiler(toolchain: str = "gcc") -> dict | None:
     return {"kind": "clang", "cc": cc} if cc else None
 
 
+def nostart(kind: str) -> list[str]:
+    """-nostartfiles for gcc only. In clang -nostdlib already drops the start files, and clang 18 with
+    --target=arm-none-eabi reports -nostartfiles as an unused argument (newer versions accept it silently)."""
+    return ["-nostartfiles"] if kind == "gcc" else []
+
+
 def flags(core: str, kind: str) -> tuple[list[str], list[str]]:
     """(compile flags, link flags) for one core class."""
     c = CORES[core]
@@ -154,7 +160,7 @@ def flags(core: str, kind: str) -> tuple[list[str], list[str]]:
         cflags.append("-DCB_M7=1")
     if kind == "gcc":
         cflags.append("-fno-tree-loop-distribute-patterns")  # no memset/memcpy calls: there is no libc
-    ldflags = cpu + ["-nostdlib", "-nostartfiles", "-T", str(HERE / "link.ld"), "-Wl,--gc-sections"]
+    ldflags = cpu + ["-nostdlib", *nostart(kind), "-T", str(HERE / "link.ld"), "-Wl,--gc-sections"]
     ldflags += [f"-Wl,--defsym=__cl_flash={c['flash'] * 1024}", f"-Wl,--defsym=__cl_ram={c['ram'] * 1024}"]
     ldflags += [f"-Wl,--defsym=__cl_stack={c['stack']}"]
     if kind == "clang":
@@ -295,7 +301,7 @@ def build_board(board: str, comp: dict, base: Path = DEFAULT_OUT) -> dict:
             return {"ok": False, "elf": None, "log": "\n".join(log), "cmd": cmd}
         objs.append(str(objdir / obj))
     elf = out / f"{b['stem']}.elf"
-    link = [comp["cc"], *cpu, "-nostdlib", "-nostartfiles", "-T", str(HERE / b["ld"]), "-Wl,--gc-sections"]
+    link = [comp["cc"], *cpu, "-nostdlib", *nostart(kind), "-T", str(HERE / b["ld"]), "-Wl,--gc-sections"]
     link += [f"-Wl,-Map={out / (b['stem'] + '.map')}", *objs, "-o", str(elf)]
     link += ["-lgcc"] if kind == "gcc" else ["-fuse-ld=lld"]
     cmds.append(link)
