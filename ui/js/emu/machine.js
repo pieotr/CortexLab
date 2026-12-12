@@ -1090,5 +1090,110 @@
     return res;
   }
 
-  CL.Machine = { run, buildMemory, loadSegments, vectorBase, BK, OUT_TYPES, TraceBuf, TF };
+  /**
+   * Szybki przebieg funkcjonalny (bez modelu czasu, przerwań i profilu) dla harnessu dokładności: program woła
+   * mierzoną funkcję w pętli, a przed każdą iteracją CL_ACC_NEXT() (BKPT 0x70) pyta o dane, po niej CL_ACC_DONE()
+   * (BKPT 0x71) oddaje wyniki. opts: { core: parametry rdzenia (CL.Timing.CORES[…]), next(mem) → true/false (false:
+   * koniec), done(mem), perIter: limit instrukcji jednej iteracji (domyślnie 50 mln), maxIns: limit całości }.
+   * Zwraca { ok, halted, ins, iters }. Wynik halted.kind 'exit' to zwykły koniec (next zwróciło false).
+   */
+  function loop(elf, opts) {
+    // rdzeń: obiekt modelu albo jego identyfikator (wątek roboczy dostaje tylko 'm4', 'm7'…)
+    const p = (typeof opts.core === 'string' ? TM.CORES[opts.core] : opts.core) || TM.CORES.m4;
+    const { mem, sp0 } = buildMemory(elf);
+    loadSegments(elf, mem, false);
+    const cpu = new T.CPU(mem);
+    if (!p.mve) cpu.noMve();
+    cpu.isa = T.isaOf(p);
+    cpu.resetCcr();
+    mem.sysRead = (a) => {
+      switch (a) {
+        case 0xe0001004:
+          return cpu.icount >>> 0; // DWT->CYCCNT: bez modelu czasu liczba instrukcji
+        case 0xe000ed14:
+          return cpu.ccr;
+        case 0xe000ef3c:
+          return cpu.isa.fp ? cpu.fpdscr : 0;
+        case 0xe000ed00:
+          return CPUID[p.id] || 0x410fc241;
+        default:
+          return 0;
+      }
+    };
+    mem.sysWrite = (a, v) => {
+      if (a === 0xe000ed14) cpu.writeCcr(v);
+      else if (a === 0xe000ef3c && cpu.isa.fp) cpu.writeFpdscr(v);
+    };
+    const perIter = opts.perIter || 50e6;
+    let iters = 0,
+      iterStart = 0,
+      inIter = false;
+    cpu.onBkpt = (imm, c) => {
+      switch (imm) {
+        case BK.EXIT:
+          c.halted = { kind: 'exit', code: c.r[0] | 0 };
+          break;
+        case BK.FAULT:
+          c.halted = { kind: 'fault', msg: 'HardFault (kod ' + (c.r[0] | 0) + ')', pc: c.pc };
+          break;
+        case 0x70: {
+          const go = !!opts.next(mem);
+          c.r[0] = go ? 1 : 0;
+          inIter = go;
+          iterStart = c.icount;
+          break;
+        }
+        case 0x71:
+          opts.done(mem);
+          inIter = false;
+          iters++;
+          break;
+        case BK.WRITE:
+          c.r[0] = c.r[2]; // printf w funkcji: tekst pominięty
+          break;
+        case BK.OPEN:
+          c.r[0] = 0xffffffff;
+          break;
+        case BK.CLOSE:
+          c.r[0] = 0;
+          break;
+        case BK.BENCH_BEGIN:
+        case BK.BENCH_END:
+        case BK.EXT_WRITE:
+        case BK.CHECK:
+        case BK.TEST_BEGIN:
+        case BK.TEST_END:
+        case BK.OUTPUT:
+        case BK.LOG:
+          break;
+        default:
+          c.halted = { kind: 'bkpt', imm, pc: c.pc, msg: 'BKPT #' + imm };
+      }
+    };
+    const vt = vectorBase(elf);
+    cpu.r[13] = sp0;
+    cpu.pc = (mem.r32(vt + 4) & ~1) >>> 0;
+    cpu.r[14] = T.MAGIC_RET | 1;
+    if (!cpu.pc) throw new Error('Brak wektora resetu w ELF');
+    const maxIns = opts.maxIns || Infinity;
+    const slice = Math.min(perIter, 1e6);
+    let halted = null;
+    while (!halted) {
+      halted = cpu.run(slice);
+      if (halted.kind === 'limit') {
+        halted = null;
+        cpu.halted = null;
+        if (inIter && cpu.icount - iterStart > perIter)
+          halted = {
+            kind: 'limit',
+            msg: `Funkcja nie wróciła po ${Math.round(perIter / 1e6)} mln instrukcji w iteracji ${iters + 1} (pętla bez końca?).`,
+          };
+        else if (cpu.icount > maxIns)
+          halted = { kind: 'limit', msg: `Przekroczono limit ${Math.round(maxIns / 1e6)} mln instrukcji.` };
+      }
+    }
+    return { ok: halted.kind === 'exit' || halted.kind === 'return', halted, ins: cpu.icount, iters };
+  }
+
+  CL.Machine = { run, loop, buildMemory, loadSegments, vectorBase, BK, OUT_TYPES, TraceBuf, TF };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

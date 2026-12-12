@@ -167,6 +167,8 @@
 
   // ------------------------------------------------------------------ dane
   const time = (m) => (m.cyc != null && m.mhz ? m.cyc / m.mhz : null); // µs
+  /** Krotność do pokazania: 1,37 / 13,8 / 1382 (bez setnych przy dużych liczbach). */
+  const fmtX = (r) => U.fmt(r, r >= 100 ? 0 : r >= 10 ? 1 : 2);
   /** Udane buildy z wynikiem benchmarku: lista M(key). */
   function builds() {
     const h = H();
@@ -829,6 +831,9 @@
     if (fail.length) {
       const nc = fail.filter((b) => !b.ok).length,
         ne = fail.length - nc;
+      // pierwszy komunikat kompilatora wprost we wniosku (pełne logi: panel błędów w zakładce Kod)
+      const fc = fail.find((b) => !b.ok);
+      const line = fc && h && h.errExcerpt ? h.errExcerpt(fc, 1) : '';
       out.push({
         id: 'fail',
         level: 2,
@@ -843,11 +848,11 @@
               )
             : pl(fail.length, 'build się nie udał', 'buildy się nie udały', 'buildów się nie udało'),
         text: !ne
-          ? 'Błąd kompilacji albo linkowania. Komunikaty kompilatora są w zakładce Porównanie (przycisk „log”).'
+          ? `Błąd kompilacji albo linkowania${line ? ` (${U.esc(lab(fc.key))}): <code>${U.esc(line)}</code>` : ''}. Wszystkie komunikaty są w zakładce Kod, na górze prawej kolumny.`
           : !nc
             ? `Kod się skompilował, ale program zakończył się błędem w emulatorze${fail[0].error ? ` (np. ${U.esc(lab(fail[0].key))}: ${U.esc(fail[0].error)})` : ''}. Szczegóły w zakładce Porównanie.`
             : `Błąd kompilacji: ${nc}, błąd w emulatorze: ${ne}. Szczegóły i logi w zakładce Porównanie.`,
-        tab: 'porownanie',
+        tab: !ne ? 'kod' : 'porownanie',
       });
     }
     // przerwania: przeciążenie to wynik eksperymentu (ostrzeżenie), a takie buildy nie mają pomiaru benchmarku
@@ -925,6 +930,9 @@
       const f = rk.fastest,
         s = rk.slowest;
       const x = time(s) / time(f);
+      // odniesienie: build bazowy (jak w Porównaniu); najwolniejszy (-O0, M0, soft-float) dawałby setki razy
+      const b = list.find((m) => m.key === S().base) || list[0];
+      const xb = time(b) / time(f);
       const at = `${pl(f.cyc, 'cykl', 'cykle', 'cykli')} = ${U.fmtUs(f.cyc, f.mhz)} przy ${f.mhz} MHz`;
       const sm =
         rk.smallest && rk.smallest !== f
@@ -937,7 +945,10 @@
               id: 'best',
               level: -1,
               title: `Najszybszy: ${f.label}`,
-              text: `${at}, ${U.fmt(x, 1)}× szybciej niż najwolniejszy (${U.esc(s.label)}).${sm}`,
+              text:
+                f.key === b.key
+                  ? `${at}; to build bazowy. Najwolniejszy (${U.esc(s.label)}) potrzebuje ${fmtX(x)}× więcej czasu.${sm}`
+                  : `${at}, ${xb > 1.005 ? `${fmtX(xb)}× szybciej niż bazowy ${U.esc(b.label)}` : `tyle samo co bazowy ${U.esc(b.label)}`}. Najwolniejszy: ${U.esc(s.label)}, ${fmtX(x)}× dłużej.${sm}`,
               tab: 'porownanie',
               key: f.key,
             }
@@ -961,26 +972,26 @@
         out.push({
           id: 'var-' + v.b,
           level: -1,
-          title: `Wariant ${v.b} ${faster ? 'szybszy' : 'wolniejszy'} od ${v.a}: średnio ×${U.fmt(g, 2)}`,
-          text: `Ta sama konfiguracja, inny kod: ${v.wins} z ${v.ratios.length} par na korzyść ${v.b}, od ×${U.fmt(v.min, 2)} do ×${U.fmt(v.max, 2)} (średnia geometryczna czasu).`,
+          title: `Wariant ${v.b} ${faster ? 'szybszy' : 'wolniejszy'} od ${v.a}: średnio ${fmtX(g)}×`,
+          text: `Ta sama konfiguracja, inny kod: ${v.wins} z ${v.ratios.length} par na korzyść ${v.b}, od ${fmtX(v.min)}× do ${fmtX(v.max)}× (średnia geometryczna czasu).`,
           tab: 'porownanie',
         });
       }
       const cf = [];
       if (pr.lto && Math.abs(pr.lto.geo - 1) >= 0.01)
         cf.push(
-          `<code>-flto</code> ${pr.lto.geo > 1 ? 'przyspiesza' : 'spowalnia'} średnio ×${U.fmt(pr.lto.geo > 1 ? pr.lto.geo : 1 / pr.lto.geo, 2)} (${pl(pr.lto.n, 'para', 'pary', 'par')})`,
+          `<code>-flto</code> ${pr.lto.geo > 1 ? 'przyspiesza' : 'spowalnia'} średnio ${fmtX(pr.lto.geo > 1 ? pr.lto.geo : 1 / pr.lto.geo)}× (${pl(pr.lto.n, 'para', 'pary', 'par')})`,
         );
       if (pr.os && Math.abs(pr.os.geo - 1) >= 0.01)
         cf.push(
-          `<code>-O2</code> zamiast <code>-Os</code>: ${pr.os.geo > 1 ? '×' + U.fmt(pr.os.geo, 2) + ' szybciej' : '×' + U.fmt(1 / pr.os.geo, 2) + ' wolniej'}`,
+          `<code>-O2</code> zamiast <code>-Os</code>: ${pr.os.geo > 1 ? fmtX(pr.os.geo) + '× szybciej' : fmtX(1 / pr.os.geo) + '× wolniej'}`,
         );
       if (pr.soft) {
         const g = pr.soft.geo;
         cf.push(
           Math.abs(g - 1) < 0.01
             ? `FPU zamiast soft-float: bez różnicy (${pl(pr.soft.n, 'para', 'pary', 'par')}; mierzony kod nie liczy na liczbach zmiennoprzecinkowych)`
-            : `FPU zamiast soft-float: ${g > 1 ? '×' + U.fmt(g, g >= 10 ? 1 : 2) + ' szybciej' : '×' + U.fmt(1 / g, 2) + ' wolniej'}`,
+            : `FPU zamiast soft-float: ${g > 1 ? fmtX(g) + '× szybciej' : fmtX(1 / g) + '× wolniej'}`,
         );
       }
       if (cf.length)
@@ -1004,7 +1015,7 @@
           level: 0,
           title:
             dx > 1.005
-              ? `Najmniejszy build jest ×${U.fmt(dx, 2)} wolniejszy od najszybszego`
+              ? `Najmniejszy build jest ${fmtX(dx)}× wolniejszy od najszybszego`
               : 'Najmniejszy build jest prawie tak szybki jak najszybszy',
           text: `${U.esc(rk.smallest.label)}: ${sa} flash zamiast ${sb} (−${U.fmt(100 * gain, gain < 0.1 ? 1 : 0)} %). Kompromis wskazują buildy z frontu Pareto w rankingu.`,
           tab: 'porownanie',
@@ -1131,6 +1142,7 @@
   }
 
   CL.Insights = {
+    fmtX,
     builds,
     failed,
     benchNames,

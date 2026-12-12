@@ -5,7 +5,7 @@ kompilatorem (`arm-none-eabi-gcc` albo clang) w wielu konfiguracjach i dla wielu
 w emulatorze z modelem potoku i zestawia w jednym miejscu czas wykonania, rozmiar, przestoje potoku, koszt
 przerwań i wyniki testów jednostkowych. Zakładki Przegląd i Analiza zamieniają te liczby we wnioski: co jest
 wąskim gardłem, ile kosztuje wyrównanie kodu, jak czas zależy od zegara i flasha. Do tego zawiera lekcje, opis
-instrukcji ARM, integrację z CMSIS-DSP i autooptymalizator.
+instrukcji ARM, integrację z CMSIS-DSP i optymalizator.
 
 > *English summary:* CortexLab is a local web app for Cortex-M performance work. It builds C code with
 > arm-none-eabi-gcc or clang for many option sets and cores (M0, M0+, M3, M4F, M33, M7, M55 with Helium), runs every
@@ -34,10 +34,14 @@ instrukcji ARM, integrację z CMSIS-DSP i autooptymalizator.
   całkowite muszą się zgadzać bit w bit, float może różnić się o zaokrąglenia (VFMA, kolejność dodawania, soft-float).
   Podgląd wartości z wykresem różnic, tekst z `printf` i pliki z `fopen` też są porównywane.
 - **Testy jednostkowe** (`TEST`, `EXPECT_*`) uruchamiane dla każdego buildu.
+- **Rozrzut błędów względem dokładnego wzorca**: implementacje (np. q15, float, CMSIS-DSP) liczą w emulatorze na
+  losowych danych z wybranego zakresu, wzorzec w C liczy to samo w binary128 na komputerze. Dla każdego wyjścia:
+  średnia, σ, RMS, największy błąd, SNR, histogram i najgorszy przypadek z danymi wejściowymi. Iteracje liczą się
+  równolegle w wielu wątkach, każda w całości w jednym wątku.
 - **Projekty** zapamiętywane w przeglądarce, osobny projekt w każdej karcie, eksport i import do pliku `.json`,
   import plików `.c`/`.h` (także przeciągnięciem i całym folderem).
 - **CMSIS-DSP 1.18.0** w zestawie: kompilowane są tylko potrzebne pliki biblioteki, tymi samymi flagami co Twój kod.
-- **Sugestie i autooptymalizator**: transformacje źródła (akumulatory, rozwijanie, SMLAD, odwrotność zamiast
+- **Sugestie i optymalizator**: transformacje źródła (akumulatory, rozwijanie, SMLAD, odwrotność zamiast
   dzielenia, `restrict`, `volatile`), przeszukiwanie flag i zamiany pętli na CMSIS-DSP, każdy kandydat sprawdzany testami.
 - **Import projektów**: CMake (`compile_commands.json`), STM32CubeIDE i Makefile z STM32CubeMX.
 - **Analiza ELF**: podział funkcji na Twój kod, HAL/CMSIS, RTOS, CMSIS-DSP i biblioteki; ranking rozmiaru i cykli;

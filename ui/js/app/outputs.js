@@ -526,7 +526,7 @@
     const c = summary();
     if (!c) return '';
     const h = headline(c, okKeys().length);
-    return `<div class="kpi${h.level === 2 ? ' bad' : ''}"><span>Wyjścia między buildami</span><b>${esc(h.short || '–')}</b><small>${esc(h.note || '')} · <button class="lnk" data-go="wyjscia">${h.level ? 'szczegóły →' : 'bez testów →'}</button></small></div>`;
+    return `<div class="kpi${h.level === 2 ? ' bad' : ''}"><span>Wyjścia między buildami</span><b>${esc(h.short || '–')}</b><small>${esc([h.note, h.level ? '' : 'bez pisania testów'].filter(Boolean).join(', '))} · <button class="lnk" data-go="wyjscia">szczegóły →</button></small></div>`;
   }
   /** Ostrzeżenie nad wynikami, gdy wyniki się rozjeżdżają (Porównanie, Kod). */
   function alertHtml() {
@@ -573,7 +573,10 @@
   // ------------------------------------------------------------------ widok
   V.wyjscia = (el) => {
     if (!S.results)
-      return (el.innerHTML = `<div class="band"><div class="emptybig"><h2>Zgodność wyjść wszystkich buildów</h2><p>Najpierw uruchom porównanie w zakładce <button class="lnk" data-go="kod">Kod</button> (Ctrl+Enter). Wyniki każdego buildu są porównywane automatycznie, bez pisania testów.</p></div></div>`);
+      return (el.innerHTML = CL.ViewsHelpers.emptyState(
+        'Zgodność wyjść wszystkich buildów',
+        'Tu pojawi się porównanie wyjść każdego buildu z buildem bazowym. Działa automatycznie, bez pisania testów.',
+      ));
     const keys = okKeys();
     const c = summary();
     if (!c) {

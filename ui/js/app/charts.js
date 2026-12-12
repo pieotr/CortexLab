@@ -119,10 +119,19 @@
       const sx = (v) => m.l + ((W - m.l - m.r) * (v - x0)) / (x1 - x0);
       const yt = logY ? logTicks(y0, y1) : niceTicks(y0, y1, Math.max(3, Math.floor(H / 70)));
       const xt = niceTicks(x0, x1, Math.max(3, Math.floor(W / 110)));
+      // cykle na osi jednym zapisem (2 k, 5 k, 10 k, 20 k), nie „5000” obok „10,0 k”
+      const yTick = o.yFmt
+        ? yFmt
+        : Math.max(...yt) >= 1e4
+          ? (v) => {
+              const k = v / 1e3;
+              return U.fmt(k, Number.isInteger(k) ? 0 : Number.isInteger(Math.round(k * 1e6) / 1e5) ? 1 : 2) + ' k';
+            }
+          : yFmt;
       let s = `<svg width="${W}" height="${H}" role="img" aria-label="${U.esc(o.aria || 'Wykres punktowy')}">`;
       for (const v of yt) {
         const y = sy(v);
-        s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}"/><text class="tick" x="${m.l - 8}" y="${y + 4}" text-anchor="end">${U.esc(yFmt(v))}</text>`;
+        s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}"/><text class="tick" x="${m.l - 8}" y="${y + 4}" text-anchor="end">${U.esc(yTick(v))}</text>`;
       }
       xt.forEach((v, i) => {
         if (W < 520 && i % 2) return;
@@ -130,7 +139,7 @@
         s += `<line class="grid" x1="${x}" x2="${x}" y1="${m.t}" y2="${H - m.b}"/><text class="tick" x="${x}" y="${H - m.b + 18}" text-anchor="middle">${U.esc(U.fmtB(v))}</text>`;
       });
       s += `<text class="axis" x="${W - m.r}" y="${H - 6}" text-anchor="end">${U.esc(o.xLabel || 'rozmiar')} →</text>`;
-      s += `<text class="axis" x="${m.l - 52}" y="${m.t - 14}" text-anchor="start">↑ ${U.esc(o.yLabel || 'cykle')}</text>`;
+      s += `<text class="axis" x="${m.l - 52}" y="${m.t - 14}" text-anchor="start">↑ ${U.esc(o.yLabel || 'cykle')}${logY ? ' (skala log.)' : ''}</text>`;
       // pareto front: sort by x, keep points with y lower than all previous
       const sorted = points.slice().sort((a, b) => a.x - b.x || a.y - b.y);
       const front = [];
@@ -199,9 +208,11 @@
     const tots = rows.map((r) => r.segs.reduce((a, s) => a + s.v, 0));
     let max = o.max || Math.max(1, ...tots);
     if (!o.max && tots.length > 3) {
+      // skala przycięta do typowych wartości (mediana), żeby kilka bardzo wolnych buildów (np. M0 obok M7) nie
+      // spłaszczyło pozostałych; przycięte paski mają kreskowanie, a pełna wartość jest w kolumnie wartości
       const srt = tots.slice().sort((a, b) => a - b);
-      const q3 = srt[Math.floor(srt.length * 0.75)];
-      if (max > 6 * q3 && q3 > 0) max = 2.2 * q3;
+      const med = srt[Math.floor(srt.length / 2)];
+      if (max > 6 * med && med > 0) max = 2.2 * med;
     }
     el.classList.add('bars');
     el.innerHTML = rows
@@ -233,22 +244,26 @@
         return;
       }
       const m = { l: 70, r: 16, t: 22, b: 36 };
-      const all = series.flatMap((s) => s.values.filter(Number.isFinite));
-      let y0 = Math.min(...all, o.zero ? 0 : Infinity),
-        y1 = Math.max(...all, o.zero ? 0 : -Infinity);
+      // o.logY: oś logarytmiczna (wartości dodatnie, rysowane jako log10; podpowiedzi z wartościami)
+      const lg = !!o.logY;
+      const vals = series.map((s) => (lg ? s.values.map((v) => (v > 0 ? Math.log10(v) : NaN)) : s.values));
+      const all = vals.flatMap((v) => v.filter(Number.isFinite));
+      const zero = o.zero && !lg;
+      let y0 = Math.min(...all, zero ? 0 : Infinity),
+        y1 = Math.max(...all, zero ? 0 : -Infinity);
       if (!Number.isFinite(y0)) y0 = y1 = 0;
-      const pad = (y1 - y0) * 0.08 || Math.abs(y1) * 0.1 || 1;
+      const pad = lg ? 0.15 : (y1 - y0) * 0.08 || Math.abs(y1) * 0.1 || 1;
       y0 -= pad;
       y1 += pad;
       const sx = (i) => m.l + ((W - m.l - m.r) * i) / Math.max(1, n - 1);
       const sy = (v) => m.t + (H - m.t - m.b) * (1 - (v - y0) / (y1 - y0));
       let s = `<svg width="${W}" height="${H}" role="img" aria-label="${U.esc(o.aria || 'Wykres wartości')}">`;
-      for (const v of niceTicks(y0, y1, Math.max(4, Math.floor(H / 45)))) {
+      const yt = lg ? decades(y0, y1) : niceTicks(y0, y1, Math.max(4, Math.floor(H / 45)));
+      for (const v of yt) {
         const y = sy(v);
-        s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}"/><text class="tick" x="${m.l - 8}" y="${y + 4}" text-anchor="end">${U.esc(fmt(v))}</text>`;
+        s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}"/><text class="tick" x="${m.l - 8}" y="${y + 4}" text-anchor="end">${U.esc(fmt(lg ? 10 ** v : v))}</text>`;
       }
-      if (o.zero && y0 < 0 && y1 > 0)
-        s += `<line class="zero" x1="${m.l}" x2="${W - m.r}" y1="${sy(0)}" y2="${sy(0)}"/>`;
+      if (zero && y0 < 0 && y1 > 0) s += `<line class="zero" x1="${m.l}" x2="${W - m.r}" y1="${sy(0)}" y2="${sy(0)}"/>`;
       niceTicks(0, n - 1, Math.max(2, Math.floor(W / 90)))
         .filter((v) => Number.isInteger(v))
         .forEach((v) => {
@@ -256,12 +271,12 @@
         });
       s += `<text class="axis" x="${W - m.r}" y="${H - 4}" text-anchor="end">${U.esc(o.xLabel || 'indeks')} →</text>`;
       if (o.yLabel)
-        s += `<text class="axis" x="${m.l - 62}" y="${m.t - 8}" text-anchor="start">↑ ${U.esc(o.yLabel)}</text>`;
+        s += `<text class="axis" x="${m.l - 62}" y="${m.t - 8}" text-anchor="start">↑ ${U.esc(o.yLabel)}${lg ? ' (skala log.)' : ''}</text>`;
       // linie: przy wielu punktach min/max na piksel, żeby nie gubić szpilek
       const step = Math.max(1, Math.floor(n / (W - m.l - m.r)));
-      for (const sr of series) {
+      for (const [si, sr] of series.entries()) {
         let d = '';
-        const v = sr.values;
+        const v = vals[si];
         for (let i = 0; i < v.length; i += step) {
           let lo = v[i],
             hi = v[i];
@@ -301,6 +316,79 @@
     });
   }
 
+  /** Histogramy nałożone na siebie (rozkład błędu kilku implementacji): linie schodkowe z lekkim wypełnieniem.
+   *  series: [{label, color, counts}]; o: {lo, hi (zakres przedziałów), fmt (opis osi x), unit, aria, pct}.
+   *  Najechanie na przedział pokazuje jego zakres i liczności wszystkich serii. */
+  function hist(el, series, o) {
+    o = o || {};
+    const fmt = o.fmt || ((v) => U.fmt(v, 2));
+    U.mount(el, (W, H) => {
+      const bins = Math.max(0, ...series.map((s) => s.counts.length));
+      if (!bins) {
+        el.innerHTML = '<div class="empty">Brak danych.</div>';
+        return;
+      }
+      const tot = series.map((s) => s.counts.reduce((a, b) => a + b, 0) || 1);
+      const val = (si, b) => (o.pct ? (100 * series[si].counts[b]) / tot[si] : series[si].counts[b]);
+      let ymax = 0;
+      series.forEach((s, si) => s.counts.forEach((_, b) => (ymax = Math.max(ymax, val(si, b)))));
+      ymax = ymax * 1.08 || 1;
+      const m = { l: 58, r: 16, t: 14, b: 38 };
+      const lo = o.lo,
+        hi = o.hi;
+      const sx = (v) => m.l + ((W - m.l - m.r) * (v - lo)) / (hi - lo || 1);
+      const sy = (v) => m.t + (H - m.t - m.b) * (1 - v / ymax);
+      const bw = (hi - lo) / bins;
+      let s = `<svg width="${W}" height="${H}" role="img" aria-label="${U.esc(o.aria || 'Histogram')}">`;
+      for (const v of niceTicks(0, ymax, Math.max(3, Math.floor(H / 50)))) {
+        const y = sy(v);
+        s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}"/><text class="tick" x="${m.l - 8}" y="${y + 4}" text-anchor="end">${U.esc(o.pct ? U.fmt(v, v < 10 ? 1 : 0) + ' %' : U.fmt(v))}</text>`;
+      }
+      for (const v of niceTicks(lo, hi, Math.max(3, Math.floor(W / 110)))) {
+        if (v < lo || v > hi) continue;
+        s += `<text class="tick" x="${sx(v)}" y="${H - m.b + 18}" text-anchor="middle">${U.esc(fmt(v))}</text>`;
+      }
+      if (lo < 0 && hi > 0) s += `<line class="zero" x1="${sx(0)}" x2="${sx(0)}" y1="${m.t}" y2="${H - m.b}"/>`;
+      s += `<text class="axis" x="${W - m.r}" y="${H - 4}" text-anchor="end">${U.esc(o.xLabel || 'błąd')} →</text>`;
+      series.forEach((sr, si) => {
+        let d = `M${sx(lo).toFixed(1)},${sy(0).toFixed(1)}`;
+        for (let b = 0; b < bins; b++) {
+          const y = sy(val(si, b)).toFixed(1);
+          d += `L${sx(lo + b * bw).toFixed(1)},${y}L${sx(lo + (b + 1) * bw).toFixed(1)},${y}`;
+        }
+        d += `L${sx(hi).toFixed(1)},${sy(0).toFixed(1)}`;
+        s += `<path class="hfill" d="${d}Z" style="fill:${sr.color}"/><path class="ln" d="${d}" style="stroke:${sr.color}"/>`;
+      });
+      for (let b = 0; b < bins; b++) {
+        const a = lo + b * bw;
+        const tip =
+          `<b>${U.esc(fmt(a))} … ${U.esc(fmt(a + bw))}</b>` +
+          series
+            .map(
+              (sr, si) =>
+                `<br><i class="sw" style="background:${sr.color}"></i>${U.esc(sr.label)}: ${U.fmt(sr.counts[b] || 0)} (${U.fmt((100 * (sr.counts[b] || 0)) / tot[si], 2)} %)`,
+            )
+            .join('');
+        s += `<g class="xh" data-tip="${U.esc(tip)}"><rect x="${sx(a)}" y="${m.t}" width="${Math.max(1, sx(a + bw) - sx(a))}" height="${H - m.t - m.b}"/></g>`;
+      }
+      el.innerHTML = s + '</svg>';
+    });
+  }
+
+  /** Podziałka osi logarytmicznej (w log10): całe dekady, a przy wąskim zakresie także 2× i 5×. */
+  function decades(y0, y1) {
+    const out = [];
+    for (let k = Math.ceil(y0); k <= Math.floor(y1); k++) out.push(k);
+    if (out.length >= 3) return out;
+    const fine = [];
+    for (let k = Math.floor(y0); k <= Math.ceil(y1); k++)
+      for (const f of [1, 2, 5]) {
+        const t = k + Math.log10(f);
+        if (t >= y0 && t <= y1) fine.push(t);
+      }
+    return fine.length >= 2 ? fine : niceTicks(y0, y1, 4);
+  }
+
   function legend(items) {
     return (
       '<div class="legend">' +
@@ -309,5 +397,5 @@
     );
   }
 
-  CL.Charts = { scatter, bars, line, legend, SERIES, niceTicks, placeLabels };
+  CL.Charts = { scatter, bars, line, hist, legend, SERIES, niceTicks, placeLabels };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

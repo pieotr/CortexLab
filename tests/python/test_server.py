@@ -68,6 +68,13 @@ class Server(unittest.TestCase):
     def post_head(self, extra: bytes) -> bytes:
         return b"POST /api/fs/list HTTP/1.1\r\nHost: 127.0.0.1\r\nX-CortexLab: 1\r\n" + extra
 
+    def test_acc_blob_is_guarded(self):
+        """Raw accuracy data: the same header check as JSON calls; a bad file name writes nothing."""
+        url = b"POST /api/acc/blob?sid=abcdef12&name=%s&offset=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        self.assertIn(" 403 ", self.raw(url % b"in_0.bin" + b"Content-Length: 4\r\n", b"abcd"))
+        bad = url % b"..%2fx.bin" + b"X-CortexLab: 1\r\nContent-Length: 4\r\n"
+        self.assertIn(" 400 ", self.raw(bad, b"abcd"))
+
     def test_bad_content_length(self):
         self.assertIn(" 400 ", self.raw(self.post_head(b"Content-Length: -1\r\n"), b"{}"))
         self.assertIn(" 400 ", self.raw(self.post_head(b"Content-Length: dwa\r\n"), b"{}"))

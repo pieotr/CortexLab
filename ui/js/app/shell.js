@@ -6,7 +6,7 @@
   const U = CL.U;
 
   /** Wersja aplikacji pokazywana w nagłówku i stopce (ta sama co cortexlab/__init__.py i package.json). */
-  CL.VERSION = '3.0.0';
+  CL.VERSION = '3.1.0';
 
   // Ikony 18×18, obrys 1.6 px (currentColor): rysowane tutaj, bez plików i bez sieci.
   const P = {
@@ -16,6 +16,7 @@
     porownanie: '<path d="M3 17V9M8 17V4M13 17v-6M18 17V7"/>',
     analiza: '<circle cx="9" cy="9" r="5.2"/><path d="m13 13 4.5 4.5M6.5 9.5l1.6-1.8 1.6 1.4 1.8-2.2"/>',
     wyjscia: '<path d="M3 15c2.5-6 4-9 6-9s2.5 7 4.5 7S16 9 17 7"/><path d="M3 17h14"/>',
+    dokladnosc: '<path d="M2.5 16c3 0 3.6-10 7.5-10s4.5 10 7.5 10"/><path d="M10 3.5v13" stroke-dasharray="1.6 2"/>',
     potok:
       '<rect x="2.5" y="4" width="4" height="3" rx=".8"/><rect x="7.5" y="8.5" width="4" height="3" rx=".8"/><rect x="12.5" y="13" width="4" height="3" rx=".8"/>',
     przerwania: '<path d="M11 2 4 11h5l-1 7 7-9h-5z"/>',
@@ -42,9 +43,12 @@
 
   /** Grupy panelu nawigacji: kolejność pracy (kod → wyniki → optymalizacja → własny projekt → wiedza). */
   const GROUPS = [
-    { label: 'Pomiar', tabs: ['kod', 'przeglad', 'porownanie', 'analiza', 'wyjscia', 'potok', 'przerwania', 'testy'] },
+    {
+      label: 'Pomiar',
+      tabs: ['kod', 'przeglad', 'porownanie', 'analiza', 'wyjscia', 'dokladnosc', 'potok', 'przerwania', 'testy'],
+    },
     { label: 'Optymalizacja', tabs: ['sugestie', 'optymalizator'] },
-    { label: 'Twój projekt', tabs: ['projekt', 'elf'] },
+    { label: 'Twój firmware', tabs: ['projekt', 'elf'] },
     { label: 'Wiedza', tabs: ['cmsis', 'instrukcje', 'nauka'] },
     { label: '', tabs: ['ustawienia'] },
   ];
@@ -55,6 +59,7 @@
     porownanie: 'czas, rozmiar i przestoje wszystkich buildów',
     analiza: 'wąskie gardła, mieszanka instrukcji, zegar i pamięć, wyrównanie, zmienność czasu',
     wyjscia: 'wyniki funkcji porównane między buildami',
+    dokladnosc: 'rozrzut błędów względem wzorca w binary128',
     potok: 'diagram potoku instrukcja po instrukcji',
     przerwania: 'źródła IRQ, opóźnienia, obciążenie CPU',
     testy: 'testy jednostkowe TEST/EXPECT',
@@ -78,13 +83,14 @@
         .filter((id) => known.has(id))
         .map(
           (id) =>
-            `<button role="tab" id="tab-${id}" data-tab="${id}" aria-selected="false" aria-controls="view" tabindex="-1" title="${U.esc(label(id) + ' — ' + (HINT[id] || ''))}">${icon(id)}<span class="tl">${U.esc(label(id))}</span>${id === 'przeglad' || id === 'analiza' ? '<i class="nbadge" aria-hidden="true"></i>' : ''}</button>`,
+            `<button role="tab" id="tab-${id}" data-tab="${id}" aria-selected="false" aria-controls="view" tabindex="-1" title="${U.esc(label(id) + ' — ' + (HINT[id] || ''))}">${icon(id)}<span class="tl">${U.esc(label(id))}</span>${id === 'przeglad' ? '<i class="nbadge" aria-hidden="true"></i>' : ''}</button>`,
         )
         .join('');
       return `<div class="ngroup" role="presentation">${g.label ? `<div class="nglabel" aria-hidden="true">${U.esc(g.label)}</div>` : '<div class="ngsep" aria-hidden="true"></div>'}${items}</div>`;
     }).join('');
   }
-  /** Znaczek przy Przeglądzie i Analizie: liczba ostrzeżeń z ostatniego przeliczenia (CL.Insights). */
+  /** Znaczek przy Przeglądzie: liczba ostrzeżeń z ostatniego przeliczenia (CL.Insights). Tylko tam, bo Analiza
+   *  pokazuje jeden wybrany build, a ostrzeżenie może dotyczyć innego. */
   function badges() {
     const n = CL.Insights && S().results ? CL.Insights.warnCount() : 0;
     U.$$('.tabs .nbadge').forEach((b) => {
@@ -322,7 +328,7 @@
   ];
   function shortcuts() {
     const m = U.$('#modal');
-    m.innerHTML = `<div class="dlg"><div class="row between"><h2>Skróty klawiszowe</h2><button class="btn" data-close>Zamknij</button></div><table class="tbl keys"><tbody>${KEYS.map(
+    m.innerHTML = `<div class="dlg" role="dialog" aria-modal="true" aria-labelledby="keysT"><div class="row between"><h2 id="keysT">Skróty klawiszowe</h2><button class="btn" data-close>Zamknij</button></div><table class="tbl keys"><tbody>${KEYS.map(
       ([k, d]) =>
         `<tr><td>${k
           .split(' ')

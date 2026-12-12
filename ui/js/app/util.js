@@ -33,6 +33,9 @@
     const us = cyc / mhz;
     return us >= 1000 ? U.fmt(us / 1000, 2) + ' ms' : U.fmt(us, us < 10 ? 2 : 1) + ' µs';
   };
+  /** Częstotliwość: Hz, kHz albo MHz (13,7 MHz zamiast 13 714,3 kHz). */
+  U.fmtHz = (hz) =>
+    hz >= 1e6 ? U.fmt(hz / 1e6, 1) + ' MHz' : hz >= 1e3 ? U.fmt(hz / 1e3, 1) + ' kHz' : U.fmt(hz, 0) + ' Hz';
   U.pct = (a, b) => (b ? U.fmt((100 * a) / b, 1) + '%' : '–');
   /** Odmiana po liczebniku: 1 → one, 2–4 (bez 12–14, 112–114…) → few, reszta → many. Samo słowo, bez liczby. */
   U.plw = (n, one, few, many) => {
@@ -140,6 +143,12 @@
     window.addEventListener('scroll', toastPosSoon, { passive: true });
     window.addEventListener('resize', toastPosSoon);
   }
+  /** Zamyka powiadomienia o błędach i ostrzeżenia: nieaktualne po nowym uruchomieniu albo zmianie projektu. */
+  U.toastClear = () => {
+    const box = typeof document !== 'undefined' && U.$('#toasts');
+    if (!box) return;
+    for (const t of [...box.children]) if (!t._closing && /\b(err|warn)\b/.test(t.className)) toastClose(t);
+  };
   /** Powiadomienie; act: {label, run} dodaje przycisk akcji (np. przejście do zakładki), który też je zamyka. */
   U.toast = (msg, kind, act) => {
     const box = U.$('#toasts');
@@ -202,6 +211,26 @@
     });
     document.addEventListener('mouseleave', () => {
       tip.style.display = 'none';
+    });
+    // klawiatura: podpowiedź elementu z fokusem (Tab), pod nim albo nad nim; znika po opuszczeniu albo Esc
+    document.addEventListener('focusin', (e) => {
+      const el = e.target.closest && e.target.closest('[data-tip]');
+      if (!el || !el.matches(':focus-visible')) return;
+      tip.innerHTML = el.getAttribute('data-tip');
+      tip.style.display = 'block';
+      const r = el.getBoundingClientRect(),
+        w = tip.offsetWidth,
+        h = tip.offsetHeight;
+      let y = r.bottom + 8;
+      if (y + h > window.innerHeight - 8) y = r.top - h - 8;
+      tip.style.left = Math.max(4, Math.min(r.left, window.innerWidth - w - 8)) + 'px';
+      tip.style.top = Math.max(4, y) + 'px';
+    });
+    document.addEventListener('focusout', () => {
+      tip.style.display = 'none';
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') tip.style.display = 'none';
     });
   };
   // observe size and redraw (charts drawn at real pixel size)
@@ -304,9 +333,15 @@
       m.classList.add('show');
       const inp = document.getElementById('dlgIn');
       const done = (v) => {
+        obs.disconnect();
         m.classList.remove('show');
         res(v);
       };
+      // zamknięcie modala z zewnątrz (Esc) = Anuluj
+      const obs = new MutationObserver(() => {
+        if (!m.classList.contains('show')) done(inp ? null : false);
+      });
+      obs.observe(m, { attributes: true, attributeFilter: ['class'] });
       document.getElementById('dlgOk').onclick = () => done(inp ? inp.value.trim() : true);
       document.getElementById('dlgNo').onclick = () => done(inp ? null : false);
       if (inp) {
@@ -339,5 +374,51 @@
       const pri = m.querySelector('.btn.pri');
       if (pri) pri.focus();
     });
+  /** Wspólna obsługa fokusu dla #modal (każdy dialog): przy otwarciu fokus do środka, Tab krąży w dialogu,
+   *  po zamknięciu fokus wraca tam, skąd dialog otwarto. */
+  U.initModalFocus = () => {
+    const m = document.getElementById('modal');
+    if (!m) return;
+    const focusables = () =>
+      [...m.querySelectorAll('input, select, textarea, button, [href], [tabindex]:not([tabindex="-1"])')].filter(
+        (x) => !x.disabled && x.offsetParent !== null,
+      );
+    // dialog często sam ustawia fokus zaraz po otwarciu (przed obserwatorem), więc pamiętamy ostatni fokus poza nim
+    let outside = null,
+      before = null;
+    document.addEventListener('focusin', (e) => {
+      if (!m.contains(e.target)) outside = e.target;
+    });
+    new MutationObserver(() => {
+      const open = m.classList.contains('show');
+      if (open && !before) {
+        before = (!m.contains(document.activeElement) && document.activeElement) || outside || document.body;
+        requestAnimationFrame(() => {
+          if (m.classList.contains('show') && !m.contains(document.activeElement)) {
+            const f = focusables()[0];
+            if (f) f.focus();
+          }
+        });
+      } else if (!open && before) {
+        const b = before;
+        before = null;
+        if (b.isConnected && !m.contains(b) && b.focus) b.focus();
+      }
+    }).observe(m, { attributes: true, attributeFilter: ['class'] });
+    m.addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab' || !m.classList.contains('show')) return;
+      const fs = focusables();
+      if (!fs.length) return;
+      const first = fs[0],
+        last = fs[fs.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !m.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    });
+  };
   CL.U = U;
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

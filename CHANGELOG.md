@@ -3,6 +3,80 @@
 Format według [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracja według
 [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [3.1.0] - 2026-12-12
+
+Nowa zakładka Dokładność porównuje rozrzut błędów kilku implementacji tej samej funkcji z dokładnym wzorcem. Przykład:
+q15, float i CMSIS-DSP przeciw wzorcowi w binary128. Do tego poprawki interfejsu z przeglądu UI/UX: wykresy słupkowe
+na wspólnej osi, Przegląd liczony względem buildu bazowego, łatwiejsze znalezienie błędu kompilacji, kontrast jasnego
+motywu i obsługa klawiaturą.
+
+### Dodane
+
+- **Zakładka Dokładność** (grupa Pomiar). Implementacje f1 (warianty kodu w wybranych konfiguracjach) liczą
+  w emulatorze na losowych danych z ustawionego zakresu. Wzorzec f0 to funkcja w C, która liczy to samo w typie
+  `cl_real` (binary128, `__float128`) na komputerze. Dla każdego elementu każdego wyjścia aplikacja liczy statystyki
+  e = f1 − f0:
+  - **wzorzec**: edytor z oczekiwanym prototypem i szablonem; `runtime/host/cl_ref.h` z funkcjami matematycznymi
+    w pełnej precyzji (`cl_sin`, `cl_atan2`, `cl_exp`, `cl_pow`…), stałymi i `CL_R(0.1)`. „Sprawdź kompilację”
+    kompiluje go kompilatorem komputera (gcc, clang, cc, MinGW-w64 albo `CORTEXLAB_HOST_CC`). Wzorzec z innymi
+    typami parametrów niż prototyp nie kompiluje się (prototyp jest dołączany wymuszonym `-include`);
+  - **dane**: dla każdego wejścia losowe albo stałe dane, format Q (do Q15 dla int16, do Q31 dla int32) i zakres.
+    Wyjścia całkowite dostają format z wejścia tego samego typu. Wzorzec może dostać te same liczby co implementacja
+    albo wartości przed kwantyzacją;
+  - **równoległość**: dane iteracji zależą tylko od jej numeru (generator sfc32), więc każdy wątek liczy całe
+    iteracje, a wiele iteracji liczy się naraz. Emulator działa w Web Workerach (liczba rdzeni − 1, najwyżej 16).
+    Wzorzec liczy się w kawałkach na wszystkich rdzeniach komputera, a statystyki są scalane metodą Welforda/Chana.
+    Do 10 mln iteracji, z postępem w trzech etapach, szacowanym czasem do końca i przyciskiem „Przerwij”;
+  - **wyniki**: średnia, σ, RMS, największy błąd, zakres, SNR i nieliczby. Błąd w LSB albo w wartości.
+    Histogram na wspólnej skali albo osobno dla każdej implementacji (wybierany sam, gdy rozrzuty różnią się ponad
+    20 razy). Błąd według elementu wyjścia, z automatyczną skalą logarytmiczną. Najgorszy przypadek z danymi
+    wejściowymi odtworzonymi w emulatorze i „Kopiuj dane jako C”. Uwagi o wyniku całkowitym bez formatu przy
+    ułamkowych danych, o przepełnieniu (błąd od połowy zakresu formatu), o implementacjach z identycznymi błędami
+    i o nieaktualnych wynikach (także po zmianie kodu, ustawień, liczby iteracji albo rdzenia wariantu). Eksport CSV;
+  - ustawienia zakładki zapisują się w projekcie i w eksporcie `.json`.
+- Harness: `CL_ACC_NEXT()` i `CL_ACC_DONE()` (BKPT 0x70/0x71) oraz `CL.Machine.loop` w emulatorze: jedno
+  załadowanie ELF i wiele wywołań funkcji.
+- API helpera: `/api/acc/check`, `/api/acc/blob`, `/api/acc/run`, `/api/acc/drop`. `/api/status` podaje kompilator
+  komputera i liczbę rdzeni.
+- Wykresy: histogram (`CL.Charts.hist`) i skala logarytmiczna w wykresie liniowym.
+
+### Zmienione
+
+- **Przegląd** porównuje najszybszy build z buildem bazowym (jak Porównanie), a nie z najwolniejszym. Zakres czasów
+  jest w opisie pod nagłówkiem. Krotności mają jeden zapis: „1,09×” (dwa miejsca po przecinku poniżej 10×, jedno do
+  100×), a „=” oznacza ten sam czas co build bazowy.
+- **Błąd kompilacji**: panel błędów jest na górze bocznej kolumny Kodu. Powiadomienie podaje pierwszy błąd i ma
+  przycisk „Pokaż błąd”, a wniosek w Przeglądzie cytuje pierwszą linię komunikatu i prowadzi do Kodu. Kafelek Testy
+  mówi, w ilu buildach przeszły testy, gdy część buildów nie dała wyniku.
+- **Puste zakładki** (Porównanie, Wyjścia, Potok, Testy, Przerwania) mówią, co się w nich pojawi, i mają przycisk
+  uruchomienia. Wszystkie przyciski uruchomienia mają ten sam napis co przycisk w nagłówku.
+- Kafelki Porównania: w kafelku sama krotność, słowo „szybciej/wolniej” w podpisie („-flto względem bez LTO”,
+  „soft-float względem FPU”).
+- Nazwy: zakładka Projekt to teraz **Firmware** (grupa „Twój firmware”), Autooptymalizator to Optymalizator,
+  przycisk w Analizie to „Przelicz 8 ustawień zegara i pamięci”.
+- Znaczek z liczbą ostrzeżeń jest tylko przy Przeglądzie (Analiza pokazuje jeden build, a ostrzeżenie może dotyczyć
+  innego).
+- Analiza: akapit „Poza modelem” jest zwinięty, gdy kara na płytce nie przekracza 1 %. Notatka o kodzie wstawionym
+  do harnessu (LTO) pojawia się przy każdej funkcji harnessu z ponad połową czasu, nie tylko przy `main`.
+
+### Poprawione
+
+- Wykresy słupkowe: wszystkie wiersze mają wspólną oś (wspólna siatka z subgrid), więc słupki o tej samej wartości
+  mają tę samą długość, a kreska buildu bazowego jest w jednej linii.
+- Czas benchmarku przy mieszanych rdzeniach: słupki odstające są przycinane względem mediany, a nie trzeciego
+  kwartyla. Wcześniej buildy M4F i M7 przy buildach M0 miały 1–2 piksele.
+- Wartości w kafelkach nie wychodzą poza kafelek.
+- Jasny motyw: kolory `--faint`, `--good` i `--warn` mają kontrast co najmniej 4,5:1 (WCAG AA).
+- Tabela różnic wyjść nie podświetla na żółto wierszy w tolerancji (tylko wiersze ponad progiem).
+- Wykres punktowy: oś logarytmiczna ma etykietę „(skala log.)”, a cykle na osi mają jeden zapis (2 k, 5 k, 10 k).
+  Ostatnia liczba osi czasu przerwań nie jest ucinana. Częstotliwość od 1000 kHz jest w MHz.
+- Tytuł okna logu pokazuje nazwę buildu („B · M4F -O0”), a nie wewnętrzny klucz.
+- Odmiana „cykl/cykle/cykli” w lekcjach i kosztach przerwań. Wybór rdzenia wariantu nie jest ucinany.
+- Okna dialogowe: fokus przechodzi do okna, Tab nie wychodzi poza nie, a po zamknięciu fokus wraca na miejsce.
+  Esc zamyka każde okno i kończy oczekiwanie na odpowiedź. Podpowiedzi (`data-tip`) pokazują się też przy fokusie
+  z klawiatury. Zakładki wariantów mają role ARIA zakładek.
+- Powiadomienia o błędach znikają przy nowym uruchomieniu i po zmianie projektu.
+
 ## [3.0.0] - 2026-12-11
 
 Nowy interfejs i dużo szersza analiza wyników. Aplikacja ma boczny panel zakładek w grupach (Pomiar, Optymalizacja,

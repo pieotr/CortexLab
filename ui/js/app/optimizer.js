@@ -209,7 +209,7 @@
   O.run = async (opts, onStage) => {
     const S = CL.S;
     if (!R.helper.online)
-      throw new Error('Autooptymalizator kompiluje kod, więc potrzebuje helpera (python -m cortexlab) i kompilatora.');
+      throw new Error('Optymalizator kompiluje kod, więc potrzebuje helpera (python -m cortexlab) i kompilatora.');
     const st = R.helper.status || {};
     const tc =
       (st.toolchains || []).find((t) => t.id === S.toolchain) ||

@@ -159,16 +159,16 @@
           <td><button class="lnk" data-idel="${i}">usuń</button></td></tr>`,
           )
           .join('')}</tbody></table>
-        <div class="row"><button class="btn" id="irqAdd">+ źródło</button>${S.results ? '<button class="btn pri" id="irqRe">Przelicz z przerwaniami</button>' : '<span class="muted">Najpierw uruchom porównanie w zakładce Kod.</span>'}</div>
+        <div class="row"><button class="btn" id="irqAdd">+ źródło</button>${S.results ? '<button class="btn pri" id="irqRe">Przelicz z przerwaniami</button>' : '<button class="btn pri" data-runall>' + esc(A.runLabel()) + '</button><span class="muted">Źródła możesz ustawić już teraz; wyniki pojawią się po kompilacji.</span>'}</div>
         <p class="note">${handlers.length ? 'W kodzie: ' + handlers.map((h) => '<code>' + esc(h) + '</code>').join(', ') + '. Tablica wektorów jest generowana przy kompilacji, więc po dodaniu nowej procedury skompiluj ponownie.' : 'W kodzie nie ma funkcji <code>*_IRQHandler</code>. Dodaj np. <code>void TIM2_IRQHandler(void) { … }</code> albo otwórz przykład <button class="lnk" data-ex="irq">Przerwania</button>.'} Priorytet: 0 = najwyższy. Numery IRQ jak w STM32F4 (TIM2 = 28, ADC = 18…).</p>
       </div>
       <div class="panel"><h2>Koszty stałe rdzenia ${esc(core.short)}</h2>
         <table class="tbl"><tbody>
-          <tr><td>Wejście do przerwania (odłożenie R0–R3, R12, LR, PC, xPSR, pobranie wektora). Źródło: ARM${core.id === 'm7' ? ', typowo 12, najgorzej 14' : ''}</td><td class="n">${core.irqEntry} cykli</td></tr>
-          <tr><td>Powrót z przerwania (zdjęcie ramki). ${['m3', 'm4'].includes(core.id) ? 'Źródło: TRM ' + esc(core.short) + ', rozdz. 3.9.2' : 'Szacunek: ARM nie podaje tej liczby dla tego rdzenia'}</td><td class="n">${core.irqExit} cykli</td></tr>
-          <tr><td>Tail-chaining (kolejne przerwanie bez zdejmowania i odkładania ramki). Źródło: TRM M3/M4${['m3', 'm4'].includes(core.id) ? '' : ', dla tego rdzenia przyjęte tak samo'}</td><td class="n">${core.irqTail} cykli</td></tr>
-          ${core.hasFPU ? `<tr><td>Odłożenie / odtworzenie kontekstu FPU (S0–S15, FPSCR). ${core.id === 'm4' ? 'Źródło: TRM M4, rozdz. 3.9.2 (wejście 29 zamiast 12, powrót 27 zamiast 10)' : 'Szacunek: jak w TRM M4 (17 cykli)'}</td><td class="n">${core.irqLazyFp} cykli</td></tr>` : ''}
-          ${core.hasFPU && core.irqLazySave !== undefined ? `<tr><td>Leniwe odłożenie kontekstu FPU przy pierwszej instrukcji FPU w procedurze. ${core.id === 'm4' ? 'Źródło: pomiar na NUCLEO-G474RE (TRM podaje tylko koszt przy wejściu)' : 'Szacunek: jak w pomiarze M4'}</td><td class="n">${core.irqLazySave} cykli</td></tr>` : ''}
+          <tr><td>Wejście do przerwania (odłożenie R0–R3, R12, LR, PC, xPSR, pobranie wektora). Źródło: ARM${core.id === 'm7' ? ', typowo 12, najgorzej 14' : ''}</td><td class="n">${U.pl(core.irqEntry, 'cykl', 'cykle', 'cykli')}</td></tr>
+          <tr><td>Powrót z przerwania (zdjęcie ramki). ${['m3', 'm4'].includes(core.id) ? 'Źródło: TRM ' + esc(core.short) + ', rozdz. 3.9.2' : 'Szacunek: ARM nie podaje tej liczby dla tego rdzenia'}</td><td class="n">${U.pl(core.irqExit, 'cykl', 'cykle', 'cykli')}</td></tr>
+          <tr><td>Tail-chaining (kolejne przerwanie bez zdejmowania i odkładania ramki). Źródło: TRM M3/M4${['m3', 'm4'].includes(core.id) ? '' : ', dla tego rdzenia przyjęte tak samo'}</td><td class="n">${U.pl(core.irqTail, 'cykl', 'cykle', 'cykli')}</td></tr>
+          ${core.hasFPU ? `<tr><td>Odłożenie / odtworzenie kontekstu FPU (S0–S15, FPSCR). ${core.id === 'm4' ? 'Źródło: TRM M4, rozdz. 3.9.2 (wejście 29 zamiast 12, powrót 27 zamiast 10)' : 'Szacunek: jak w TRM M4 (17 cykli)'}</td><td class="n">${U.pl(core.irqLazyFp, 'cykl', 'cykle', 'cykli')}</td></tr>` : ''}
+          ${core.hasFPU && core.irqLazySave !== undefined ? `<tr><td>Leniwe odłożenie kontekstu FPU przy pierwszej instrukcji FPU w procedurze. ${core.id === 'm4' ? 'Źródło: pomiar na NUCLEO-G474RE (TRM podaje tylko koszt przy wejściu)' : 'Szacunek: jak w pomiarze M4'}</td><td class="n">${U.pl(core.irqLazySave, 'cykl', 'cykle', 'cykli')}</td></tr>` : ''}
           <tr><td>Poziomy priorytetu</td><td class="n">${1 << core.prioBits}</td></tr></tbody></table>
         <p class="note">Opóźnienie wejścia według ARM dla pamięci bez wait-state'ów: M0 16, M0+ 15, M3, M4 i M33 12 cykli, M7 typowo 12 (najgorzej 14). Wait-state'y flash i zajęta magistrala wydłużają wejście. Wartości opisane jako szacunek możesz zmienić w Ustawieniach.</p>
         <h3 class="mt">Kalkulator obciążenia</h3>
@@ -249,7 +249,7 @@
       const per = d + core.irqEntry + core.irqExit,
         load = (per * f) / (mhz * 1e6);
       U.$('#calcR', el).innerHTML =
-        `Na jedno przerwanie: ${U.fmt(per)} cykli (${U.fmtUs(per, mhz)}). Obciążenie CPU: <b class="${load > 0.7 ? 'badt' : ''}">${U.fmt(100 * load, 1)}%</b>. Maksymalna częstotliwość (100% CPU): ${U.fmt((mhz * 1e6) / per / 1000, 1)} kHz.`;
+        `Na jedno przerwanie: ${U.fmt(per)} cykli (${U.fmtUs(per, mhz)}). Obciążenie CPU: <b class="${load > 0.7 ? 'badt' : ''}">${U.fmt(100 * load, 1)}%</b>. Maksymalna częstotliwość (100% CPU): ${U.fmtHz((mhz * 1e6) / per)}.`;
     };
     ['#calcD', '#calcF', '#calcM'].forEach((s) => (U.$(s, el).oninput = calc));
     calc();
@@ -299,7 +299,7 @@
         (s) => `<tr><td><code>${esc(s.name)}</code></td><td class="n">${s.prio}</td><td class="n">${U.fmt(s.n)}</td>
       <td class="n">${U.fmt(s.latMin)} / ${U.fmt(s.latAvg, 1)} / ${U.fmt(s.latMax)} <small class="muted">(${U.fmtUs(s.latMax, mhz)})</small></td>
       <td class="n">${U.fmt(s.durMin)} / ${U.fmt(s.durAvg, 1)} / ${U.fmt(s.durMax)} <small class="muted">(${U.fmtUs(s.durAvg, mhz)})</small></td>
-      <td class="n">${U.fmt(s.perCall, 0)} cyk.</td><td class="n">${U.fmt(100 * s.load, 1)}%</td><td class="n">${U.fmt(s.maxRateHz / 1000, 1)} kHz</td>
+      <td class="n">${U.fmt(s.perCall, 0)} cyk.</td><td class="n">${U.fmt(100 * s.load, 1)}%</td><td class="n">${U.fmtHz(s.maxRateHz)}</td>
       <td class="n ${s.lost ? 'badt' : ''}">${U.fmt(s.lost)}</td><td class="n">${U.fmt(s.tail)}</td></tr>`,
       )
       .join('')}
@@ -339,7 +339,7 @@
       mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, raw)))),
       step = [1, 2, 5, 10].map((k) => k * mag).find((k) => k >= raw) || mag * 10;
     for (let t = 0; t <= span; t += step)
-      svg += `<line x1="${x(t0 + t)}" x2="${x(t0 + t)}" y1="${(nums.length + 1) * rowH + 4}" y2="${(nums.length + 1) * rowH + 8}" stroke="var(--faint)"/><text x="${x(t0 + t) + 2}" y="${(nums.length + 2) * rowH + 4}" class="tl">${U.fmt(t)}</text>`;
+      svg += `<line x1="${x(t0 + t)}" x2="${x(t0 + t)}" y1="${(nums.length + 1) * rowH + 4}" y2="${(nums.length + 1) * rowH + 8}" stroke="var(--faint)"/><text x="${x(t0 + t) + 2}" y="${(nums.length + 2) * rowH + 4}" class="tl"${x(t0 + t) > W - 60 ? ' text-anchor="end"' : ''}>${U.fmt(t)}</text>`;
     host.innerHTML =
       svg +
       '</svg><p class="note">Oś w cyklach od pierwszego zdarzenia. Przy wywłaszczeniu wiersz programu głównego jest pusty, a procedury nakładają się w czasie.</p>';
@@ -514,7 +514,7 @@
     const on = R.helper.online;
     const res = st.res;
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>Autooptymalizator</h1><p class="lede">Sam szuka najszybszej (albo najmniejszej) wersji kodu: przeszukuje flagi kompilatora, stosuje transformacje źródła (akumulatory, rozwijanie pętli, SMLAD, odwrotność zamiast dzielenia, restrict…) i ich kombinacje, podmienia proste pętle na funkcje CMSIS-DSP. Każdego kandydata kompiluje, symuluje na wybranych rdzeniach i <b>weryfikuje</b>: wyniki muszą zgadzać się z referencją w zadanej tolerancji, a testy przechodzić.</p></div></div>
+    <div class="head2"><div><h1>Optymalizator</h1><p class="lede">Sam szuka najszybszej (albo najmniejszej) wersji kodu: przeszukuje flagi kompilatora, stosuje transformacje źródła (akumulatory, rozwijanie pętli, SMLAD, odwrotność zamiast dzielenia, restrict…) i ich kombinacje, podmienia proste pętle na funkcje CMSIS-DSP. Każdego kandydata kompiluje, symuluje na wybranych rdzeniach i <b>weryfikuje</b>: wyniki muszą zgadzać się z referencją w zadanej tolerancji, a testy przechodzić.</p></div></div>
     <div class="grid2"><div class="panel"><h2>Ustawienia</h2>
       <div class="row wrap"><label class="fld">Wariant startowy <select id="oV">${S.variants.map((v, i) => `<option value="${i}"${i === st.variant ? ' selected' : ''}>${esc(v.id + ' · ' + v.name)}</option>`).join('')}</select></label>
         <label class="fld">Zakres <select id="oL"><option value="quick"${st.level === 'quick' ? ' selected' : ''}>szybki (≈30 buildów)</option><option value="full"${st.level === 'full' ? ' selected' : ''}>pełny (≈90)</option><option value="deep"${st.level === 'deep' ? ' selected' : ''}>głęboki (≈220)</option></select></label>
@@ -523,7 +523,7 @@
         <label class="fld sm" data-tip="Kandydaci z większym flashem są odrzucani; puste pole = bez limitu.">Limit flash [KB] <input id="oF" type="number" min="0" value="${st.maxFlash || ''}" placeholder="bez"></label>
         <label class="ck" data-tip="Podmienia proste pętle (iloczyn skalarny, suma, operacje na wektorach, sinf/cosf) na funkcje arm_* z CMSIS-DSP."><input type="checkbox" id="oC"${st.cmsis ? ' checked' : ''}> próbuj CMSIS-DSP</label></div>
       <p class="note">Rdzenie: ${coreChips(S.cores)} (zmienisz w zakładce Kod). Kompilator: ${on && R.helper.status.toolchains.length ? esc((R.helper.status.toolchains.find((t) => t.id === (S.toolchain || R.helper.status.default_toolchain)) || R.helper.status.toolchains[0]).banner) : '—'}.</p>
-      <div class="row"><button class="btn pri" id="oRun"${on && !st.running ? '' : ' disabled'}>${st.running ? 'Szukam…' : 'Uruchom autooptymalizację'}</button>${!on ? '<span class="muted">Wymaga lokalnej aplikacji z kompilatorem (Ustawienia).</span>' : ''}</div>
+      <div class="row"><button class="btn pri" id="oRun"${on && !st.running ? '' : ' disabled'}>${st.running ? 'Szukam…' : 'Uruchom optymalizator'}</button>${!on ? '<span class="muted">Wymaga lokalnej aplikacji z kompilatorem (Ustawienia).</span>' : ''}</div>
       <div class="olog">${(st.log || [])
         .slice(-8)
         .map((l) => `<div>${esc(l)}</div>`)
@@ -608,11 +608,11 @@
     const top = res.ranking.slice(0, 25),
       rej = res.cand.filter((e) => !(e.ver && e.ver.ok));
     const best = res.ranking[0];
-    return `<div class="panel"><h2>${best ? `Najlepiej: ${esc(best.v.desc || best.v.name)} z ${esc(best.c.label)}: ×${U.fmt(best.speedup || 1, 2)} względem -O2` : 'Brak poprawnych kandydatów'}</h2>
+    return `<div class="panel"><h2>${best ? `Najlepiej: ${esc(best.v.desc || best.v.name)} z ${esc(best.c.label)}: ${U.fmt(best.speedup || 1, 2)}× względem -O2` : 'Brak poprawnych kandydatów'}</h2>
     <p class="sub">${res.builds} buildów, ${res.ranking.length} poprawnych, ${rej.length} odrzuconych. Kompilator: ${esc(res.toolchain ? res.toolchain.banner : '')}.</p>
     <div class="grid2"><div><div class="fig" id="oSc"></div>${Ch.legend(res.cores.map((id) => ({ color: SER[TM.CORE_ORDER.indexOf(id) % 8], label: TM.CORES[id].short })))}<p class="note">Wyróżnione punkty to front Pareto (nie da się poprawić czasu bez straty rozmiaru).</p></div>
     <div class="scroll tall"><table class="tbl"><thead><tr><th>#</th><th>kod</th><th>konfiguracja</th><th class="n">cykle</th><th class="n">vs -O2</th><th class="n">flash</th><th class="n">błąd wzgl.</th><th></th></tr></thead><tbody>
-    ${top.map((e, i) => `<tr${e.pareto ? ' class="sel"' : ''}><td>${i + 1}</td><td>${esc(e.v.desc || e.v.name)}</td><td>${esc(e.c.label)}</td><td class="n">${U.fmt(e.cyc)}</td><td class="n good">×${U.fmt(e.speedup || 1, 2)}</td><td class="n">${U.fmtB(e.flash)}</td><td class="n">${e.ver.maxRel ? U.fmt(e.ver.maxRel, 6) : '0'}</td><td><button class="lnk" data-apply="${i}">zastosuj</button></td></tr>`).join('')}
+    ${top.map((e, i) => `<tr${e.pareto ? ' class="sel"' : ''}><td>${i + 1}</td><td>${esc(e.v.desc || e.v.name)}</td><td>${esc(e.c.label)}</td><td class="n">${U.fmt(e.cyc)}</td><td class="n good">${U.fmt(e.speedup || 1, 2)}×</td><td class="n">${U.fmtB(e.flash)}</td><td class="n">${e.ver.maxRel ? U.fmt(e.ver.maxRel, 6) : '0'}</td><td><button class="lnk" data-apply="${i}">zastosuj</button></td></tr>`).join('')}
     </tbody></table></div></div>
     ${
       rej.length

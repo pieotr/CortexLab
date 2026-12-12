@@ -992,7 +992,7 @@ memcpy(&v, &buf[1], 4);   /* bezpiecznie na każdym rdzeniu: na M0 kompilator z�
         .filter((x) => x.r)
         .map(
           (x) =>
-            `<div class="lc${x === sel ? ' on' : ''}"><span>${U.esc(x.v.label)}</span><b>${U.fmt(x.r.cycles)}</b><small>${x.r.loop ? 'cykli / iterację' + (x.v.per > 1 ? ' = ' + U.fmt(x.r.cycles / x.v.per, 2) + ' / element' : '') : 'cykli'}${fastest(x)}<br>bez potoku ${U.fmt(Math.round(x.r.nonPipe))} · ideał ${U.fmt(x.r.ideal, 1)}</small></div>`,
+            `<div class="lc${x === sel ? ' on' : ''}"><span>${U.esc(x.v.label)}</span><b>${U.fmt(x.r.cycles)}</b><small>${U.plw(x.r.cycles, 'cykl', 'cykle', 'cykli')}${x.r.loop ? ' / iterację' + (x.v.per > 1 ? ' = ' + U.fmt(x.r.cycles / x.v.per, 2) + ' / element' : '') : ''}${fastest(x)}<br>bez potoku ${U.fmt(Math.round(x.r.nonPipe))} · ideał ${U.fmt(x.r.ideal, 1)}</small></div>`,
         )
         .join('')}</div>${explain(sel.r, core)}`;
     U.$('#ltab', el).innerHTML = lineTable(sel.v, sel.r);

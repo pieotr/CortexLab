@@ -12,13 +12,14 @@
     ['porownanie', 'Porównanie'],
     ['analiza', 'Analiza'],
     ['wyjscia', 'Wyjścia'],
+    ['dokladnosc', 'Dokładność'],
     ['potok', 'Potok'],
     ['przerwania', 'Przerwania'],
     ['testy', 'Testy'],
     ['sugestie', 'Sugestie'],
     ['optymalizator', 'Optymalizator'],
     ['cmsis', 'CMSIS-DSP'],
-    ['projekt', 'Projekt'],
+    ['projekt', 'Firmware'],
     ['elf', 'ELF'],
     ['instrukcje', 'Instrukcje'],
     ['nauka', 'Nauka'],
@@ -58,9 +59,20 @@
     project: { path: '', info: null, fw: null, files: [], func: null, bench: null },
     elfs: [],
     dirty: false,
+    acc: null, // tryb dokładności: ustawienia i wzorzec (zapisywane w projekcie)
+    accRes: null, // jego ostatnie wyniki (tylko w tej sesji)
+    accCheck: null,
   });
+  /** Tryb dokładności od zera (inny projekt): ustawienia, wyniki i przerwanie trwającego przebiegu. */
+  function resetAcc(acc) {
+    if (CL.AccView) CL.AccView.cancel();
+    S.acc = CL.Acc ? CL.Acc.migrate(acc) : null;
+    S.accRes = null;
+    S.accCheck = null;
+  }
 
   function loadExample(id, keepConfigs) {
+    U.toastClear();
     const ex = EX.byId(id) || EX.list[0];
     S.exId = ex.id;
     S.variants = JSON.parse(JSON.stringify(ex.variants));
@@ -80,6 +92,7 @@
     if (ex.irq) S.irq = JSON.parse(JSON.stringify(ex.irq));
     else if (S.irq && S.irq.fromExample) S.irq.on = false;
     if (S.irq) S.irq.fromExample = !!ex.irq;
+    resetAcc(null);
   }
   const EMPTY_CODE =
     '#include <stdint.h>\n\n/* Wklej tutaj swoją funkcję */\nfloat suma(const float *x, int n)\n{\n    float s = 0.0f;\n    for (int i = 0; i < n; i++) s += x[i];\n    return s;\n}\n';
@@ -90,6 +103,7 @@
     'TEST(przyklad)\n{\n    float x[3] = { 1, 2, 3 };\n    EXPECT_NEAR(suma(x, 3), 6.0f, 1e-6f);\n}\n*/\n';
   /** Pusty projekt: jedna funkcja do wklejenia i przykładowy test (w komentarzu). */
   function loadEmpty() {
+    U.toastClear();
     S.variants = [{ id: 'A', name: 'Mój kod', files: [{ name: 'kod.c', code: EMPTY_CODE }] }];
     S.tests = EMPTY_TESTS;
     S.exId = '__empty';
@@ -99,6 +113,7 @@
     S.af = 0;
     S.fileMode = 'code';
     S.suggestions = null;
+    resetAcc(null);
     // przerwania włączone przez przykład (np. „irq”) nie przechodzą na pusty projekt
     if (S.irq && S.irq.fromExample) {
       S.irq.on = false;
@@ -153,6 +168,7 @@
       irq: S.irq,
       toolchain: S.toolchain,
       manualMain: S.manualMain,
+      acc: S.acc,
     };
   }
   function persist() {
@@ -165,6 +181,7 @@
   }
   /** Wczytanie zapisanego stanu do S; false, gdy stan jest pusty albo uszkodzony. */
   function applyState(st) {
+    U.toastClear();
     if (st && st.variants && st.variants.length) {
       const { core, coreModels, v, ...rest } = st;
       S.manualMain = null;
@@ -189,6 +206,7 @@
       // zapis sprzed formatu 2: jeden zestaw danych, dawna globalna tolerancja float jako tolerancja wyjść
       S.bench = H.migrateSpec(S.bench, st.outTol);
       S.outTol = null;
+      resetAcc(st.acc);
       return true;
     }
     return false;
@@ -313,6 +331,7 @@
   async function runAll(opts) {
     opts = opts || {};
     if (S.running) return;
+    U.toastClear();
     const cfgs = S.configs.filter((c) => c.on);
     if (!cfgs.length) {
       U.toast('Zaznacz przynajmniej jedną konfigurację', 'err');
@@ -414,6 +433,7 @@
     render();
   }
   CL.App.runAll = runAll;
+  CL.App.runLabel = runLabel;
 
   /** Podsumowanie przebiegu: przeciążenie przerwaniami (wynik eksperymentu, nie błąd) osobno od błędów buildów. */
   function runToast() {
@@ -438,24 +458,43 @@
     const measMsg = noMeas ? ` Bez pomiaru benchmarku: ${noMeas} (szczegóły w zakładce Przegląd).` : '';
     const builds = (n) => U.pl(n, 'build', 'buildy', 'buildów');
     const toOverview = S.tab !== 'przeglad' ? { label: 'Wnioski →', run: () => setTab('przeglad') } : null;
+    // pierwszy błąd kompilatora w powiadomieniu i przycisk, który przewija do panelu błędów (zakładka Kod)
+    const firstComp = bad.find((k) => !r.builds.get(k).ok);
+    const errLine =
+      firstComp && CL.ViewsHelpers && CL.ViewsHelpers.errExcerpt
+        ? CL.ViewsHelpers.errExcerpt(r.builds.get(firstComp), 1)
+        : '';
+    const where = firstComp ? ` Pierwszy błąd (${buildLabel(firstComp)}): ${errLine.slice(0, 160)}` : '';
+    const showErr = nComp
+      ? {
+          label: 'Pokaż błąd',
+          run: () => {
+            if (S.tab !== 'kod') setTab('kod');
+            const p = U.$('.failp');
+            if (p) p.scrollIntoView({ block: 'start', behavior: 'smooth' });
+          },
+        }
+      : toOverview;
     if (!failed && !over.length && !noMeas) U.toast(`Gotowe: ${builds(total)}`, 'ok', toOverview);
     else if (!failed) U.toast(`Gotowe: ${builds(total)}.${overMsg ? ' ' + overMsg : ''}${measMsg}`, 'warn', toOverview);
     else if (failed === total)
       U.toast(
         !nEmu
-          ? `Żaden z ${total} buildów się nie skompilował. Błędy kompilatora są pod przyciskiem „Kompiluj i porównaj”.`
+          ? `Żaden z ${total} buildów się nie skompilował.${where}`
           : !nComp
             ? `Żaden z ${total} buildów nie dał wyniku: program przerwał pracę w emulatorze (${emuErr}). Szczegóły w zakładce Porównanie.`
-            : `Żaden z ${total} buildów się nie udał: błąd kompilacji ${nComp} (pod przyciskiem „Kompiluj i porównaj”), błąd w emulatorze ${nEmu} (zakładka Porównanie).`,
+            : `Żaden z ${total} buildów się nie udał: błąd kompilacji ${nComp}, błąd w emulatorze ${nEmu} (zakładka Porównanie).${where}`,
         'err',
+        showErr,
       );
     else {
       const parts = [];
-      if (nComp) parts.push(`${nComp} z błędem kompilacji (szczegóły pod przyciskiem „Kompiluj i porównaj”)`);
+      if (nComp) parts.push(`${nComp} z błędem kompilacji`);
       if (nEmu) parts.push(`${nEmu} z błędem w emulatorze (zakładka Porównanie)`);
       U.toast(
-        `Gotowe: ${total - failed} z ${total} buildów. ${parts.join(', ')}.${overMsg ? ' ' + overMsg : ''}${measMsg}`,
+        `Gotowe: ${total - failed} z ${total} buildów. ${parts.join(', ')}.${where}${overMsg ? ' ' + overMsg : ''}${measMsg}`,
         'err',
+        showErr,
       );
     }
   }
@@ -649,19 +688,28 @@
   }
   CL.App.reanalyze = reanalyze;
 
+  /** Etykieta każdego przycisku uruchamiającego porównanie (pasek, nagłówek, puste stany, Przegląd). */
+  function runLabel() {
+    const p = S.progress;
+    return S.running
+      ? p && p.phase === 'sim'
+        ? 'Symuluję…'
+        : 'Kompiluję…'
+      : R.helper.online
+        ? 'Kompiluj i porównaj'
+        : 'Pokaż wyniki demo';
+  }
   function renderRunbar() {
+    U.$$('[data-runall]').forEach((b) => {
+      b.disabled = S.running;
+      b.textContent = runLabel();
+    });
     U.$$('.runbar').forEach((el) => {
       const p = S.progress;
       const btn = el.querySelector('button.run');
       if (btn) {
         btn.disabled = S.running;
-        btn.textContent = S.running
-          ? p && p.phase === 'sim'
-            ? 'Symuluję…'
-            : 'Kompiluję…'
-          : R.helper.online
-            ? 'Kompiluj i porównaj'
-            : 'Pokaż wyniki demo';
+        btn.textContent = runLabel();
       }
       const pr = el.querySelector('.prog');
       if (pr) {
@@ -713,6 +761,7 @@
   // ------------------------------------------------------------------ init
   async function init() {
     U.initTips();
+    U.initModalFocus();
     const nav = U.$('.tabs');
     // panel nawigacji z grupami i ikonami, paleta poleceń, motyw, skróty (shell.js)
     CL.Shell.init();
@@ -746,6 +795,10 @@
       if (g) {
         e.preventDefault();
         setTab(g.dataset.go);
+      }
+      if (e.target.closest('[data-runall]')) {
+        e.preventDefault();
+        runAll();
       }
       const lg = e.target.closest('[data-log]');
       if (lg) {

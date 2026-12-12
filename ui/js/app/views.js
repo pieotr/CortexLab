@@ -78,8 +78,12 @@
   function benchNames() {
     return CL.Insights ? CL.Insights.benchNames() : [];
   }
-  function noResults(el, what) {
-    el.innerHTML = `<div class="band"><div class="emptybig"><h2>${esc(what)}</h2><p>Najpierw uruchom porównanie w zakładce <button class="lnk" data-go="kod">Kod</button> (Ctrl+Enter).</p></div></div>`;
+  /** Wspólny pusty stan zakładek z wynikami: tytuł, co się tu pojawi, główna akcja. */
+  function emptyState(title, what) {
+    return `<div class="band"><div class="emptybig"><h2>${esc(title)}</h2><p>${what}</p><p class="emptyact"><button class="btn pri" data-runall>${esc(A.runLabel())}</button><span class="muted">albo Ctrl+Enter w dowolnej zakładce</span></p></div></div>`;
+  }
+  function noResults(el, title, what) {
+    el.innerHTML = emptyState(title, what || 'Wyniki pojawią się po kompilacji i uruchomieniu wszystkich buildów.');
   }
   function benchPicker() {
     const n = benchNames();
@@ -121,7 +125,7 @@
     </div>
     <div class="ws-grid">
       <div class="pane edpane">
-        <div class="vtabs" role="tablist">${S.variants.map((v, i) => `<button class="vt${i === S.av ? ' on' : ''}" data-v="${i}" style="--c:${SER[i % 8]}"><i></i><b>${esc(v.id)}</b> <span class="vn" data-ren="${i}" title="Dwuklik: zmień nazwę">${esc(v.name)}</span>${v.core ? `<span class="tag core">${esc(CL.Timing.CORES[v.core].short)}</span>` : ''}${S.variants.length > 1 ? `<span class="x" data-del="${i}" title="Usuń wariant" aria-label="Usuń wariant">×</span>` : ''}</button>`).join('')}
+        <div class="vtabs" role="tablist" aria-label="Warianty kodu">${S.variants.map((v, i) => `<button class="vt${i === S.av ? ' on' : ''}" role="tab" aria-selected="${i === S.av}" data-v="${i}" style="--c:${SER[i % 8]}"><i></i><b>${esc(v.id)}</b> <span class="vn" data-ren="${i}" title="Dwuklik: zmień nazwę">${esc(v.name)}</span>${v.core ? `<span class="tag core">${esc(CL.Timing.CORES[v.core].short)}</span>` : ''}${S.variants.length > 1 ? `<span class="x" data-del="${i}" title="Usuń wariant" aria-label="Usuń wariant">×</span>` : ''}</button>`).join('')}
           <button class="vt add" id="addVar" title="Nowy wariant (kopia aktywnego)">+ wariant</button>
           <label class="vcore" data-tip="Domyślnie wariant kompiluje się dla rdzeni z zaznaczonych konfiguracji. Możesz go przypiąć do jednego rdzenia, np. A na M4F, a B na M0 z tymi samymi flagami.">Rdzeń wariantu ${esc(vv.id)} <select id="vCore"><option value="">wg konfiguracji</option>${CL.Timing.CORE_ORDER.map((id) => `<option value="${id}"${vv.core === id ? ' selected' : ''}>${esc(CL.Timing.CORES[id].name)}</option>`).join('')}</select></label></div>
         <div class="ftabs">${vv.files.map((f, i) => `<button class="ft${S.fileMode === 'code' && i === S.af ? ' on' : ''}" data-f="${i}">${esc(f.name)}${vv.files.length > 1 ? `<span class="x" data-fdel="${i}" aria-label="Usuń plik">×</span>` : ''}</button>`).join('')}
@@ -133,6 +137,8 @@
         <div class="edfoot" id="edfoot"></div>
       </div>
       <div class="side">
+        ${S.runError ? `<div class="panel failp" role="alert"><h3>Kompilacja przerwana</h3><pre class="log">${esc(S.runError)}</pre><p class="muted">Wyniki poniżej pochodzą z poprzedniego uruchomienia.</p></div>` : ''}
+        ${S.results ? failPanel() : ''}
         <div class="panel cfgp" id="cfgPanel">${cfgHtml(vv)}</div>
         <div class="panel">
           <h3>Rdzenie</h3>
@@ -157,8 +163,7 @@
             <button class="btn" id="cAdd">Dodaj</button></div>
         </div>
         <div class="runbar panel"><button class="btn pri run" id="runBtn">Kompiluj i porównaj</button><div class="prog"></div></div>
-        ${S.runError ? `<div class="panel failp" role="alert"><h3>Kompilacja przerwana</h3><pre class="log">${esc(S.runError)}</pre><p class="muted">Wyniki poniżej pochodzą z poprzedniego uruchomienia.</p></div>` : ''}
-        ${S.results ? failPanel() + miniResults() : ''}
+        ${S.results ? miniResults() : ''}
       </div>
     </div>
   </section>`;
@@ -1208,12 +1213,19 @@
     const b0 = M(best[0]);
     const slow = rk.slowest;
     const ratio = val(slow) / val(b0);
+    // odniesienie: build bazowy, jak w Porównaniu i Przeglądzie
+    const bk = ks.includes(S.base) ? S.base : ks[0];
+    const xb = val(M(bk)) / val(b0);
     const vs =
       best.length < 2
         ? 'Jeden build: nie ma z czym porównać.'
-        : ratio > 1.05
-          ? `${U.fmt(ratio, 1)}× szybciej niż najwolniejszy (${esc(slow.label)})`
-          : 'Wszystkie buildy prawie tak samo szybkie (różnica do 5%).';
+        : ratio <= 1.05
+          ? 'Wszystkie buildy prawie tak samo szybkie (różnica do 5%).'
+          : bk === best[0]
+            ? 'To build bazowy.'
+            : xb > 1.005
+              ? `${I.fmtX(xb)}× szybciej niż bazowy ${esc(M(bk).label)}`
+              : `Tyle samo co bazowy ${esc(M(bk).label)}.`;
     return `<div class="panel mini"><h3>Ostatni wynik ${S.results.demo ? '<span class="tag">demo</span>' : ''}</h3>
     <p class="big">${esc(b0.label)}<br><b>${U.fmt(b0.cyc)}</b> ${U.plw(b0.cyc, 'cykl', 'cykle', 'cykli')} <span class="muted">· ${U.fmtUs(b0.cyc, b0.mhz)} @ ${b0.mhz} MHz</span></p>
     <p class="muted">${vs}</p>
@@ -1327,7 +1339,7 @@
     if (!big.length) return '';
     const p = big[0];
     const opq = S.results.opaque;
-    const sp = p.r >= 1 ? `×${U.fmt(p.r, 2)} szybciej` : `${U.fmt(1 / p.r, 2)}× wolniej`;
+    const sp = p.r >= 1 ? `${U.fmt(p.r, 2)}× szybciej` : `${U.fmt(1 / p.r, 2)}× wolniej`;
     return `<div class="callout"><b>-flto: ${esc(sp)} (${esc(p.m.label)} vs bez LTO).</b> ${
       p.inlined
         ? `W buildzie z LTO funkcji <code>${esc(p.fn)}</code> nie ma jako osobnego symbolu: kompilator wstawił ją do <code>main</code> z harnessu. `
@@ -1341,7 +1353,12 @@
 
   // =================================================================== PORÓWNANIE
   V.porownanie = (el) => {
-    if (!S.results) return noResults(el, 'Porównanie czasu i rozmiaru');
+    if (!S.results)
+      return noResults(
+        el,
+        'Porównanie czasu i rozmiaru',
+        'Tu pojawi się czas wykonania i rozmiar kodu każdego buildu.',
+      );
     const I = CL.Insights;
     const ks = keysOk();
     const all = S.results.order;
@@ -1368,7 +1385,8 @@
     // pary różniące się tylko -flto albo soft-float: ten sam wariant, rdzeń, poziom optymalizacji i flagi (I.pairs)
     const pr = I.pairs(ms);
     const tp = ms.reduce((a, m) => a + m.tPass, 0),
-      tt = ms.reduce((a, m) => a + m.tTot, 0);
+      tt = ms.reduce((a, m) => a + m.tTot, 0),
+      nAll = S.results.order.filter((k) => M(k)).length;
     const cykli = (n) => U.pl(n, 'cykl', 'cykle', 'cykli');
     const ratio = tm(base) / tm(best);
     const finding =
@@ -1377,20 +1395,24 @@
         : ratio < 1.005
           ? `Bazowy ${base.label} jest równie szybki jak najszybszy ${best.label}`
           : `${best.v.id} (${best.v.name}) z ${best.c.label}: ${U.fmt(ratio, 2)}× szybciej niż bazowy ${base.label}`;
-    const ltoKpi = pr.lto
-      ? pr.lto.geo >= 0.995
-        ? '×' + U.fmt(pr.lto.geo, 2)
-        : U.fmt(1 / pr.lto.geo, 2) + '× wolniej'
-      : '–';
+    // w kafelku sama krotność („1,03×”), słowo „szybciej/wolniej” w podpisie: długie wartości się nie mieszczą
+    const fx = (r) => U.fmt(r, r >= 10 ? 1 : 2);
+    const lto = pr.lto
+      ? Math.abs(pr.lto.geo - 1) < 0.005
+        ? { b: '=', w: 'bez różnicy' }
+        : pr.lto.geo > 1
+          ? { b: fx(pr.lto.geo) + '×', w: 'szybciej' }
+          : { b: fx(1 / pr.lto.geo) + '×', w: 'wolniej' }
+      : { b: '–', w: '' };
     const sg = pr.soft ? pr.soft.geo : null;
-    const softKpi =
+    const soft =
       sg == null
-        ? '–'
+        ? { b: '–', w: '' }
         : Math.abs(sg - 1) < 0.01
-          ? 'bez różnicy'
+          ? { b: '=', w: 'bez różnicy' }
           : sg > 1
-            ? U.fmt(sg, sg >= 10 ? 1 : 2) + '× wolniej'
-            : U.fmt(1 / sg, 2) + '× szybciej';
+            ? { b: fx(sg) + '×', w: 'wolniej' }
+            : { b: fx(1 / sg) + '×', w: 'szybciej' };
     el.innerHTML = `
   <section class="band">
     <div class="head2"><div><h1>${esc(finding)}</h1><p class="lede">${U.pl(ms.length, 'build', 'buildy', 'buildów')}, benchmark „${esc(best.bench.name)}”, modele: ${esc([...new Set(ms.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag" title="Przykłady skompilowane wcześniej clangiem z uproszczoną biblioteką C i soft-float CortexLab (bez newlib i libgcc). Czasy programowych funkcji float/double różnią się od buildów GCC.">dane demo (clang)</span>' : ''} · toolchain: ${esc(S.results.toolchain ? S.results.toolchain.banner : '?')}</p><p class="jump"><button class="lnk" id="toAllT" data-tip="Tabela pod wykresami: każdy build z przejściem do Potoku, ELF, różnic względem bazowego i logu kompilacji.">Wszystkie buildy: tabela z przejściem do Potoku i ELF ↓</button></p></div>
@@ -1399,10 +1421,10 @@
     <div class="kpis">
       <div class="kpi"><span>Najszybciej</span>${mixed ? `<b>${U.fmtUs(best.cyc, best.mhz)}</b><small>${cykli(best.cyc)} przy ${best.mhz} MHz · ${esc(best.label)}</small>` : `<b>${U.fmt(best.cyc)}</b><small>${U.plw(best.cyc, 'cykl', 'cykle', 'cykli')} · ${U.fmtUs(best.cyc, best.mhz)} · ${esc(best.label)}</small>`}</div>
       <div class="kpi"><span>Najmniejszy flash</span><b>${U.fmtB(small.flash)}</b><small>${esc(small.label)}</small></div>
-      <div class="kpi"><span>-flto vs bez LTO</span><b>${ltoKpi}</b><small>${pr.lto ? `średnio (geom.), ${U.pl(pr.lto.n, 'para', 'pary', 'par')}: ten sam rdzeń i flagi` : 'brak par do porównania'}</small></div>
-      <div class="kpi"><span>soft-float vs FPU</span><b>${softKpi}</b><small>${sg == null ? 'dodaj konfigurację soft-float' : Math.abs(sg - 1) < 0.01 ? 'mierzony kod nie liczy na liczbach zmiennoprzecinkowych' : S.results.toolchain && S.results.toolchain.kind === 'clang' ? 'clang: uproszczony soft-float CortexLab, nie libgcc' : 'ten sam kod bez sprzętowego FPU'}</small></div>
+      <div class="kpi"><span>-flto względem bez LTO</span><b>${lto.b}</b><small>${pr.lto ? `<span class="kw">${lto.w}</span>, średnio (geom.) z ${U.pl(pr.lto.n, 'pary', 'par', 'par')} o tym samym rdzeniu i flagach` : 'brak par do porównania'}</small></div>
+      <div class="kpi"><span>soft-float względem FPU</span><b>${soft.b}</b><small>${sg == null ? 'dodaj konfigurację soft-float' : Math.abs(sg - 1) < 0.01 ? 'mierzony kod nie liczy na liczbach zmiennoprzecinkowych' : `<span class="kw">${soft.w}</span>, ${S.results.toolchain && S.results.toolchain.kind === 'clang' ? 'clang: uproszczony soft-float CortexLab, nie libgcc' : 'ten sam kod bez sprzętowego FPU'}`}</small></div>
       ${CL.Outputs ? CL.Outputs.kpiHtml() : ''}
-      <div class="kpi${tp < tt ? ' bad' : ''}"><span>Testy</span><b>${tt ? tp + '/' + tt : '–'}</b><small>${!tt ? 'brak testów (wyjścia i tak są porównywane)' : tp < tt ? '<button class="lnk" data-go="testy">są błędy w niektórych buildach →</button>' : 'wszystkie przechodzą'}</small></div>
+      <div class="kpi${tp < tt ? ' bad' : ''}"><span>Testy</span><b>${tt ? tp + '/' + tt : '–'}</b><small>${!tt ? 'brak testów (wyjścia i tak są porównywane)' : tp < tt ? '<button class="lnk" data-go="testy">są błędy w niektórych buildach →</button>' : ms.length < nAll ? `przechodzą w ${ms.length} z ${U.pl(nAll, 'buildu', 'buildów', 'buildów')}, reszta bez wyniku` : 'wszystkie przechodzą'}</small></div>
     </div>
     ${CL.Outputs ? CL.Outputs.alertHtml() : ''}
     ${ltoNote(ms)}
@@ -1426,7 +1448,7 @@
           // wykonany bez błędu, ale bez pomiaru: poza rankingiem; ELF pokaże, co zostało z mierzonego kodu
           return `<tr class="fail over"><td>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td colspan="10">${m.cyc == null ? 'brak pomiaru: program nie przeszedł przez okno benchmarku' : 'pusty pomiar: 0 cykli w oknie benchmarku (kompilator usunął albo wyliczył mierzony kod)'} <button class="lnk" data-elf="${esc(k)}">ELF</button> <button class="lnk" data-log="${esc(k)}">log</button></td></tr>`;
         const d = tm(m) / tm(base);
-        return `<tr class="${k === S.sel ? 'sel' : ''}" data-row="${esc(k)}"><td><i class="sw" style="background:${SER[vIndex(m.v.id) % 8]}"></i>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td class="n">${U.fmt(m.cyc)}</td><td class="n">${U.fmtUs(m.cyc, m.mhz)}</td><td class="n ${d && d < 0.98 ? 'good' : d > 1.02 ? 'badt' : ''}">${d ? (d < 1 ? '×' + U.fmt(1 / d, 2) + ' ↑' : U.fmt(d, 2) + '× ↓') : ''}</td><td class="n">${U.fmt(m.ins)}</td><td class="n">${U.fmt(m.ins / m.cyc, 2)}</td><td class="n">${U.pct(m.stall, m.cyc)}</td><td class="n">${U.fmtB(m.flash)}</td><td class="n">${U.fmtB(m.ram)}</td><td class="n ${m.tPass < m.tTot ? 'badt' : ''}">${m.tPass}/${m.tTot}</td><td><button class="lnk" data-pipe="${esc(k)}">potok</button> <button class="lnk" data-elf="${esc(k)}" title="Analiza ELF: kod C z kosztem linii, gorące miejsca i sugestie">ELF</button>${base && k !== base.key && A.openElfDiff ? ` <button class="lnk" data-elfdiff="${esc(k)}" title="${esc(`Co się zmieniło w kodzie maszynowym względem bazowego buildu ${base.label}: pętle, wstawione funkcje, wywołania, rozmiar i cykle`)}">różnice</button>` : ''} <button class="lnk" data-log="${esc(k)}">log</button></td></tr>`;
+        return `<tr class="${k === S.sel ? 'sel' : ''}" data-row="${esc(k)}"><td><i class="sw" style="background:${SER[vIndex(m.v.id) % 8]}"></i>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td class="n">${U.fmt(m.cyc)}</td><td class="n">${U.fmtUs(m.cyc, m.mhz)}</td><td class="n ${d && d < 0.98 ? 'good' : d > 1.02 ? 'badt' : ''}">${!d ? '' : Math.abs(d - 1) < 0.005 ? '<span class="muted" data-tip="tyle samo co build bazowy">=</span>' : d < 1 ? CL.Insights.fmtX(1 / d) + '× ↑' : CL.Insights.fmtX(d) + '× ↓'}</td><td class="n">${U.fmt(m.ins)}</td><td class="n">${U.fmt(m.ins / m.cyc, 2)}</td><td class="n">${U.pct(m.stall, m.cyc)}</td><td class="n">${U.fmtB(m.flash)}</td><td class="n">${U.fmtB(m.ram)}</td><td class="n ${m.tPass < m.tTot ? 'badt' : ''}">${m.tPass}/${m.tTot}</td><td><button class="lnk" data-pipe="${esc(k)}">potok</button> <button class="lnk" data-elf="${esc(k)}" title="Analiza ELF: kod C z kosztem linii, gorące miejsca i sugestie">ELF</button>${base && k !== base.key && A.openElfDiff ? ` <button class="lnk" data-elfdiff="${esc(k)}" title="${esc(`Co się zmieniło w kodzie maszynowym względem bazowego buildu ${base.label}: pętle, wstawione funkcje, wywołania, rozmiar i cykle`)}">różnice</button>` : ''} <button class="lnk" data-log="${esc(k)}">log</button></td></tr>`;
       })
       .join('')}
     </tbody></table></div></div>
@@ -1719,7 +1741,7 @@
         )
         .join('');
     const m = U.$('#modal');
-    m.innerHTML = `<div class="dlg wide" role="dialog" aria-modal="true" aria-labelledby="logT"><h2 id="logT">Log: ${esc(key)}</h2>${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}${first ? `<h3>Pierwsze błędy</h3><pre class="log">${esc(first)}</pre>` : ''}${fixHtml}${und.length ? `<p>Niezdefiniowane symbole: <code>${esc(und.join(', '))}</code>. Kod je wywołuje, ale żaden plik ich nie definiuje: dodaj plik z definicją (+ plik) albo usuń wywołanie.</p>` : ''}<h3>Komunikaty kompilatora</h3><pre class="log">${esc(b.log || '(brak)')}</pre><details><summary>Polecenia kompilatora</summary><pre class="log">${esc((b.cmds || []).join('\n\n') || '(dane demo — brak poleceń)')}</pre></details>${b.run && b.run.periph ? `<p class="note">Kod odwołał się ${b.run.periph}× do peryferiów (0x4000_0000+). W emulatorze odczyty dają 0, a zapisy są ignorowane.</p>` : ''}<div class="row end"><button class="btn pri" data-close>Zamknij</button></div></div>`;
+    m.innerHTML = `<div class="dlg wide" role="dialog" aria-modal="true" aria-labelledby="logT"><h2 id="logT">Log: ${esc(A.buildLabel ? A.buildLabel(key) : key)}</h2>${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}${first ? `<h3>Pierwsze błędy</h3><pre class="log">${esc(first)}</pre>` : ''}${fixHtml}${und.length ? `<p>Niezdefiniowane symbole: <code>${esc(und.join(', '))}</code>. Kod je wywołuje, ale żaden plik ich nie definiuje: dodaj plik z definicją (+ plik) albo usuń wywołanie.</p>` : ''}<h3>Komunikaty kompilatora</h3><pre class="log">${esc(b.log || '(brak)')}</pre><details><summary>Polecenia kompilatora</summary><pre class="log">${esc((b.cmds || []).join('\n\n') || '(dane demo — brak poleceń)')}</pre></details>${b.run && b.run.periph ? `<p class="note">Kod odwołał się ${b.run.periph}× do peryferiów (0x4000_0000+). W emulatorze odczyty dają 0, a zapisy są ignorowane.</p>` : ''}<div class="row end"><button class="btn pri" data-close>Zamknij</button></div></div>`;
     U.$$('[data-xfix]', m).forEach(
       (btn) =>
         (btn.onclick = () => {
@@ -1953,9 +1975,15 @@
   }
 
   V.potok = (el) => {
-    if (!S.results) return noResults(el, 'Potok i przestoje');
+    if (!S.results)
+      return noResults(
+        el,
+        'Potok i przestoje',
+        'Tu pojawi się podział cykli na wykonanie i przestoje potoku, instrukcja po instrukcji.',
+      );
     const ks = keysOk();
-    if (!ks.length) return noResults(el, 'Brak udanych buildów');
+    if (!ks.length)
+      return (el.innerHTML = `<section class="band"><h1>Żaden build nie dał wyników</h1><p class="lede">Wszystkie buildy skończyły się błędem kompilacji albo wykonania. Szczegóły w zakładce <button class="lnk" data-go="porownanie">Porównanie</button>.</p></section>`);
     if (!S.pipe.key || !ks.includes(S.pipe.key))
       S.pipe = { key: ks.includes(S.sel) ? S.sel : ks[0], bench: S.benchIdx, start: 0, trace: null, func: null };
     const ps = pipeState();
@@ -2549,7 +2577,12 @@
 
   // =================================================================== TESTY
   V.testy = (el) => {
-    if (!S.results) return noResults(el, 'Testy i zgodność wyników we wszystkich konfiguracjach');
+    if (!S.results)
+      return noResults(
+        el,
+        'Testy i zgodność wyników',
+        'Tu pojawi się wynik każdego testu w każdej konfiguracji kompilatora i rdzenia.',
+      );
     const O = CL.Outputs;
     const keys = S.results.order.filter((k) => M(k));
     const okKeys = keys.filter((k) => M(k).ok);
@@ -2700,5 +2733,5 @@
   }
 
   CL.Views = V;
-  CL.ViewsHelpers = { M, keysOk, save, esc, vIndex };
+  CL.ViewsHelpers = { M, keysOk, save, esc, vIndex, errExcerpt, emptyState };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

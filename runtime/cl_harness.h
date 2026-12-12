@@ -91,6 +91,23 @@ extern volatile uint32_t cl__bench_t0[16];
 #define CL_OUTPUT_F64(name, p, n) CL_OUTPUT(name, p, n, 4)
 #define CL_LOG(str) CL__SIM1(0x60, (str))
 
+/* ---------------- dokładność (rozrzut błędów względem wzorca) ----------------
+ * Harness dokładności woła mierzoną funkcję w pętli. CL_ACC_NEXT(): emulator wpisuje dane kolejnej iteracji do
+ * buforów cl_acc_* i zwraca 1 (0 = koniec); CL_ACC_DONE(): emulator czyta wyniki. Na płytce pętla się nie wykonuje. */
+#ifdef CL_SIM
+static inline uint32_t cl__acc_next(void)
+{
+  register uint32_t _cl_r0 __asm("r0") = 0;
+  __asm volatile ("bkpt #0x70" : "+r"(_cl_r0) :: "memory");
+  return _cl_r0;
+}
+#  define CL_ACC_NEXT() cl__acc_next()
+#  define CL_ACC_DONE() CL__SIM0(0x71)
+#else
+#  define CL_ACC_NEXT() 0u
+#  define CL_ACC_DONE() ((void)0)
+#endif
+
 /* ---------------- zapis "z zewnątrz" (ISR / DMA / debugger / bootloader) ---------------- */
 #define SIM_EXTERNAL_WRITE(name_str, value) CL__SIM4(0x20, (name_str), (value), 4, 0)
 

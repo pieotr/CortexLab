@@ -53,11 +53,11 @@ W zakładce **Ustawienia**:
 
 ## Nawigacja
 
-Zakładki są w panelu po lewej, w grupach: **Pomiar** (Kod, Przegląd, Porównanie, Analiza, Wyjścia, Potok,
-Przerwania, Testy), **Optymalizacja** (Sugestie, Optymalizator), **Twój projekt** (Projekt, ELF) i **Wiedza**
-(CMSIS-DSP, Instrukcje, Nauka), na końcu Ustawienia. Ctrl+B zwija panel do ikon; poniżej 900 px szerokości panel jest
-poziomym paskiem pod nagłówkiem. Przycisk **Kompiluj i porównaj** i postęp kompilacji są w nagłówku na każdej
-zakładce. Obok jest przełącznik jasnego i ciemnego motywu (zapamiętywany w przeglądarce).
+Zakładki są w panelu po lewej, w grupach: **Pomiar** (Kod, Przegląd, Porównanie, Analiza, Wyjścia, Dokładność,
+Potok, Przerwania, Testy), **Optymalizacja** (Sugestie, Optymalizator), **Twój firmware** (Firmware, ELF)
+i **Wiedza** (CMSIS-DSP, Instrukcje, Nauka), na końcu Ustawienia. Ctrl+B zwija panel do ikon; poniżej 900 px
+szerokości panel jest poziomym paskiem pod nagłówkiem. Przycisk **Kompiluj i porównaj** i postęp kompilacji są
+w nagłówku na każdej zakładce. Obok jest przełącznik jasnego i ciemnego motywu (zapamiętywany w przeglądarce).
 
 **Paleta poleceń** (Ctrl+K albo pole „Szukaj i polecenia” w nagłówku) przeszukuje zakładki, polecenia (uruchomienie,
 motyw, panel), przykłady, buildy ostatniego porównania (otwiera Potok buildu), grupy instrukcji (np. „smlad”) i funkcje
@@ -300,6 +300,58 @@ wypisany przez `printf` (stdout) i pliki zapisane przez `fopen` + `fprintf`/`fwr
 Status wyjść widać też w Porównaniu (kafelek „Wyjścia między buildami” i ostrzeżenie nad wykresami), w zakładce
 Testy i pod przyciskiem „Kompiluj i porównaj”.
 
+## Zakładka Dokładność
+
+Porównuje rozrzut błędów kilku implementacji tej samej funkcji, np. wersji q15, float i CMSIS-DSP, z dokładnym
+wzorcem. Każda implementacja f1 liczy w emulatorze, tak jak w porównaniu czasu. Wzorzec f0 to funkcja w C, którą
+piszesz sam: liczy to samo w typie `cl_real` (binary128, 113 bitów mantysy) na komputerze. Wzorzec może liczyć
+inaczej niż implementacja, byle dawał dokładny wynik. Dla każdego elementu każdego wyjścia aplikacja liczy statystyki
+błędu e = f1 − f0 ze wszystkich iteracji.
+
+Zakładka potrzebuje helpera i kompilatora C dla komputera (gcc, clang albo cc; na Windows MinGW-w64). Ścieżkę można
+podać w zmiennej `CORTEXLAB_HOST_CC`. Bez helpera zakładka mówi, czego brakuje.
+
+1. **Wzorzec**. Pod edytorem widać prototyp, którego oczekuje aplikacja, np.
+   `cl_real cl_ref_dot_f32(const cl_real *a, const cl_real *b, int n)`. „Wstaw szablon” wpisuje gotowy szkielet
+   z komentarzem o wejściach. Pozostaje wpisać algorytm. Dane przychodzą jako wartości rzeczywiste: element Q15 to
+   już liczba / 2¹⁵. `cl_ref.h` daje funkcje matematyczne w pełnej precyzji (`cl_sin`, `cl_cos`, `cl_atan2`,
+   `cl_sqrt`, `cl_exp`, `cl_log`, `cl_pow`…) i stałe (`CL_PI`, `CL_E`, `CL_SQRT2`). Stałą ułamkową zapisz jako
+   `CL_R(0.1)`, bo samo `0.1` ma tylko 53 bity. „Sprawdź kompilację” kompiluje wzorzec na komputerze. Wzorzec
+   z innymi typami parametrów niż prototyp kończy się błędem kompilacji, a nie cichym rzutowaniem.
+2. **Dane i formaty**. Dla każdego wejścia ustawiasz:
+   - rodzaj danych: losowe albo stałe (stałe biorą wartości z „Co mierzymy”);
+   - format stałoprzecinkowy (Q15, Q31…) dla typów całkowitych;
+   - zakres losowania.
+   Dla wyjść całkowitych ustawiasz format, w którym aplikacja zamienia wynik na liczbę rzeczywistą. Domyślnie bierze
+   format z wejścia tego samego typu. Wzorzec może dostać te same liczby co implementacja (błąd samych obliczeń) albo
+   wartości przed zaokrągleniem do formatu (błąd obliczeń i kwantyzacji wejść).
+3. **Uruchom**. Zaznacz implementacje: każdy wariant w wybranych konfiguracjach kompilatora i rdzenia. Potem ustaw
+   liczbę iteracji (do 10 mln) i kliknij „Policz rozrzut błędów”. Jedna iteracja to jedno wywołanie funkcji na nowych
+   losowych danych. Dane iteracji zależą tylko od jej numeru, więc wynik jest powtarzalny. Emulator liczy w kilku
+   wątkach przeglądarki. Każdy wątek wykonuje całe iteracje od początku do końca, a wiele iteracji liczy się
+   jednocześnie. Wzorzec liczy się równolegle na wszystkich rdzeniach komputera. Pasek postępu pokazuje etapy
+   (kompilacja, emulator, wzorzec) i szacowany czas do końca. „Przerwij” zatrzymuje obliczenia.
+
+**Wyniki** dotyczą jednego wyjścia naraz (wybór nad tabelą):
+
+- **Tabela**: średnia (stałe przesunięcie, np. z obcinania zamiast zaokrąglania), σ, RMS, największy błąd
+  bezwzględny, zakres, SNR w dB (około 6 dB na bit) i liczba nieliczb (NaN, nieskończoność). Dla wyjść
+  stałoprzecinkowych błąd można pokazać w LSB albo w wartości.
+- **Rozkład błędu**: histogram każdej implementacji. „Wspólna skala” nakłada je na jedną oś. „Każda osobno” daje
+  osobny wykres z własną osią na każdą implementację. Aplikacja wybiera ten tryb sama, gdy rozrzuty różnią się
+  więcej niż 20 razy.
+- **Błąd według elementu** (dla wyjść tablicowych): RMS, średnia albo maksimum w funkcji numeru elementu. Przy dużych
+  różnicach oś przechodzi na skalę logarytmiczną.
+- **Najgorszy przypadek**: numer iteracji z największym błędem. „Pokaż dane wejściowe” odtwarza tę iterację
+  w emulatorze i pokazuje f1, f0 oraz wejścia. „Kopiuj dane jako C” daje gotowe tablice, np. do testu w `testy.c`.
+- **Uwagi** pod nagłówkiem mówią, gdy wynik całkowity nie ma formatu, a dane są ułamkowe (ustaw format wyjścia,
+  np. Q30 dla sumy iloczynów Q15), gdy błąd sięga połowy zakresu formatu (przepełnienie, np. akumulatora int32),
+  gdy kilka implementacji daje identyczne błędy i gdy wyniki nie odpowiadają już bieżącemu kodowi, ustawieniom,
+  liczbie iteracji albo rdzeniowi wariantu.
+- **Pobierz CSV** zapisuje statystyki wszystkich implementacji i elementów.
+
+Ustawienia zakładki zapisują się w projekcie.
+
 ## Zakładka Potok
 
 Widok jednego pomiaru, od góry: co analizuję → liczby pomiaru i wybranego kodu → diagram potoku z kodem C →
@@ -389,7 +441,7 @@ z opisem parametrów. Kod z `#include "arm_math.h"` jest budowany razem z potrze
 u góry prowadzi do sekcji; przewodnik jest rozwinięty, katalog zwinięty (rozwija się sam przy wyszukiwaniu) i pokazuje
 wyniki po 40 („Pokaż kolejne”).
 
-## Zakładka Projekt
+## Zakładka Firmware
 
 Wskaż folder projektu. Obsługiwane formaty:
 

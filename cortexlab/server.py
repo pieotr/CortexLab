@@ -18,7 +18,7 @@ import traceback
 import urllib.parse
 from pathlib import Path
 
-from . import __version__, cmsis, projects, provision, settings
+from . import __version__, accuracy, cmsis, projects, provision, settings
 from .build import fragment_build
 from .cores import CORES
 from .jobs import JOBS, start
@@ -67,6 +67,8 @@ def status(refresh: bool = False) -> dict:
         "xpack": provision.xpack_platform(),
         "provision": prov.to_json() if prov else None,
         "cmsis": cmsis.status(),
+        "host_cc": accuracy.host_cc(),
+        "cpus": os.cpu_count() or 1,
     }
 
 
@@ -166,6 +168,9 @@ POST_ROUTES = {
     "/api/toolchains/default": set_default_toolchain,
     "/api/fs/list": list_dir,
     "/api/fs/read": read_file,
+    "/api/acc/check": lambda body: start("acc-check", accuracy.check, body).to_json(),
+    "/api/acc/run": lambda body: start("acc", accuracy.run_job, body).to_json(),
+    "/api/acc/drop": accuracy.drop,
 }
 
 
@@ -272,8 +277,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = self._body_length()
         if length is None:
             return None
-        path = urllib.parse.urlparse(self.path).path
+        url = urllib.parse.urlparse(self.path)
+        path = url.path
         try:
+            if path == "/api/acc/blob":  # dane trybu dokładności: surowe bajty, nie JSON
+                q = urllib.parse.parse_qs(url.query)
+                data = self.rfile.read(length) if length else b""
+                offset = int((q.get("offset") or ["0"])[0])
+                sid = (q.get("sid") or [""])[0]
+                return self._json(accuracy.put_blob(sid, (q.get("name") or [""])[0], offset, data))
             body = self._body(length)
             route = POST_ROUTES.get(path)
             if route:

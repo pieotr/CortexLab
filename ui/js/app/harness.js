@@ -4307,7 +4307,9 @@
   }
 
   /** Files for one variant to send to helper */
-  function variantFiles(variant, spec, testsCode, manualMain) {
+  /** Files of one variant's build. opts.main(rs, handlers) → {code, problems}: another cl_main.c (e.g. the accuracy
+   *  harness of CL.Acc) generated from the same resolved spec, instead of mainC / the manual harness. */
+  function variantFiles(variant, spec, testsCode, manualMain, opts) {
     const files = {};
     // plik o nazwie pliku generowanego (stary projekt; import i edytor już na to nie pozwalają): budowany jako
     // user_…, z poprawionymi #include (#line zostawia nazwę z projektu w komunikatach kompilatora)
@@ -4395,15 +4397,15 @@
         guessSpec(env.funcs.get(c.func), env)._retConst
       )
         c._retConst = true;
-    const gm = mainC(rs, tests, handlers);
-    const main = manualMain || gm.code;
+    const gm = opts && opts.main ? opts.main(rs, handlers) : mainC(rs, tests, handlers);
+    const main = (!(opts && opts.main) && manualMain) || gm.code;
     files['cl_main.c'] = pre && !/\bCL_NO_INTRINSICS\b/.test(main) ? pre + main : main;
     const problems = gm.problems.slice();
     if (ren.length)
       problems.push(
         `Nazwy plików zajęte przez pliki generowane: ${ren.map((n) => `${n} → ${[...shown].find(([, o]) => o === n)[0]}`).join(', ')} (zmień nazwy w projekcie).`,
       );
-    return { files, problems, tests, handlers, irqs: irqTable(handlers) };
+    return { files, problems, tests, handlers, irqs: irqTable(handlers), gen: gm };
   }
 
   CL.Harness = {
@@ -4446,6 +4448,8 @@
     defRange,
     typeRange,
     scalarVal,
+    bufData,
+    MAX_LEN,
     constsOf,
     guessSpec,
     syncCall,

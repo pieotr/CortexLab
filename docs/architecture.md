@@ -32,6 +32,9 @@ Zwykły JavaScript bez bundlera. Każdy plik to funkcja natychmiastowa, która d
 | | `shell.js` | powłoka interfejsu: panel zakładek w grupach z ikonami, paleta poleceń (Ctrl+K, `CL.Shell.search`), motyw jasny i ciemny, skróty klawiszowe, numer wersji (`CL.VERSION`) |
 | | `insights.js` | silnik wniosków bez interfejsu (`CL.Insights`): ranking i front Pareto, pary buildów, przestoje, rodzaje instrukcji, funkcje i pętle, cele skoków pod 4n+2, instrukcje pamięci i FPU pod 4n+2 (górna granica kary, pętle do przesunięcia), eksperymenty „co jeśli” (ten sam ELF z kopią modelu rdzenia), pewność modelu, lista wniosków |
 | | `views4.js` | zakładki Przegląd i Analiza |
+| | `accuracy.js` | tryb dokładności bez interfejsu (`CL.Acc`): plan argumentów (role, formaty Q, zakresy), harness `cl_main.c` z pętlą `CL_ACC_NEXT`/`CL_ACC_DONE`, dane iteracji z generatora zależnego tylko od ziarna i numeru iteracji, wejścia wzorca, szablon wzorca, program `cl_acc_host.c` dla komputera |
+| | `acc_worker.js` | Web Worker trybu dokładności: wykonuje w emulatorze całe iteracje z przydzielonego zakresu (`CL.Machine.loop`) i liczy wejścia wzorca; bez wątków liczy wątek główny |
+| | `views5.js` | zakładka Dokładność (`CL.AccView`): wzorzec, dane i formaty, wybór implementacji, przebieg w trzech etapach, wyniki z histogramami, błędem według elementu i najgorszym przypadkiem |
 | | `projects.js` | projekty w `localStorage`, projekt otwarty w karcie w `sessionStorage`, ostrzeżenia o innej karcie (`storage`, `BroadcastChannel`), eksport i import `.json`, import plików `.c`/`.h` |
 | | `outputs.js` | zakładka Wyjścia: zgodność wyjść wszystkich buildów (klasy z `runner.js`), podgląd wartości, tekstu i plików |
 | | `runner.js` | komunikacja z helperem, dane demo, metryki, porównanie wyjść (dopasowanie, klasy różnic, tekst) |
@@ -59,6 +62,7 @@ Pliki generowane (nie edytuj ręcznie): `ui/js/demo_data.js`, `ui/js/app/lessons
 | `cmsis.py` | indeks symboli CMSIS-DSP i kompilacja potrzebnych plików z pamięcią podręczną |
 | `projects.py` | import projektów i ich buildy |
 | `selftest.py` | autotest kompilatora |
+| `accuracy.py` | tryb dokładności: sprawdzenie i kompilacja wzorca kompilatorem komputera (`cl_real` = `__float128`, wymuszony prototyp), zapis przesłanych danych, wzorzec w kawałkach iteracji równolegle na wszystkich rdzeniach, scalanie statystyk (Welford/Chan) i histogramów |
 | `jobs.py` | zadania w tle (postęp, log, anulowanie) |
 | `settings.py`, `paths.py`, `procs.py` | ustawienia użytkownika, ścieżki, uruchamianie procesów |
 
@@ -78,6 +82,10 @@ Wszystkie odpowiedzi to JSON. Zapytania POST muszą mieć nagłówek `X-CortexLa
 | `POST /api/toolchains/add`, `/default`, `/download`, `/selftest` | dodanie ścieżki, wybór domyślnego, pobranie GCC, autotest |
 | `POST /api/fs/list`, `/api/fs/read` | przeglądarka folderów i odczyt pliku (do wyboru projektu i kompilatora) |
 | `GET /runtime/<plik>` | pliki harnessu (podgląd w UI) |
+| `POST /api/acc/check` | kompilacja wzorca trybu dokładności na komputerze; zwraca zadanie (precyzja `cl_real`, błędy kompilatora) |
+| `POST /api/acc/blob?sid&name&offset` | surowe bajty danych sesji: wejścia wzorca `in_<g>.bin` i wyniki implementacji `f1_<k>.bin`, w kawałkach do 8 MB |
+| `POST /api/acc/run` | wzorzec na przesłanych wejściach i statystyki e = f1 − f0 dla każdego elementu każdego wyjścia; zwraca zadanie |
+| `POST /api/acc/drop` | usunięcie danych sesji |
 
 Żądanie buildu:
 
@@ -107,12 +115,25 @@ liczone jako instrukcje (`run.ins` też ich nie zawiera; jest ich `run.bkpts`) i
 | 0x50 | wyjście danych (`CL_OUTPUT_*`) |
 | 0x60 | komunikat tekstowy (`CL_LOG`) |
 | 0x61 / 0x62 / 0x63 | `_write(fd, bufor, długość)` / `_open(nazwa, flagi)` → fd / `_close(fd)`: `printf` i pliki z newlib |
+| 0x70 / 0x71 | tryb dokładności: dane następnej iteracji, R0 = 1 albo 0 na końcu (`CL_ACC_NEXT`) / wyniki iteracji gotowe (`CL_ACC_DONE`) |
 
 `cl_harness.c` definiuje słabe (`weak`) `_write`, `_open`, `_close`, `_read`, `_lseek`, `_isatty` i `_fstat`, gdy
 kompilator ma newlib, więc własne `syscalls.c` projektu ma pierwszeństwo, a nieużywane funkcje wycina
 `--gc-sections`. Emulator zbiera stdout, stderr i zapisane pliki (do 1 MiB każdy) w `run.files`.
 
 Bez `CL_SIM` te same makra mierzą czas licznikiem `DWT->CYCCNT`, więc benchmark można uruchomić na płytce.
+
+### Tryb dokładności
+
+Implementacja f1 jest tym samym kodem co w porównaniu czasu, ale z innym `cl_main.c`. Pętla
+`while (CL_ACC_NEXT()) { wywołanie; CL_ACC_DONE(); }` przy każdym `CL_ACC_NEXT` dostaje od emulatora dane kolejnej
+iteracji w buforach `cl_acc_*`, a przy `CL_ACC_DONE` emulator odczytuje wyniki. Dane iteracji i pochodzą
+z generatora sfc32 z ziarnem zależnym od i, więc dowolny wątek liczy dowolną iterację z tym samym wynikiem.
+Przeglądarka dzieli iteracje między Web Workery (`acc_worker.js`): każdy wykonuje całe iteracje, a wiele iteracji
+liczy się naraz. Surowe wyniki trafiają do helpera przez `/api/acc/blob`. Wzorzec f0 to program na komputerze:
+`runtime/host/cl_ref.h` (typ `cl_real` i funkcje matematyczne w pełnej precyzji), `runtime/host/cl_acc_host.h`
+(odczyt danych, statystyki, histogramy), wygenerowany `cl_acc_host.c` i `wzorzec.c` użytkownika. `accuracy.py`
+uruchamia go równolegle na kawałkach iteracji i scala statystyki.
 
 ### Pomiar benchmarku
 

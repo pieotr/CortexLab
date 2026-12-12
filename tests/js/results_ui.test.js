@@ -271,8 +271,8 @@ test('Porównanie: -flto pairs on one core only, ranking by time with mixed core
   }
   const geo = Math.exp(same.reduce((a, x) => a + Math.log(x), 0) / same.length);
   const por = draw('porownanie');
-  const kpi = (por.match(/-flto vs bez LTO<\/span><b>(.*?)<\/b>/) || [])[1];
-  assert.equal(kpi, '×' + U.fmt(geo, 2));
+  const kpi = (por.match(/-flto względem bez LTO<\/span><b>(.*?)<\/b>/) || [])[1];
+  assert.equal(kpi, U.fmt(geo >= 1 ? geo : 1 / geo, 2) + '×');
   // ranking czasu: najszybszy w Porównaniu ten sam co w Przeglądzie
   await run('cm_dot');
   const fastest = I.ranking().fastest;
