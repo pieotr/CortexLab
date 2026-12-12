@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 from .paths import IS_WIN
 
@@ -50,16 +50,26 @@ def stop_all() -> None:
 atexit.register(stop_all)
 
 
-def run(cmd: Sequence[str], cwd=None, timeout: float = 600, env=None) -> tuple[int, str, float]:
+#: How often a running program is checked against ``run(stop=…)``.
+_STOP_POLL = 0.2
+
+
+def run(
+    cmd: Sequence[str], cwd=None, timeout: float = 600, env=None, stop: Callable[[], bool] | None = None
+) -> tuple[int, str, float]:
     """Run ``cmd`` and return ``(exit code, stdout + stderr, seconds)``.
 
     Programs (or working folders) that do not exist return exit code 127, programs that cannot be executed
     (no execute permission, a file for another system) 126 and timeouts 124, so callers never have to catch
     subprocess exceptions. On a timeout the whole process tree is killed, not only the compiler driver.
+    ``stop`` (e.g. ``lambda: job.cancel``) is checked while the program runs: when it returns true, the tree is
+    killed and the exit code is ``STOPPED``.
     """
     args = [str(c) for c in cmd]
     if _STOPPING.is_set():
         return STOPPED, f"Przerwano: CortexLab kończy pracę (nie uruchomiono {args[0] if args else '?'})", 0.0
+    if stop is not None and stop():
+        return STOPPED, f"Przerwano (nie uruchomiono {args[0] if args else '?'})", 0.0
     t0 = time.time()
     try:
         proc = subprocess.Popen(
@@ -82,16 +92,45 @@ def run(cmd: Sequence[str], cwd=None, timeout: float = 600, env=None) -> tuple[i
     try:
         if _STOPPING.is_set():  # stop_all ran between the check above and the start
             _kill_tree(proc)
-        return _wait(proc, args, timeout, t0)
+        return _wait(proc, args, timeout, t0, stop)
     finally:
         with _LIVE_LOCK:
             _LIVE.discard(proc)
 
 
-def _wait(proc: subprocess.Popen, args: list[str], timeout: float, t0: float) -> tuple[int, str, float]:
-    """Output and exit code of a started ``proc``; the tree is killed on a timeout or an exception."""
+def _communicate(proc: subprocess.Popen, timeout: float, stop: Callable[[], bool] | None) -> tuple[str, str] | None:
+    """``proc.communicate`` that also ends when ``stop()`` becomes true (then the result is ``None``).
+
+    A ``TimeoutExpired`` from a short wait is retried: ``communicate`` keeps the output read so far.
+    """
+    if stop is None:
+        return proc.communicate(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        try:
+            return proc.communicate(timeout=max(0.0, min(_STOP_POLL, left)))
+        except subprocess.TimeoutExpired:
+            if left <= _STOP_POLL:
+                raise
+            if stop():
+                return None
+
+
+def _wait(
+    proc: subprocess.Popen, args: list[str], timeout: float, t0: float, stop: Callable[[], bool] | None = None
+) -> tuple[int, str, float]:
+    """Output and exit code of a started ``proc``; the tree is killed on a timeout, a stop or an exception."""
     try:
-        out, err = proc.communicate(timeout=timeout)
+        got = _communicate(proc, timeout, stop)
+        if got is None:  # stop() asked to end the program
+            _kill_tree(proc)
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            return STOPPED, f"Przerwano: {' '.join(args)[:200]}", time.time() - t0
+        out, err = got
     except subprocess.TimeoutExpired:
         _kill_tree(proc)
         try:
@@ -152,7 +191,10 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 
 def quote_cmd(cmd: Sequence[str]) -> str:
-    """Render a command as a copy-pasteable shell line."""
+    """Render a command as a copy-pasteable line for this system's shell (cmd.exe quoting on Windows: POSIX
+    single quotes would not work there for ``C:\\Program Files\\…``)."""
+    if IS_WIN:
+        return subprocess.list2cmdline([str(c) for c in cmd])
     return " ".join(shlex.quote(str(c)) for c in cmd)
 
 
@@ -221,15 +263,25 @@ def _split_windows(line: str, strict: bool = False) -> list[str]:
     return out
 
 
+#: Device names of Windows: "nul.c" or "con.h" there would not be files (also with any extension).
+_WIN_DEVICE_RE = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)", re.I)
+
+
 def sanitize_name(text: str, limit: int = 60) -> str:
-    """Turn arbitrary text into a safe file name.
+    """Turn arbitrary text into a safe file name (the same on every system).
 
     Names longer than ``limit`` keep their extension (``.c`` stays a C source, ``.h`` a header) and the shortened
-    part ends with a hash of ``text``, so different long names stay different.
+    part ends with a hash of ``text``, so different long names stay different. Windows device names (``nul.c``)
+    get a ``_`` in front and trailing dots (which Windows drops) become ``_``.
     """
     name = re.sub(r"[^A-Za-z0-9_.-]+", "_", text) or "x"
     if not name.strip("."):  # "." i ".." wskazywałyby katalog bieżący albo nadrzędny
         name = name.replace(".", "_")
+    if _WIN_DEVICE_RE.match(name):
+        name = "_" + name
+    if name.endswith("."):
+        stem = name.rstrip(".")
+        name = stem + "_" * (len(name) - len(stem))
     if len(name) > limit:
         dot = name.rfind(".")
         suffix = name[dot:] if dot > 0 and len(name) - dot <= 10 else ""

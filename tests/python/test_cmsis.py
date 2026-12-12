@@ -59,6 +59,7 @@ class LibraryFlags(unittest.TestCase):
         flags = cmsis.lib_flags(tc, M4_O2)
         self.assertIn("-g", flags)
         self.assertIn("-ffreestanding", flags)
+        self.assertIn(str(cmsis.CLANG_RUNTIME_DIR / "include"), flags)
 
 
 if __name__ == "__main__":

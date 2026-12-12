@@ -105,6 +105,9 @@ def _common_flags(tc: dict, cfg: dict) -> list[str]:
     flags = cpu_flags(cfg, tc) + opt_flags(cfg, tc)
     flags += ["-g", "-ffunction-sections", "-fdata-sections", "-DCL_SIM=1", "-I", str(RUNTIME_DIR)]
     if tc["kind"] == "clang":
+        # without a C library: -ffreestanding keeps loops as loops (hosted clang turns the delay-line shift of the
+        # qfloat example into a memmove call to the byte-copying runtime, M4F 7667 -> 44254 cycles). It also means
+        # -fno-builtin; runtime/clang/include/string.h maps memcpy & co. to __builtin_ (memcpy(&v, p, 4) = one LDR).
         flags += ["-ffreestanding", "-fno-math-errno", "-I", str(CLANG_RUNTIME_DIR / "include")]
     return flags
 
@@ -276,8 +279,11 @@ def fragment_build(job: Job, req: dict) -> dict:
     prepared: dict[str, tuple[Path, Path, list[dict]]] = {}
     shared = list((req.get("shared") or {}).items())
     renamed: dict[str, str] = {}
+    # ids that differ only in characters a file name cannot have would share a folder and an ELF name
+    vnames = _folder_names([str(v["id"]) for v in variants], "wariantów")
+    cnames = _folder_names([str(c["id"]) for c in configs], "konfiguracji")
     for variant in variants:  # write the sources once, before the parallel builds
-        vdir = root / sanitize_name(variant["id"])
+        vdir = root / vnames[str(variant["id"])]
         src_dir = vdir / "src"
         src_dir.mkdir(parents=True, exist_ok=True)
         sources = []
@@ -298,11 +304,15 @@ def fragment_build(job: Job, req: dict) -> dict:
         vdir, src_dir, sources = prepared[variant["id"]]
         if variant.get("core") in CORES:  # variant pinned to one core
             cfg = dict(cfg, core=variant["core"])
-        res = build_bench(tc, cfg, sources, vdir / sanitize_name(cfg["id"]), include_dirs=[src_dir])
-        name = f"{sanitize_name(variant['id'])}__{sanitize_name(cfg['id'])}.elf"
+        cdir = cnames[str(cfg["id"])]
+        if job.cancel:  # cancelled in the UI: builds still waiting in the pool do not start
+            res = {"ok": False, "stage": "cancelled", "log": "Przerwano.", "cmds": []}
+        else:
+            res = build_bench(tc, cfg, sources, vdir / cdir, include_dirs=[src_dir])
+        name = f"{vnames[str(variant['id'])]}__{cdir}.elf"
         if res.get("ok"):
             job.add_file(res["elf"], name)
-        job.done += 1
+        job.advance()
         job.add_log(
             ("OK   " if res.get("ok") else "BŁĄD ")
             + f"{variant.get('name', variant['id'])} @ {cfg.get('label', cfg['id'])}"
@@ -321,4 +331,16 @@ def fragment_build(job: Job, req: dict) -> dict:
     pairs = [(v, c) for v in variants for c in configs if not v.get("only") or c["id"] in v["only"]]
     job.total = len(pairs)
     results = [f.result() for f in [POOL.submit(one, v, c) for v, c in pairs]]
+    if job.cancel:
+        raise RuntimeError("Przerwano.")
     return {"toolchain": tc, "builds": results}
+
+
+def _folder_names(ids: list[str], what: str) -> dict[str, str]:
+    """``sanitize_name`` of each id; ``RuntimeError`` when two different ids would get the same folder."""
+    try:
+        return sanitize_names(ids)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"Identyfikatory {what} muszą się różnić także po zamianie znaków specjalnych: {exc}"
+        ) from exc

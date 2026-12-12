@@ -2825,7 +2825,12 @@ def uart_self_check(text: str) -> dict:
 def reanalyze(args: argparse.Namespace, ui: Console, expected: dict, sensitivity: dict) -> int:
     """--reanalyze REPORT.json: decode and compare the raw block of a saved report again."""
     old = load_json(args.reanalyze)
-    rawd = old["raw"]
+    rawd = old.get("raw") if isinstance(old, dict) else None
+    if not isinstance(rawd, dict) or "block" not in rawd:
+        raise CalibError(
+            f"{args.reanalyze}: brak surowego bloku pomiaru (klucz „raw”). --reanalyze przyjmuje plik JSON "
+            "z pomiarem zapisany przez board.py (calib_*.json, nie .md); wskaż taki raport albo zmierz płytkę ponownie."
+        )
     keys = ("block", "names", "kern_names", "irq_names", "xnames", "func")
     raw = {k: bytes.fromhex(rawd[k]) for k in keys if k in rawd}
     raw["emulator"] = old["host"]["backend"].startswith(SimBackend.name)

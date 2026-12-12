@@ -32,7 +32,47 @@
     CLOSE: 0x63,
   };
   const FILE_LIMIT = 1 << 20; // tyle bajtów pliku/strumienia trzymamy do podglądu
+  const MEM_LIMIT = 256 * 2 ** 20; // najwięcej pamięci (wszystkie obszary ELF-u razem) dla jednego przebiegu
   const OUT_TYPES = ['f32', 'i32', 'i16', 'u32', 'f64', 'i8', 'u16', 'u8', 'i64', 'u64'];
+  // 64-bit float from two little-endian words (one scratch buffer instead of a new DataView per value)
+  const F64 = new DataView(new ArrayBuffer(8));
+  function f64of(lo, hi) {
+    F64.setUint32(0, lo, true);
+    F64.setUint32(4, hi, true);
+    return F64.getFloat64(0, true);
+  }
+  /** Zatrzymanie przez BK.FAULT (runtime/cl_startup.c). Kod 3: cl_HardFault (prawdziwy HardFault). Kod 1:
+   *  cl_Default_Handler, czyli przerwanie bez własnej procedury obsługi: IPSR mówi, który wyjątek trwa, a srcNames
+   *  (numer wyjątku → procedura podana w źródle przerwań) daje nazwę, pod którą użytkownik je dodał. */
+  function faultHalt(code, ipsr, pc, srcNames) {
+    if (code !== 1) return { kind: 'fault', msg: 'HardFault (kod ' + code + ')', pc };
+    const num = ipsr & 0x1ff;
+    if (!num)
+      return {
+        kind: 'fault',
+        msg: 'Program wywołał domyślną procedurę obsługi przerwań (Default_Handler) poza przerwaniem.',
+        pc,
+        exc: 0,
+      };
+    const src = srcNames && srcNames[num];
+    const sys = num < 16 && NV && NV.NAMES[num];
+    const name =
+      src ||
+      (num >= 16
+        ? 'IRQn ' + (num - 16) + ' (wyjątek ' + num + ')'
+        : sys
+          ? (sys === 'SVCall' ? 'SVC' : sys) + '_Handler'
+          : 'wyjątek ' + num);
+    const fix = src
+      ? 'Dodaj tę procedurę w kodzie albo usuń źródło w zakładce Przerwania.'
+      : 'Dodaj tę procedurę w kodzie albo nie włączaj tego przerwania.';
+    return {
+      kind: 'fault',
+      msg: 'Przerwanie bez procedury obsługi (Default_Handler): ' + name + '. ' + fix,
+      pc,
+      exc: num,
+    };
+  }
   function decodeText(bytes) {
     const u8 = Uint8Array.from(bytes);
     if (typeof TextDecoder !== 'undefined') return new TextDecoder('utf-8').decode(u8);
@@ -67,11 +107,30 @@
       if (last && sameBank && r[0] <= last[1] + 0x100000) last[1] = Math.max(last[1], r[1]);
       else clusters.push([r[0], r[1]]);
     }
-    for (const [lo, hi] of clusters) {
+    const regions = clusters.map(([lo, hi]) => {
       const base = lo & ~0xfff,
         end = Math.ceil((hi + 0x400) / 0x1000) * 0x1000;
-      const isFlash = base >>> 0 >= 0x08000000 && base >>> 0 < 0x10000000;
-      mem.add(base >>> 0, (end - base) >>> 0, isFlash ? 'flash' : 'ram', isFlash);
+      return [base >>> 0, (end - base) >>> 0]; // rozmiar modulo 2^32, jak zawsze (obszar do końca przestrzeni)
+    });
+    // druga linia obrony po elf.js (MAX_REGION): emulator trzyma każdy bajt obszarów w pamięci przeglądarki
+    const total = regions.reduce((s, r) => s + r[1], 0);
+    if (total > MEM_LIMIT)
+      throw new Error(
+        `Program potrzebuje ${Math.ceil(total / 2 ** 20)} MiB pamięci (sekcje i segmenty ELF), a emulator ` +
+          `mieści najwyżej ${MEM_LIMIT / 2 ** 20} MiB. Zmniejsz bufory statyczne (duże tablice globalne, .bss) ` +
+          'albo sprawdź adresy w skrypcie linkera.',
+      );
+    for (const [base, size] of regions) {
+      const isFlash = base >= 0x08000000 && base < 0x10000000;
+      try {
+        mem.add(base, size, isFlash ? 'flash' : 'ram', isFlash);
+      } catch (e) {
+        if (!(e instanceof RangeError)) throw e;
+        throw new Error(
+          `Brak pamięci na obszar ${Math.ceil(size / 2 ** 20)} MiB od 0x${base.toString(16)}. Zamknij inne karty ` +
+            'albo zmniejsz bufory statyczne programu.',
+        );
+      }
     }
     return { mem, sp0, vt };
   }
@@ -139,7 +198,8 @@
     F.forEach((f, i) => {
       for (let a = f.addr; a < f.addr + f.size; a += 2) arr[key(a)] = i;
     });
-    return (elf._fidx = { arr, key, regions: regs.length });
+    // b0, n0: the largest cluster, for the inline fast path of the instruction loop
+    return (elf._fidx = { arr, key, regions: regs.length, b0, n0 });
   }
 
   /** Sum of two snapshot differences (TM.diffSnap results); a may be null. */
@@ -354,7 +414,8 @@
         })
       : null;
     cpu.exc = exc;
-    const irqWarn = [];
+    const irqWarn = [],
+      srcNames = {}; // numer wyjątku → procedura ze źródła przerwań (komunikat o przerwaniu bez procedury obsługi)
     if (exc && irqOpts.sources)
       for (const src of irqOpts.sources) {
         let num = src.num;
@@ -367,6 +428,7 @@
           continue;
         }
         exc.addSource(Object.assign({}, src, { num }));
+        if (src.handler && !srcNames[num]) srcNames[num] = src.handler;
       }
     const fidx = funcIndex(elf);
     const F = elf.funcs;
@@ -622,12 +684,8 @@
           return (mem.r16(a) << 16) >> 16;
         case 3:
           return mem.r32(a) >>> 0;
-        case 4: {
-          const b = new DataView(new ArrayBuffer(8));
-          b.setUint32(0, mem.r32(a), true);
-          b.setUint32(4, mem.r32(a + 4), true);
-          return b.getFloat64(0, true);
-        }
+        case 4:
+          return f64of(mem.r32(a), mem.r32(a + 4));
         case 5:
           return (mem.r8(a) << 24) >> 24;
         case 6:
@@ -653,7 +711,7 @@
           c.halted = { kind: 'exit', code: r0 | 0 };
           break;
         case BK.FAULT:
-          c.halted = { kind: 'fault', msg: 'HardFault (kod ' + (r0 | 0) + ')', pc: c.pc };
+          c.halted = faultHalt(r0 | 0, c.ipsr | 0, c.pc, srcNames);
           break;
         case BK.BENCH_BEGIN: {
           const name = r1 ? mem.cstr(r1) : 'bench' + r0;
@@ -794,12 +852,6 @@
             bhi = rd32(p + 32),
             tlo = rd32(p + 36),
             thi = rd32(p + 40);
-          const f64 = (lo, hi) => {
-            const b = new DataView(new ArrayBuffer(8));
-            b.setUint32(0, lo, true);
-            b.setUint32(4, hi, true);
-            return b.getFloat64(0, true);
-          };
           const i64 = (lo, hi) => (hi | 0) * 4294967296 + (lo >>> 0);
           switch (ck.kind) {
             case 2:
@@ -808,9 +860,9 @@
               ck.tol = T.bitsf32(tlo);
               break;
             case 3:
-              ck.a = f64(alo, ahi);
-              ck.b = f64(blo, bhi);
-              ck.tol = f64(tlo, thi);
+              ck.a = f64of(alo, ahi);
+              ck.b = f64of(blo, bhi);
+              ck.tol = f64of(tlo, thi);
               break;
             case 5:
               ck.a = alo | 0;
@@ -850,7 +902,9 @@
             sz = tsize[type];
           const vals = new Array(n);
           for (let i = 0; i < n; i++) vals[i] = rdVal(type, (r1 + i * sz) >>> 0);
-          res.outputs.push({ name, type: OUT_TYPES[type], values: vals });
+          const out = { name, type: OUT_TYPES[type], values: vals };
+          if (r2 >>> 0 > n) out.total = r2 >>> 0; // obcięte: zakładka Wyjścia o tym mówi
+          res.outputs.push(out);
           break;
         }
         case BK.LOG:
@@ -895,7 +949,9 @@
     // profile-aware timer wrapper
     const fkey = fidx.key,
       fa = fidx.arr,
-      nTag = fa.length;
+      nTag = fa.length,
+      fb0 = fidx.b0,
+      fn0 = fidx.n0;
     // span tags of instructions, indexed like fa (a Map for code outside the symbol table): an instruction whose tag
     // differs from the span's runs for the first time in it. wTag / cTag: tags of the open window / measured call
     // (0 = none); copied from `win` into closure variables because this runs for every instruction.
@@ -915,6 +971,9 @@
     };
     // calls and returns: call stack of the profile (inclusive time) and the measured call of the window
     const flow = (ins, c, inCall) => {
+      // neither a branch nor a write to PC: no call and no return (a frame is popped only when the next PC is its
+      // return address, i.e. the address right after a BL/BLX, which only that BL/BLX falls through to)
+      if (!c.taken && ins.br === '') return;
       if (c.taken && (ins.br === 'bl' || ins.br === 'blxr')) {
         const tk = fkey(c.nextPC),
           tf = tk < nTag ? fa[tk] : -1;
@@ -958,8 +1017,9 @@
     };
     // instruction inside a benchmark window with detailed statistics
     const accountWin = (ins, pass, c) => {
-      const k = fkey(ins.addr),
-        inCall = cTag !== 0;
+      let k = (ins.addr - fb0) >>> 1;
+      if (k >= fn0) k = fkey(ins.addr);
+      const inCall = cTag !== 0;
       if (k < nTag) {
         if (tagW[k] !== wTag) {
           tagW[k] = wTag;
@@ -1014,7 +1074,8 @@
           return;
         }
         timer.account(ins, pass, c);
-        const k = fkey(ins.addr);
+        let k = (ins.addr - fb0) >>> 1;
+        if (k >= fn0) k = fkey(ins.addr);
         const fi = k < nTag ? fa[k] : -1;
         if (fi >= 0) self[fi] += timer.lastCost;
         flow(ins, c, false);
@@ -1134,7 +1195,7 @@
           c.halted = { kind: 'exit', code: c.r[0] | 0 };
           break;
         case BK.FAULT:
-          c.halted = { kind: 'fault', msg: 'HardFault (kod ' + (c.r[0] | 0) + ')', pc: c.pc };
+          c.halted = faultHalt(c.r[0] | 0, c.ipsr | 0, c.pc, null);
           break;
         case 0x70: {
           const go = !!opts.next(mem);

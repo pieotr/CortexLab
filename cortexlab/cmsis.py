@@ -161,6 +161,8 @@ def lib_flags(tc: dict, cfg: dict) -> list[str]:
 
     ``-g`` gives the library DWARF lines, so the pipeline view and the ELF tab can show which line of a CMSIS-DSP
     source an instruction comes from (also after LTO). It does not change the generated code.
+    With clang the library is freestanding like user code (``build._common_flags``); the 4-byte ``memcpy`` of
+    ``read_q15x2`` stays one LDR thanks to the ``__builtin_memcpy`` macro in ``runtime/clang/include/string.h``.
     """
     flags = cpu_flags(cfg, tc) + opt_flags(cfg, tc) + ["-g", "-ffunction-sections", "-fdata-sections"]
     flags += compile_flags()
@@ -175,12 +177,14 @@ _sources_hash: list[str] = []
 def sources_hash() -> str:
     """Hash of the vendored CMSIS-DSP and CMSIS-Core sources (computed once, ~20 ms).
 
-    Part of the cache key, so objects compiled from an older CMSIS-DSP are never linked after an update.
+    Part of the cache key, so objects compiled from an older CMSIS-DSP are never linked after an update. Includes
+    the headers of the minimal clang libc: CMSIS-DSP includes its string.h (memcpy as __builtin_memcpy).
     """
     with _index_lock:
         if not _sources_hash:
             digest = hashlib.sha1(VERSION_TEXT.encode())
             folders = [CMSIS_DSP_DIR / d for d in ("Source", "Include", "PrivateInclude")] + [CMSIS_CORE_INC]
+            folders.append(CLANG_RUNTIME_DIR / "include")
             for folder in folders:
                 for path in sorted(folder.rglob("*")) if folder.is_dir() else []:
                     if path.is_file() and path.suffix in (".c", ".h"):
@@ -209,6 +213,7 @@ def objects(tc: dict, cfg: dict, user_objs: list[str], user_texts: list[str], lo
             tmp = obj.with_name(f"{obj.stem}.{os.getpid()}.{threading.get_ident()}.tmp.o")
             code, out, _ = run([tc["path"]] + flags + ["-c", str(CMSIS_DSP_DIR / rel), "-o", str(tmp)])
             if code != 0:
+                tmp.unlink(missing_ok=True)  # e.g. half written when the disk filled up
                 raise RuntimeError(f"Błąd kompilacji CMSIS-DSP ({rel}):\n{out[-3000:]}")
             # never replace an object another build may be linking right now: GCC LTO objects differ between
             # compilations, and swapping one under a running link gives "lto1: resolution sub id … not in object file"

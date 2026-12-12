@@ -112,6 +112,11 @@ test('printed text: integers exact, printed floats may differ in the last digit'
   assert.equal(t.cls, 'int');
   assert.equal(t.line, 2);
   assert.equal(R.compareText('ok\n', 'blad\n').cls, 'text');
+  // printf: „nan” i „-nan” to dwa NaN (jak NaN o innych bitach w wyjściach binarnych), „inf” to nieskończoność
+  assert.equal(R.compareText('y=nan\n', 'y=-nan\n').cls, 'round');
+  assert.equal(R.compareText('y=inf\n', 'y=-inf\n').cls, 'float');
+  assert.equal(R.compareText('y=inf\n', 'y=1.5\n').cls, 'float');
+  assert.equal(R.compareText('y=nan\n', 'y=1.5\n').cls, 'float');
   const c = R.outputConsistency(
     [
       build('A|O0', [], [{ name: 'stdout', text: 'sum=10\n' }]),

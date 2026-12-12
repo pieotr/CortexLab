@@ -10,10 +10,11 @@ testy jednostkowe i specyfikację benchmarku; dla niezmienionych przykładów in
 | `dot` | iloczyn skalarny f32 | łańcuch akumulacji kontra 4 niezależne akumulatory |
 | `fir` | FIR f32 | 4 wyjścia naraz (styl CMSIS), ponowne użycie współczynnika |
 | `q15` | q15 | zwykłe C kontra `__SMLAD` (SIMD) |
+| `qfloat` | q31 i q15 kontra float | ten sam filtr FIR w trzech formatach; czas na M0/M4F/M7 i rozrzut błędów w zakładce Dokładność |
 | `lto` | pułapka `-flto` | zmienna zapisywana tylko „z zewnątrz” wycięta przez LTO, rozwiązanie `volatile` |
 | `double` | FPU kontra CPU | `0.5` i `sqrt()` przenoszą obliczenia na double liczony programowo |
-| `clone` | LTO klonuje funkcję | wywołanie ze stałym argumentem między plikami, wpływ na rozmiar |
-| `cm_*` | CMSIS-DSP | iloczyn skalarny, FIR, biquad, FFT, sinus, q15, statystyka, macierze, PID/Clarke/Park |
+| `clone` | LTO: stały argument przez granicę plików | wywołanie ze stałym argumentem między plikami, wpływ na czas i rozmiar |
+| `cm_*` | CMSIS-DSP | iloczyn skalarny, FIR, biquad, FFT, sinus, q15, statystyka, macierze, PID i transformacje Clarke/Parka |
 | `irq` | przerwania | koszt ISR, obciążenie CPU, przeciążenie na M0 |
 
 ## Projekty do zakładki Projekt

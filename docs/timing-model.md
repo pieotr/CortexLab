@@ -287,7 +287,7 @@ NUCLEO-G474RE, 10/11.12.2026; parametry z etykietami i źródłami w `CL.Timing.
   `loop_al32`, `loop_unal32`; 2 i 4 słowa pasują gorzej). Rdzeń pobiera jedno słowo naraz i nie przerywa
   rozpoczętego pobrania; wykonany skok kasuje słowa pobrane naprzód i żąda celu cykl przed swoim wykonaniem (wcześniej,
   gdy skok czekał w dekodowaniu: `brHide`).
-- **Flash**: odczyt ma 64 bity (`fline` = 8 B, RM 3.3.2) i trwa ws + 1 cykli (RM 3.3.3); ostatnio przeczytana linia
+- **Flash**: odczyt ma 64 bity (`fline` = 8 B, RM 3.3.1) i trwa ws + 1 cykli (RM 3.3.3); ostatnio przeczytana linia
   zostaje w buforze (trafienie: 1 cykl). Kod liniowy bez ART kosztuje 6 cykli na 8 B (D: `alu` 1,5 cykla na ADDS,
   `add32` 3 na ADD.W).
 - **ART** (RM 3.3.3, 3.3.4): I-cache 1 KB (`artLines` = 64 × 16 B; model: LRU w kawałkach 64-bitowych; XC najlepiej
@@ -418,8 +418,10 @@ SysTick, SVC i PendSV, rejestry ISER/ICER/ISPR/ICPR/IPR/STIR/SHPR/ICSR/VTOR/FPCC
 - **Statystyki narzutu** (wejście, wyjście, zapis FPU) liczą koszt rejestrów FPU tylko raz, w pozycji „zapis FPU”;
   ich suma równa się cyklom spędzonym na obsłudze wyjątków.
 
-Gdy przerwania zajmują cały czas procesora i program nie kończy się w limicie instrukcji, build jest oznaczony jako
-przeciążony.
+Gdy przerwania zajmują cały czas procesora, build jest oznaczony jako przeciążony: po 20 000 tail-chainach z rzędu
+do procedur źródeł okresowych bez limitu liczby zgłoszeń (`STARVED_CHAIN` w `nvic.js`; emulator kończy wtedy przebieg)
+albo gdy program dojdzie do limitu instrukcji po co najmniej 100 tail-chainach z rzędu lub przy obciążeniu przerwaniami
+co najmniej 90 % (`machine.js`). Limit instrukcji przy lekkich przerwaniach zostaje zwykłym komunikatem o limicie.
 
 ## Niepewności (M3/M4/M33) i kalibracja
 
@@ -466,16 +468,17 @@ tryby zaokrąglania, FZ, DN i AHP (przed wersją 3.0 370 testów różniło się
   instrukcja odczytu, zapisu albo FPU pod 4n+2 potrzebuje dwóch słów kodu, a przy jednej instrukcji na cykl
   pobieranie nie nadąża. Dlaczego ADD.W tego nie ma, pomiary nie mówią.
 
-  To tłumaczy różnice kerneli przy 0 WS. W `arm_biquad_cascade_df1_f32` cała pętla (VLDR, VMUL/VFMA, VSTR) leży pod
-  4n+2: płytka +133 cykle (2,8 %) = 64 obiegi × 2 + 5. Ta sama pętla przepisana jako przypadek pomiaru daje +2 na
-  obieg pod 4n+2 (`bq_iter_b42s`) i 0 pod 4n (`bq_iter_b40`). W `arm_fir_f32` (+245…+248 zależnie od położenia kodu,
-  3 %) nadwyżka nie zależy od liczby współczynników (8, 16 i 24: ta sama w każdym przebiegu), więc nie leży w pętli
-  wewnętrznej (przypadek `fir_iter` zgadza się z modelem), tylko w zewnętrznej (16 obiegów, kopiowanie stanu parami
-  LDR.W/STR.W i 8 × VSTR pod 4n+2): jeden jej obieg odtworzony z tymi samymi wyrównaniami trwa na płytce 15–17 cykli
-  dłużej niż w modelu (`fir_outer8`), także z literałem w SRAM zamiast we flashu. `arm_cfft_f32` (64 punkty, +57,
-  1,4 %) nie był rozbijany; ma wiele VLDR/VSTR pod 4n+2 i czyta współczynniki z flasha. Kernele C skompilowane
+  To tłumaczy różnice kerneli przy 0 WS (raport gcc z 11.12, faza H16). W `arm_biquad_cascade_df1_f32` cała pętla
+  (VLDR, VMUL/VFMA, VSTR) leży pod 4n+2: płytka +131 cykli (2,7 %), z czego 64 obiegi × 2 = 128. Ta sama pętla
+  przepisana jako przypadek pomiaru daje +2 na obieg pod 4n+2 (`bq_iter_b42s`) i 0 pod 4n (`bq_iter_b40`).
+  W `arm_fir_f32` (+213, przy 16 współczynnikach 2,6 %; 10.12, przed zmianami modelu z nocy: +245…+248) nadwyżka
+  nie zależy od liczby współczynników (8, 16 i 24: ta sama w każdym przebiegu), więc nie leży w pętli wewnętrznej
+  (przypadek `fir_iter` zgadza się z modelem), tylko w zewnętrznej (16 obiegów, kopiowanie stanu parami LDR.W/STR.W
+  i 8 × VSTR pod 4n+2): jeden jej obieg odtworzony z tymi samymi wyrównaniami trwa na płytce 15–17 cykli dłużej niż
+  w modelu (`fir_outer8`), także z literałem w SRAM zamiast we flashu. `arm_cfft_f32` (64 punkty, +55,
+  1,3 %) nie był rozbijany; ma wiele VLDR/VSTR pod 4n+2 i czyta współczynniki z flasha. Kernele C skompilowane
   clangiem (noc 10/11.12): clang na M4 nie używa VFMA (VMUL + VADD) i częściej kładzie 32-bitowe instrukcje FPU pod
-  4n+2; `biquad_f32_c` +260 cykli (5 %), `matmul_f32_c` +509 (2,7 %), `fir_f32_c` +642 (2,9 %), z gcc +13, +1, +2.
+  4n+2; `biquad_f32_c` +260 cykli (5,3 %), `matmul_f32_c` +508 (2,7 %), `fir_f32_c` +641 (2,9 %), z gcc +11, +1, +2.
   Pętle wewnętrzne odtworzone jako przypadki (`cl_*`: ciąg kopii, `lp_*`: prawdziwa pętla ze skokiem wstecz): w fir
   wszystko leży pod 4n i obieg zgadza się z modelem (33 i 35 cykli), w matmul płytka +1 na obieg (432 obiegi), w biquad
   +4 na obieg (64 obiegi, czyli 256 z 260). Nadwyżka `fir_f32_c` leży poza pętlą wewnętrzną (w zewnętrznej są LDR.W
@@ -522,7 +525,8 @@ tryby zaokrąglania, FZ, DN i AHP (przed wersją 3.0 370 testów różniło się
 - Peryferia: odczyty z obszaru 0x4000_0000–0x5FFF_FFFF zwracają 0, zapisy są ignorowane i liczone.
 - Rywalizacja o magistralę (DMA, drugi rdzeń), stany uśpienia głębsze niż WFI.
 - Instrukcje zmiennoprzecinkowe Helium (MVE) nie ustawiają skumulowanych flag wyjątków FPSCR (IOC, DZC, OFC, UFC,
-  IXC, IDC). Nie sprawdziliśmy w pseudokodzie DDI 0553B.z, czy sprzęt je ustawia i dla których pasów (predykacja).
+  IXC, IDC). Sprzęt je ustawia (pseudokod FPProcessException w DDI 0553), tylko dla aktywnych pasów; qemu-arm
+  `-cpu cortex-m55` robi to samo. Na wyniki obliczeń i cykle nie ma to wpływu, różni się tylko odczyt FPSCR.
   Skalarne FPU (M4, M7, M33, M55) liczy wszystkie te flagi, FPSCR.RMode, FZ, DN i AHP według pseudokodu Arm (DDI 0403E
   A2.7, DDI 0553): na NUCLEO-G474RE zgadza się 2622 z 2622 testów fazy I. Skalarna połowa precyzji M55 (FZ16 zeruje
   subnormalne bez IDC) jest sprawdzona tylko z pseudokodem, nie na sprzęcie.

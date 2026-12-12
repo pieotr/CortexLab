@@ -1478,7 +1478,8 @@
     let m;
     if ((m = name.match(/^VCVT([ANPM])([SU])H$/))) {
       ins.cls = 'fpcvt';
-      const rm = 'npma'.indexOf(m[1].toLowerCase()),
+      // FPToFixed rounding: N to nearest even, P towards +inf, M towards -inf, A to nearest with ties away (4)
+      const rm = { N: 0, P: 1, M: 2, A: 4 }[m[1]],
         uns = m[2] === 'U';
       return (c) => {
         c.s[sd] = FP.toFixed(c, HZ(c, sm), 0, 32, uns, rm) >>> 0;

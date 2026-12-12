@@ -707,3 +707,25 @@ test('memory of a large analysis: shared instruction texts and operands, no time
   EA.loopTiming(L.ins, core, 4);
   assert.ok(L.ins.every((i) => i._stT === null));
 });
+
+test(
+  'double library on an FPU with double: pulled in with the int64 conversion, the advice says who calls it',
+  { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
+  () => {
+    // libgcc keeps __aeabi_l2d in one object file with __adddf3, __aeabi_dsub…: nobody calls those on FPv5-D16
+    const elf = buildTiny(
+      'arm-none-eabi-gcc',
+      ['-mcpu=cortex-m7', '-mthumb', '-O2', '-mfloat-abi=hard', '-mfpu=fpv5-d16'],
+      FP_SRC,
+      ['-lgcc'],
+    );
+    const A = EA.analyze(elf, { core: CL.Timing.CORES.m7 });
+    const sz = A.suggestions.find((s) => s.rule === 'size-soft-double');
+    assert.ok(sz, 'the library is in the program');
+    assert.equal(sz.impact, 'mały');
+    assert.match(sz.why, /liczy double sprzętowo/);
+    assert.match(sz.why, /\(<code>__aeabi_l2d<\/code>\), którą wywołuje <code>[^<]*sum64d/);
+    assert.doesNotMatch(sz.why, /Typowe źródła|stałe bez/);
+    assert.match(sz.why, /^Program zawiera \d+ funkcj/);
+  },
+);

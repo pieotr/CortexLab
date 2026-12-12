@@ -29,7 +29,7 @@
       },
       {
         id: 'B',
-        name: 'Unroll ×4, 4 akumulatory',
+        name: 'Rozwinięcie ×4, 4 akumulatory',
         files: [
           {
             name: 'kod.c',
@@ -92,7 +92,7 @@ TEST(pusty_wektor)
     id: 'fir',
     title: 'FIR f32: 4 wyjścia naraz (styl CMSIS)',
     blurb:
-      'Filtr FIR, 32 współczynniki. Wariant B liczy 4 próbki wyjściowe jednocześnie: każdy współczynnik ładuje raz i używa w 4 niezależnych akumulatorach.',
+      'Filtr FIR, 32 współczynniki. Wariant B liczy 4 próbki wyjściowe jednocześnie: każdy współczynnik wczytuje raz i używa w 4 niezależnych akumulatorach. Tak samo działa arm_fir_f32 z CMSIS-DSP, tylko liczy 8 wyjść naraz (przykład „CMSIS: filtr FIR”).',
     variants: [
       {
         id: 'A',
@@ -128,7 +128,7 @@ void fir_f32(const float *x, const float *h, float *y, int n, int taps)
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
         const float *px = x + i + taps - 1;
         for (int k = 0; k < taps; k++) {
-            float c = h[k];                 /* jeden load współczynnika ... */
+            float c = h[k];                 /* jeden odczyt współczynnika ... */
             acc0 += c * px[0 - k];          /* ... cztery niezależne MAC */
             acc1 += c * px[1 - k];
             acc2 += c * px[2 - k];
@@ -188,7 +188,7 @@ TEST(srednia_ruchoma)
     id: 'q15',
     title: 'q15: zwykłe C kontra SMLAD (SIMD)',
     blurb:
-      'Iloczyn skalarny na liczbach stałoprzecinkowych q15. SMLAD robi dwa mnożenia 16×16 i dwa dodawania w jednej instrukcji. Jeden LDR wczytuje od razu dwie próbki.',
+      'Iloczyn skalarny na liczbach stałoprzecinkowych q15. SMLAD robi dwa mnożenia 16×16 i dwa dodawania w jednej instrukcji. Jeden LDR wczytuje od razu dwie próbki. M0 i M3 nie mają SMLAD (to instrukcja rozszerzenia DSP): __SMLAD to wtedy zwykły kod w C, a na M0 wariant B wychodzi kilka razy wolniejszy.',
     variants: [
       {
         id: 'A',
@@ -266,10 +266,184 @@ TEST(wartosci_skrajne)
   });
 
   EX.push({
+    id: 'qfloat',
+    preset: 'trzy',
+    title: 'q31 i q15 kontra float: ten sam filtr FIR',
+    blurb:
+      'Ten sam filtr FIR 8-tapowy w trzech formatach: float, q31 (akumulator 64-bitowy) i q15 (akumulator 32-bitowy). Wejście i wyjście są typu float, a zamiana na format stałoprzecinkowy jest w funkcji, więc wyniki da się porównać. Porównanie pokazuje koszt na M0 bez FPU, M4F i M7. Zakładka Dokładność ma gotowy wzorzec: pokazuje rozrzut błędów każdego formatu względem dokładnego filtra.',
+    variants: [
+      {
+        id: 'A',
+        name: 'float',
+        files: [
+          {
+            name: 'fir.c',
+            code: `#include <stdint.h>
+
+#define TAPS 8
+static const float h[TAPS] = { 0.02f, 0.06f, 0.14f, 0.275f, 0.275f, 0.14f, 0.06f, 0.02f };
+
+void fir8(const float *x, float *y, int n)
+{
+    float d[TAPS] = { 0 };                       /* linia opóźniająca */
+    for (int i = 0; i < n; i++) {
+        for (int k = TAPS - 1; k > 0; k--) d[k] = d[k - 1];
+        d[0] = x[i];
+        float acc = 0.0f;
+        for (int k = 0; k < TAPS; k++) acc += h[k] * d[k];
+        y[i] = acc;
+    }
+}
+`,
+          },
+        ],
+      },
+      {
+        id: 'B',
+        name: 'q31',
+        files: [
+          {
+            name: 'fir.c',
+            code: `#include <stdint.h>
+
+#define TAPS 8
+/* te same współczynniki w Q31: round(h * 2^31) */
+static const int32_t h[TAPS] = { 42949673, 128849019, 300647711, 590558003,
+                                 590558003, 300647711, 128849019, 42949673 };
+
+static int32_t to_q31(float v)                   /* z nasyceniem do [-1, 1) */
+{
+    if (v >= 1.0f) return INT32_MAX;
+    if (v < -1.0f) return INT32_MIN;
+    return (int32_t)(v * 2147483648.0f);
+}
+
+void fir8(const float *x, float *y, int n)
+{
+    int32_t d[TAPS] = { 0 };
+    for (int i = 0; i < n; i++) {
+        for (int k = TAPS - 1; k > 0; k--) d[k] = d[k - 1];
+        d[0] = to_q31(x[i]);
+        int64_t acc = 0;                         /* Q62, 64 bity: SMLAL (M0: __aeabi_lmul) */
+        for (int k = 0; k < TAPS; k++) acc += (int64_t)h[k] * d[k];
+        y[i] = (float)(int32_t)(acc >> 31) * (1.0f / 2147483648.0f);   /* Q31 */
+    }
+}
+`,
+          },
+        ],
+      },
+      {
+        id: 'C',
+        name: 'q15',
+        files: [
+          {
+            name: 'fir.c',
+            code: `#include <stdint.h>
+
+#define TAPS 8
+/* te same współczynniki w Q15: round(h * 2^15) */
+static const int16_t h[TAPS] = { 655, 1966, 4588, 9011, 9011, 4588, 1966, 655 };
+
+static int16_t to_q15(float v)                   /* z nasyceniem do [-1, 1) */
+{
+    if (v >= 1.0f) return INT16_MAX;
+    if (v < -1.0f) return INT16_MIN;
+    return (int16_t)(v * 32768.0f);
+}
+
+void fir8(const float *x, float *y, int n)
+{
+    int16_t d[TAPS] = { 0 };
+    for (int i = 0; i < n; i++) {
+        for (int k = TAPS - 1; k > 0; k--) d[k] = d[k - 1];
+        d[0] = to_q15(x[i]);
+        int32_t acc = 0;                         /* Q30, 32 bity */
+        for (int k = 0; k < TAPS; k++) acc += (int32_t)h[k] * d[k];
+        int32_t q = acc >> 15;                   /* Q15: obcięcie, nie zaokrąglenie */
+        if (q > INT16_MAX) q = INT16_MAX;
+        if (q < INT16_MIN) q = INT16_MIN;
+        y[i] = (float)q * (1.0f / 32768.0f);
+    }
+}
+`,
+          },
+        ],
+      },
+    ],
+    tests: `TEST(impuls)
+{
+    float x[8] = { 0.5f }, y[8];
+    fir8(x, y, 8);
+    EXPECT_NEAR(y[0], 0.5f * 0.02f, 2e-4f);
+    EXPECT_NEAR(y[3], 0.5f * 0.275f, 2e-4f);
+    EXPECT_NEAR(y[7], 0.5f * 0.02f, 2e-4f);
+}
+
+TEST(stala_ujemna)
+{
+    float x[16], y[16];
+    for (int i = 0; i < 16; i++) x[i] = -0.5f;
+    fir8(x, y, 16);
+    EXPECT_NEAR(y[15], -0.5f * 0.99f, 2e-4f);
+}
+`,
+    bench: {
+      v: 2,
+      N: 256,
+      seed: 7,
+      calls: [
+        {
+          func: 'fir8',
+          ret: null,
+          args: [
+            { name: 'x', kind: 'buf', type: 'f32', supported: true, len: 'N', fill: 'sine', dir: 'in' },
+            {
+              name: 'y',
+              kind: 'buf',
+              type: 'f32',
+              supported: true,
+              len: 'N',
+              fill: 'zeros',
+              dir: 'out',
+              tol: { kind: 'abs', value: 5e-4 },
+            },
+            { name: 'n', kind: 'val', type: 'i32', supported: true, value: 'N' },
+          ],
+        },
+      ],
+    },
+    // Dokładność: gotowy wzorzec (dokładne współczynniki, binary128) i trzy implementacje na M4F
+    acc: {
+      impls: ['A|O2', 'B|O2', 'C|O2'],
+      iters: 20000,
+      args: { x: { lo: -0.95, hi: 0.95 } },
+      ref: {
+        func: 'fir8_wzorzec',
+        code: `/* Wzorzec: ten sam filtr z dokładnymi współczynnikami, w binary128. */
+#include "cl_ref.h"
+
+static const cl_real h[8] = { CL_R(0.02), CL_R(0.06), CL_R(0.14), CL_R(0.275),
+                              CL_R(0.275), CL_R(0.14), CL_R(0.06), CL_R(0.02) };
+
+void fir8_wzorzec(const cl_real *x, cl_real *y, int32_t n)
+{
+    for (int i = 0; i < n; i++) {
+        cl_real acc = 0;
+        for (int k = 0; k < 8 && k <= i; k++) acc += h[k] * x[i - k];
+        y[i] = acc;
+    }
+}
+`,
+      },
+    },
+  });
+
+  EX.push({
     id: 'lto',
     title: 'Pułapka -flto: wycięta gałąź',
     blurb:
-      'Zmienną filter_mode modyfikuje kod spoza programu C (bootloader, debugger, ISR), a w samym kodzie C nic jej nie zapisuje. Z -flto kompilator widzi cały program i uznaje ją za stałą 0. Usuwa gałąź, a często i samą zmienną. Wariant B: volatile.',
+      'Zmienną filter_mode zmienia coś, czego kompilator nie widzi (np. debugger albo DMA), a w samym kodzie C nic jej nie zapisuje. Z -flto kompilator widzi cały program i uznaje ją za stałą 0. Usuwa gałąź, a zwykle i samą zmienną. Zapis w procedurze przerwania napisanej w C tej pułapki nie wywołuje, bo kompilator go widzi, ale volatile i tak jest wtedy potrzebne: bez niego pętla czyta zmienną tylko raz. Wariant B: volatile. Ciekawostka: z GCC przy -O2 -flto wariant A bywa wolniejszy niż bez LTO, bo pętla bez gałęzi staje się wywołaniem memcpy, a memcpy z newlib-nano (biblioteki zoptymalizowanej pod rozmiar) kopiuje bajt po bajcie.',
     variants: [
       {
         id: 'A',
@@ -277,7 +451,7 @@ TEST(wartosci_skrajne)
         files: [
           {
             name: 'filtr.c',
-            code: `/* Tryb ustawiany "z zewnątrz": bootloader / debugger / ISR.
+            code: `/* Tryb ustawiany "z zewnątrz": debugger / DMA.
    W kodzie C nikt go nie zapisuje... */
 int filter_mode = 0;
 
@@ -336,7 +510,7 @@ void filter_block(const float *in, float *out, int n)
 
 TEST(tryb_ustawiony_z_zewnatrz)
 {
-    SIM_EXTERNAL_WRITE("filter_mode", 2);   /* np. debugger albo ISR */
+    SIM_EXTERNAL_WRITE("filter_mode", 2);   /* np. debugger albo DMA */
     float x = 2.0f, y = 0.0f;
     filter_block(&x, &y, 1);
     EXPECT_NEAR(y, 1.0f, 0.0f);
@@ -366,7 +540,7 @@ TEST(tryb_ustawiony_z_zewnatrz)
     id: 'double',
     title: 'FPU kontra CPU: 0.5 zamiast 0.5f',
     blurb:
-      'FPU w M4 liczy tylko float. Stała 0.5 bez sufiksu f i funkcja sqrt() przenoszą obliczenia na double, które M4 liczy programowo (wywołania __aeabi_d*). Sprawdź też konfigurację „soft-float”.',
+      'FPU w M4 liczy tylko float. Stała 0.5 bez sufiksu f i funkcja sqrt() przenoszą obliczenia na double, które M4 liczy programowo (wywołania funkcji biblioteki, np. __aeabi_dmul i __adddf3). Sprawdź też konfigurację „soft-float”.',
     variants: [
       {
         id: 'A',
@@ -442,9 +616,9 @@ TEST(sinus)
 
   EX.push({
     id: 'clone',
-    title: 'LTO klonuje funkcję (licz_dsp(x, c, 10))',
+    title: 'LTO: stały argument przez granicę plików',
     blurb:
-      'Dwa pliki, typowy podział projektu na main.c i dsp.c. Bez LTO przez granicę plików idzie zwykłe wywołanie. Z -flto i -O3 kompilator może zrobić kopię funkcji dla stałego „tryb” (albo wstawić ją inline), wyciąć gałęzie i wstawić stałe. Zwykle wychodzi szybciej, a flash może urosnąć: sprawdź w tabeli rozmiarów funkcji.',
+      'Dwa pliki, typowy podział projektu na app.c i dsp.c. Bez LTO app.c wywołuje licz_dsp() z dsp.c jak zwykłą funkcję. Z -flto kompilator widzi oba pliki naraz: może wstawić licz_dsp w miejsce wywołań (albo zrobić jej kopię dla stałego „tryb”), wyciąć niepotrzebne gałęzie i wstawić stałe. Zwykle wychodzi szybciej. Flash może zmaleć albo urosnąć (z GCC 14 maleje, z clangiem 23 i -O3 rośnie): sprawdź w tabeli rozmiarów funkcji.',
     variants: [
       {
         id: 'A',
@@ -544,8 +718,8 @@ void przetworz(const float *x, float *y, int n)
   }
   cm(
     'cm_dot',
-    'CMSIS: iloczyn skalarny f32 i q15',
-    'arm_dot_prod_f32 rozwija pętlę ×4, ale zostawia jeden akumulator, więc kolejność działań i wynik są takie jak w zwykłej pętli (zysk to mniej skoków i licznika). Wyjątek: na M55 z Helium (MVE-F) biblioteka sumuje w czterech torach wektora i dodaje je na końcu, więc wynik może się różnić w ostatnich bitach. Wersja q15 używa SMLALD: dwa mnożenia 16×16 w jednej instrukcji. Porównaj na różnych rdzeniach: na M7 dobrze napisana pętla w C bywa równie szybka.',
+    'CMSIS: iloczyn skalarny f32 (arm_dot_prod_f32)',
+    'arm_dot_prod_f32 rozwija pętlę ×4, ale zostawia jeden akumulator, więc kolejność działań i wynik są takie jak w zwykłej pętli (zysk to mniej skoków i mniej obsługi licznika pętli). Wyjątek: na M55 z Helium (MVE-F) biblioteka sumuje w czterech torach wektora i dodaje je na końcu, więc wynik może się różnić w ostatnich bitach. Wersja q15 (arm_dot_prod_q15, nie ma jej w tym przykładzie) używa SMLALD: dwa mnożenia 16×16 i suma 64-bitowa w jednej instrukcji. Porównaj rdzenie: zysk jest największy na M4F, mniejszy na M7, a na M0 (float liczony programowo) prawie żaden.',
     `#include <stdint.h>
 float dot(const float *a, const float *b, int n)
 {
@@ -617,7 +791,7 @@ void fir(const float *x, float *y, int n)
   cm(
     'cm_biquad',
     'CMSIS: filtr IIR biquad (DF2T)',
-    'Dwie sekcje biquad (filtr dolnoprzepustowy 4. rzędu). Postać transponowana II (DF2T) trzyma tylko 2 stany na sekcję i jest zalecana dla float. W ścieżce dla Cortex-M CMSIS liczy każdą sekcję w zwykłej pętli po próbkach, a współczynniki czyta z tablicy, więc wersja w C ze stałymi współczynnikami może być szybsza.',
+    'Dwie sekcje biquad (filtr dolnoprzepustowy 4. rzędu). Postać transponowana II (DF2T) trzyma tylko 2 stany na sekcję (postać I: 4). CMSIS ma ją tylko dla float, bo stany potrzebują dużego zakresu. W ścieżce dla Cortex-M CMSIS liczy sekcje po kolei: każda przechodzi cały blok (pętla po próbkach rozwinięta ×16) i zapisuje wynik do bufora, z którego czyta następna. Wersja w C liczy obie sekcje dla każdej próbki w rejestrach, więc na M0, M3 i M4F jest szybsza, a na M7 wygrywa CMSIS.',
     `#include <stdint.h>
 static const float c[2][5] = { { 0.0675f, 0.1349f, 0.0675f, 1.1430f, -0.4128f }, { 0.0675f, 0.1349f, 0.0675f, 1.1430f, -0.4128f } };
 void iir(const float *x, float *y, int n)
@@ -656,8 +830,8 @@ void iir(const float *x, float *y, int n)
 
   cm(
     'cm_fft',
-    'CMSIS: FFT rzeczywiste 256 (arm_rfft_fast_f32)',
-    'Widmo amplitudowe 256 próbek. Wersja C to prosta DFT O(N²) z tablicą cos/sin liczoną raz, CMSIS to FFT radix-8/4/2 z tablicami twiddle. Zwróć uwagę na rozmiar flash: ogólna arm_rfft_fast_init_f32 bez LTO dociąga tablice wszystkich długości (ok. 79 KB), a z -flto albo z arm_rfft_fast_init_256_f32 zostaje tylko potrzebna (ok. 2,5 KB; pomiar dla M4, clang 18). Uwaga: arm_rfft_fast_f32 nadpisuje bufor wejściowy.',
+    'CMSIS: FFT 256 próbek rzeczywistych (arm_rfft_fast_f32)',
+    'Widmo amplitudowe 256 próbek. Wersja C to prosta DFT O(N²) z tablicą cos/sin liczoną raz, CMSIS to FFT radix-8/4/2 z tablicami twiddle. Zwróć uwagę na rozmiar flash: ogólna arm_rfft_fast_init_f32 bez LTO dociąga tablice wszystkich długości (ok. 77 KiB), a z -flto albo z arm_rfft_fast_init_256_f32 zostają tylko potrzebne (ok. 2,5 KiB; tak samo z GCC 14 i clangiem 23). Uwaga: arm_rfft_fast_f32 nadpisuje bufor wejściowy.',
     `#include <stdint.h>
 #include <math.h>
 #define NFFT 256
@@ -707,8 +881,8 @@ void spectrum(const float *x, float *mag, int n)
 
   cm(
     'cm_sin',
-    'CMSIS: szybki sinus i cosinus (arm_sin_f32)',
-    'arm_sin_f32 to tablica 512 punktów i interpolacja liniowa. Maksymalny błąd wynosi ok. 2·10⁻⁵ (zakładka Testy pokaże różnicę względem sinf()). Porównaj czas z sinf() z biblioteki na kilku rdzeniach.',
+    'CMSIS: szybki sinus (arm_sin_f32)',
+    'arm_sin_f32 to tablica 512 punktów i interpolacja liniowa. Maksymalny błąd wynosi ok. 2·10⁻⁵ (zakładka Testy pokazuje różnicę względem sinf(); tolerancja wyjścia to 5·10⁻⁵). Porównaj czas z sinf() z biblioteki na kilku rdzeniach.',
     `#include <math.h>
 void gen(const float *ph, float *y, int n)
 {
@@ -726,7 +900,11 @@ void gen(const float *ph, float *y, int n)
     {
       func: 'gen',
       ret: null,
-      args: [buf('ph', 'f32', 'N', 'ramp'), buf('y', 'f32', 'N', 'zeros', 'out'), val('n', 'i32', 'N')],
+      args: [
+        buf('ph', 'f32', 'N', 'ramp'),
+        Object.assign(buf('y', 'f32', 'N', 'zeros', 'out'), { tol: { kind: 'abs', value: 5e-5 } }),
+        val('n', 'i32', 'N'),
+      ],
     },
   );
 
@@ -768,7 +946,7 @@ void mix(const int16_t *a, const int16_t *b, int16_t *y, int n)
   cm(
     'cm_stats',
     'CMSIS: statystyka (średnia, RMS, maksimum)',
-    'Wersja w C liczy średnią, RMS i maksimum w jednym przejściu po buforze. CMSIS robi trzy osobne przejścia (każda funkcja rozwija pętlę ×4, arm_max_f32 zwraca też indeks maksimum). Sprawdź, co wygrywa na którym rdzeniu: biblioteka nie zawsze jest szybsza od dobrze napisanej pętli.',
+    'Wersja w C liczy średnią, RMS i maksimum w jednym przejściu po buforze. CMSIS robi trzy osobne przejścia (każda funkcja rozwija pętlę ×4, arm_max_f32 zwraca też indeks maksimum). Sprawdź, co wygrywa na którym rdzeniu: biblioteka nie zawsze jest szybsza od dobrze napisanej pętli. Na M55 z Helium arm_max_f32 przy kilku równych maksimach może zwrócić indeks innego wystąpienia niż pierwsze.',
     `#include <math.h>
 void stats(const float *x, float *out, int n)
 {
@@ -838,8 +1016,8 @@ void matmul(const float *a, const float *b, float *c, int n)
 
   cm(
     'cm_pid',
-    'CMSIS: PID oraz transformacje Clarke i Park',
-    'Pętla sterowania silnikiem (FOC) na jednej próbce: Clarke (prądy Ia, Ib → α/β), Park (α/β → d/q) i regulator PID. arm_pid_f32 trzyma stan w strukturze i liczy w postaci przyrostowej (3 współczynniki A0, A1, A2).',
+    'CMSIS: PID oraz transformacje Clarke i Parka',
+    'Pętla sterowania silnikiem (FOC) na jednej próbce: transformacja Clarke (prądy Ia, Ib → α/β), transformacja Parka (α/β → d/q) i regulator PID. arm_pid_f32 trzyma stan w strukturze i liczy w postaci przyrostowej (3 współczynniki A0, A1, A2).',
     `#include <math.h>
 static float i1, i2, y1p;
 float foc(const float *ia_ib, float theta, int n)
@@ -895,7 +1073,7 @@ float foc(const float *ia_ib, float theta, int n)
       ],
     },
     blurb:
-      'Timer generuje przerwanie co 5 µs (200 kHz), a w tym czasie program główny liczy sumę kwadratów bufora. Wariant A filtruje próbkę w ISR na float (FPU w przerwaniu = leniwe odkładanie rejestrów S0–S15). Wariant B w ISR tylko odkłada próbkę do bufora, a obliczenia robi pętla główna. Zakładka Przerwania pokazuje opóźnienie, czas ISR, narzut wejścia/wyjścia i obciążenie CPU. Na M0 (48 MHz, float liczony programowo) procedura z wariantu A nie mieści się w 5 µs i aplikacja pokaże przeciążenie.',
+      'Timer generuje przerwanie co 5 µs (200 kHz), a w tym czasie program główny liczy sumę kwadratów bufora. Wariant A filtruje próbkę w ISR na float (FPU w przerwaniu = leniwe odkładanie rejestrów S0–S15 i FPSCR). Wariant B w ISR tylko zapisuje próbkę do bufora, bez FPU (filtr musiałaby wtedy liczyć pętla główna; tu jej praca się nie zmienia). Zakładka Przerwania pokazuje opóźnienie, czas ISR, narzut wejścia/wyjścia i obciążenie CPU. Na M0 (48 MHz, float liczony programowo) procedura z wariantu A nie mieści się w 5 µs i aplikacja pokaże przeciążenie.',
     variants: [
       {
         id: 'A',
@@ -939,7 +1117,7 @@ volatile float last, acc;
 volatile uint32_t ticks, head;
 static int32_t fifo[64];
 
-void TIM2_IRQHandler(void)                 /* tylko odczyt i zapis do bufora (bez FPU) */
+void TIM2_IRQHandler(void)                 /* tylko zapis próbki do bufora, bez FPU (12345 zamiast odczytu z ADC) */
 {
     fifo[head & 63] = 12345;
     head++;
@@ -969,7 +1147,7 @@ float praca(const float *x, int n)
 
   const CONFIG_PRESETS = {
     standard: {
-      name: 'Standard (11)',
+      name: 'Standard',
       list: [
         ['O0', false, 'hard'],
         ['O1', false, 'hard'],
@@ -985,7 +1163,7 @@ float praca(const float *x, int n)
       ],
     },
     quick: {
-      name: 'Szybkie (4)',
+      name: 'Szybkie',
       list: [
         ['O0', false, 'hard'],
         ['O2', false, 'hard'],
@@ -994,7 +1172,7 @@ float praca(const float *x, int n)
       ],
     },
     lto: {
-      name: 'LTO tak/nie (6)',
+      name: 'LTO tak/nie',
       list: [
         ['O2', false, 'hard'],
         ['O2', true, 'hard'],
@@ -1005,7 +1183,7 @@ float praca(const float *x, int n)
       ],
     },
     fpu: {
-      name: 'FPU kontra CPU (4)',
+      name: 'FPU kontra CPU',
       list: [
         ['O2', false, 'hard'],
         ['O2', false, 'soft'],
@@ -1014,7 +1192,7 @@ float praca(const float *x, int n)
       ],
     },
     rdzenie: {
-      name: 'Wszystkie rdzenie (14)',
+      name: 'Wszystkie rdzenie',
       cores: ['m0', 'm0p', 'm3', 'm4', 'm33', 'm7', 'm55'],
       list: [
         ['O2', false, 'hard'],
@@ -1022,7 +1200,7 @@ float praca(const float *x, int n)
       ],
     },
     trzy: {
-      name: 'M0, M4F, M7 (6)',
+      name: 'M0, M4F, M7',
       cores: ['m0', 'm4', 'm7'],
       list: [
         ['O2', false, 'hard'],
@@ -1073,8 +1251,16 @@ float praca(const float *x, int n)
     return out;
   }
 
+  /** Nazwa zestawu z liczbą konfiguracji, jaką naprawdę da dla wybranych rdzeni (M0 nie ma wersji soft-float,
+   *  więc „Standard” to tam 10, a nie 11). */
+  function presetLabel(key, cores) {
+    const P = CONFIG_PRESETS[key] || CONFIG_PRESETS.standard;
+    return `${P.name} (${presetConfigs(key, cores).length})`;
+  }
+
   CL.Examples = {
     list: EX,
+    presetLabel,
     byId: (id) => EX.find((e) => e.id === id),
     CONFIG_PRESETS,
     presetConfigs,

@@ -1,4 +1,4 @@
-/* CortexLab — widoki: Instrukcje (opis ISA), Przerwania (NVIC, koszt ISR), CMSIS-DSP, Autooptymalizator */
+/* CortexLab — widoki: Instrukcje (opis ISA), Przerwania (NVIC, koszt ISR), CMSIS-DSP, Optymalizator */
 (function (CL) {
   'use strict';
   const U = CL.U,
@@ -22,7 +22,7 @@
     S.isaG = S.isaG || '';
     S.isaCore = S.isaCore || '';
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>Instrukcje ARM Thumb/Thumb-2: co robią</h1><p class="lede">Opis każdej instrukcji prostym językiem, odpowiednik w C, przykład i orientacyjny czas na rdzeniach. Te same opisy pojawiają się po najechaniu na instrukcję w deasemblacji (Potok, ELF, Nauka).</p></div></div>
+    <div class="head2"><div><h1>Instrukcje ARM Thumb/Thumb-2: co robią</h1><p class="lede">Opis każdej instrukcji prostym językiem, odpowiednik w C, przykład i orientacyjny czas na rdzeniach (Arm nie publikuje czasów M33, więc dla M33 podane są czasy M4). Te same opisy pojawiają się po najechaniu na instrukcję w deasemblacji (Potok, ELF, Nauka).</p></div></div>
     <div class="panel"><div class="row wrap">
       <label class="fld grow">Szukaj <input id="isaQ" type="search" placeholder="np. smlad, mnożenie, nasycenie, skok, float" value="${esc(S.isaQ)}" autocomplete="off"></label>
       <label class="fld">Grupa <select id="isaG"><option value="">wszystkie</option>${I.GROUP_ORDER.map((g) => `<option${g === S.isaG ? ' selected' : ''}>${esc(g)}</option>`).join('')}</select></label>
@@ -137,7 +137,11 @@
     const sel = M(S.irqSel || (ks.includes(S.sel) ? S.sel : ks[0]));
     const q = sel && sel.b.run && sel.b.run.irq;
     const core = sel ? sel.core : S.core;
-    const opts = ['SysTick_Handler', ...handlers.filter((h) => h !== 'SysTick_Handler')];
+    // najpierw procedury z kodu; SysTick_Handler na liście zawsze (zwykle pierwsza procedura, którą się dopisuje)
+    const opts = [...handlers, ...(handlers.includes('SysTick_Handler') ? [] : ['SysTick_Handler'])];
+    // warianty bez procedury danego źródła: tam źródło nie wygeneruje przerwań
+    const perVar = S.variants.map((v) => ({ id: v.id, h: new Set(H.findHandlers(v.files)) }));
+    const missingIn = (h) => perVar.filter((x) => !x.h.has(h)).map((x) => x.id);
     el.innerHTML = `<section class="band">
     <div class="head2"><div><h1>Przerwania: ile kosztuje obsługa i co zabiera programowi</h1>
       <p class="lede">Model NVIC: wejście do wyjątku (odłożenie 8 rejestrów na stos), priorytety i wywłaszczanie, tail-chaining, leniwe odkładanie FPU, WFI. Źródła przerwań symulujesz poniżej (jak timer albo przetwornik ADC), a procedury obsługi to funkcje <code>*_IRQHandler</code> / <code>SysTick_Handler</code> z Twojego kodu.</p></div></div>
@@ -147,7 +151,7 @@
           <label class="fld">Kiedy <select id="irqWin"><option value="bench"${I.window === 'bench' ? ' selected' : ''}>tylko w trakcie benchmarku</option><option value="all"${I.window === 'all' ? ' selected' : ''}>cały program</option></select></label>
           <label class="ck" data-tip="Lazy stacking: rejestry FPU (S0–S15, FPSCR) są odkładane dopiero, gdy ISR użyje FPU. Wyłączenie = zawsze przy wejściu, jeśli przerwany kod używał FPU."><input type="checkbox" id="irqLazy"${I.lazyFp !== false ? ' checked' : ''}> leniwe odkładanie FPU</label>
           <label class="ck"><input type="checkbox" id="irqCmp"${I.compare !== false ? ' checked' : ''}> porównaj z przebiegiem bez przerwań</label></div>
-        <table class="tbl irqsrc"><thead><tr><th>procedura</th><th data-tip="Ile zgłoszeń na sekundę przy zegarze rdzenia z Ustawień.">częstotliwość</th><th data-tip="Priorytet NVIC: 0 = najwyższy; przerwanie o niższej liczbie wywłaszcza procedurę o wyższej.">priorytet</th><th data-tip="Ile zgłoszeń wygenerować; 0 = bez limitu (przez całe okno).">liczba</th><th data-tip="Losowe przesunięcie każdego zgłoszenia o ± tyle procent okresu (0 = równe odstępy).">jitter %</th><th></th></tr></thead><tbody>
+        <table class="tbl irqsrc"><thead><tr><th>procedura</th><th data-tip="Ile zgłoszeń na sekundę przy zegarze rdzenia z Ustawień.">częstotliwość</th><th data-tip="Priorytet NVIC 0–15: 0 = najwyższy; przerwanie o niższej liczbie wywłaszcza procedurę o wyższej. M0 i M0+ mają 2 bity priorytetu (0–3): większa liczba zawija się tak jak w NVIC_SetPriority z CMSIS (np. 4 = 0).">priorytet</th><th data-tip="Ile zgłoszeń wygenerować; 0 = bez limitu (przez całe okno).">liczba</th><th data-tip="Losowe przesunięcie każdego zgłoszenia o ± tyle procent okresu (0 = równe odstępy).">jitter %</th><th></th></tr></thead><tbody>
         ${I.sources
           .map(
             (s, i) => `<tr><td><select data-ih="${i}">${[...new Set([s.handler, ...opts])]
@@ -156,7 +160,7 @@
               .join('')}</select></td>
           <td><input type="number" min="1" data-ihz="${i}" value="${s.hz || ''}" class="sm"> Hz</td><td><input type="number" min="0" max="15" data-ip="${i}" value="${s.prio != null ? s.prio : 8}" class="xs"></td>
           <td><input type="number" min="0" data-ic="${i}" value="${s.count || 0}" class="xs" title="0 = bez limitu"></td><td><input type="number" min="0" max="50" data-ij="${i}" value="${s.jitter || 0}" class="xs"></td>
-          <td><button class="lnk" data-idel="${i}">usuń</button></td></tr>`,
+          <td><button class="lnk" data-idel="${i}">usuń</button></td></tr>${missHtml(s.handler, i, missingIn(s.handler), perVar.length)}`,
           )
           .join('')}</tbody></table>
         <div class="row"><button class="btn" id="irqAdd">+ źródło</button>${S.results ? '<button class="btn pri" id="irqRe">Przelicz z przerwaniami</button>' : '<button class="btn pri" data-runall>' + esc(A.runLabel()) + '</button><span class="muted">Źródła możesz ustawić już teraz; wyniki pojawią się po kompilacji.</span>'}</div>
@@ -167,7 +171,7 @@
           <tr><td>Wejście do przerwania (odłożenie R0–R3, R12, LR, PC, xPSR, pobranie wektora). Źródło: ARM${core.id === 'm7' ? ', typowo 12, najgorzej 14' : ''}</td><td class="n">${U.pl(core.irqEntry, 'cykl', 'cykle', 'cykli')}</td></tr>
           <tr><td>Powrót z przerwania (zdjęcie ramki). ${['m3', 'm4'].includes(core.id) ? 'Źródło: TRM ' + esc(core.short) + ', rozdz. 3.9.2' : 'Szacunek: ARM nie podaje tej liczby dla tego rdzenia'}</td><td class="n">${U.pl(core.irqExit, 'cykl', 'cykle', 'cykli')}</td></tr>
           <tr><td>Tail-chaining (kolejne przerwanie bez zdejmowania i odkładania ramki). Źródło: TRM M3/M4${['m3', 'm4'].includes(core.id) ? '' : ', dla tego rdzenia przyjęte tak samo'}</td><td class="n">${U.pl(core.irqTail, 'cykl', 'cykle', 'cykli')}</td></tr>
-          ${core.hasFPU ? `<tr><td>Odłożenie / odtworzenie kontekstu FPU (S0–S15, FPSCR). ${core.id === 'm4' ? 'Źródło: TRM M4, rozdz. 3.9.2 (wejście 29 zamiast 12, powrót 27 zamiast 10)' : 'Szacunek: jak w TRM M4 (17 cykli)'}</td><td class="n">${U.pl(core.irqLazyFp, 'cykl', 'cykle', 'cykli')}</td></tr>` : ''}
+          ${core.hasFPU ? `<tr><td>Odłożenie / odtworzenie kontekstu FPU (S0–S15, FPSCR${core.id === 'm55' ? ', VPR' : ''}). ${core.id === 'm4' ? 'Źródło: TRM M4, rozdz. 3.9.2 (wejście 29 zamiast 12, powrót 27 zamiast 10)' : core.id === 'm55' ? 'Szacunek: TRM M4 (17 cykli) i jedno słowo więcej na rejestr VPR (Helium)' : 'Szacunek: jak w TRM M4 (17 cykli)'}</td><td class="n">${U.pl(core.irqLazyFp, 'cykl', 'cykle', 'cykli')}</td></tr>` : ''}
           ${core.hasFPU && core.irqLazySave !== undefined ? `<tr><td>Leniwe odłożenie kontekstu FPU przy pierwszej instrukcji FPU w procedurze. ${core.id === 'm4' ? 'Źródło: pomiar na NUCLEO-G474RE (TRM podaje tylko koszt przy wejściu)' : 'Szacunek: jak w pomiarze M4'}</td><td class="n">${U.pl(core.irqLazySave, 'cykl', 'cykle', 'cykli')}</td></tr>` : ''}
           <tr><td>Poziomy priorytetu</td><td class="n">${1 << core.prioBits}</td></tr></tbody></table>
         <p class="note">Opóźnienie wejścia według ARM dla pamięci bez wait-state'ów: M0 16, M0+ 15, M3, M4 i M33 12 cykli, M7 typowo 12 (najgorzej 14). Wait-state'y flash i zajęta magistrala wydłużają wejście. Wartości opisane jako szacunek możesz zmienić w Ustawieniach.</p>
@@ -184,23 +188,40 @@
       I.window = U.$('#irqWin', el).value;
       I.lazyFp = U.$('#irqLazy', el).checked;
       I.compare = U.$('#irqCmp', el).checked;
+      // wartości spoza zakresu pól: poprawione i pokazane (ujemna częstotliwość dawała przerwanie co cykl,
+      // priorytet 99 zawijał się w NVIC do 3)
+      const fixed = [];
+      const num = (sel, lo, hi, def, what) => {
+        const x = U.$(sel, el);
+        const raw = String(x.value).trim();
+        let v = Number(raw);
+        if (raw === '' || !Number.isFinite(v)) v = def;
+        const c = Math.min(hi, Math.max(lo, Math.round(v)));
+        if (raw !== '' && c !== v) fixed.push(`${what}: ${c}`);
+        return c;
+      };
       I.sources.forEach((s, i) => {
         s.handler = U.$(`[data-ih="${i}"]`, el).value;
-        s.hz = +U.$(`[data-ihz="${i}"]`, el).value || 1000;
+        s.hz = num(`[data-ihz="${i}"]`, 1, 1e9, s.hz > 0 ? s.hz : 1000, 'częstotliwość (Hz, 1 lub więcej)');
         s.unit = 'hz';
-        s.prio = +U.$(`[data-ip="${i}"]`, el).value;
-        s.count = +U.$(`[data-ic="${i}"]`, el).value || 0;
-        s.jitter = +U.$(`[data-ij="${i}"]`, el).value || 0;
+        s.prio = num(`[data-ip="${i}"]`, 0, 15, s.prio != null ? s.prio : 8, 'priorytet (0–15)');
+        s.count = num(`[data-ic="${i}"]`, 0, 1e9, 0, 'liczba zgłoszeń (0 = bez limitu)');
+        s.jitter = num(`[data-ij="${i}"]`, 0, 50, 0, 'jitter (0–50 %)');
         s.on = true;
       });
       save();
+      if (fixed.length) {
+        U.toast('Poprawiono wartości spoza zakresu: ' + [...new Set(fixed)].join(', ') + '.', 'warn');
+        A.render();
+      }
     };
     U.$$('input,select', U.$('.irqsrc', el)).forEach((x) => (x.onchange = rd));
     ['#irqOn', '#irqWin', '#irqLazy', '#irqCmp'].forEach((s) => (U.$(s, el).onchange = rd));
     U.$('#irqAdd', el).onclick = () => {
       rd();
+      // procedura z kodu, której nie ma jeszcze żadne źródło; bez procedur w kodzie SysTick_Handler z ostrzeżeniem
       I.sources.push({
-        handler: opts.find((h) => !I.sources.some((s) => s.handler === h)) || opts[0],
+        handler: handlers.find((h) => !I.sources.some((s) => s.handler === h)) || handlers[0] || 'SysTick_Handler',
         unit: 'hz',
         hz: 10000,
         prio: 8,
@@ -211,6 +232,27 @@
       save();
       A.render();
     };
+    U.$$('[data-itpl]', el).forEach(
+      (b) =>
+        (b.onclick = () => {
+          rd();
+          const h = I.sources[+b.dataset.itpl].handler;
+          const done = [];
+          for (const v of S.variants) {
+            if (H.findHandlers(v.files).includes(h)) continue;
+            const f = v.files.find((x) => /[.](c|cpp|cc)$/i.test(x.name));
+            if (!f) continue;
+            const cpp = /[.](cpp|cc)$/i.test(f.name);
+            const body = `${cpp ? 'extern "C" ' : ''}void ${h}(void)\n{\n    /* obsługa przerwania */\n}\n`;
+            f.code = f.code.trimEnd() + '\n\n' + body;
+            done.push(v.id + '/' + f.name);
+          }
+          A.persist();
+          if (done.length) U.toast(`Dodano procedurę ${h} do ${done.join(', ')}`, 'ok');
+          else U.toast(`Nie ma pliku .c, do którego można dodać ${h}. Dodaj plik w zakładce Kod.`, 'err');
+          A.render();
+        }),
+    );
     U.$$('[data-idel]', el).forEach(
       (b) =>
         (b.onclick = () => {
@@ -241,15 +283,29 @@
         }),
     );
     const calc = () => {
-      const d = +U.$('#calcD', el).value,
-        f = +U.$('#calcF', el).value,
-        mhz = +U.$('#calcM', el).value;
+      const val = (sel) => {
+        const raw = String(U.$(sel, el).value).trim();
+        return raw === '' ? NaN : Number(raw);
+      };
+      const d = val('#calcD'),
+        f = val('#calcF'),
+        mhz = val('#calcM');
+      const out = U.$('#calcR', el);
+      if (!(d >= 0 && f > 0 && mhz > 0 && Number.isFinite(d + f + mhz))) {
+        out.innerHTML =
+          '<span class="muted">Wpisz czas ISR w cyklach (0 lub więcej), częstotliwość w Hz i zegar w MHz (większe od 0).</span>';
+        return;
+      }
       S.irqCalcD = d;
       S.irqCalcF = f;
       const per = d + core.irqEntry + core.irqExit,
-        load = (per * f) / (mhz * 1e6);
-      U.$('#calcR', el).innerHTML =
-        `Na jedno przerwanie: ${U.fmt(per)} cykli (${U.fmtUs(per, mhz)}). Obciążenie CPU: <b class="${load > 0.7 ? 'badt' : ''}">${U.fmt(100 * load, 1)}%</b>. Maksymalna częstotliwość (100% CPU): ${U.fmtHz((mhz * 1e6) / per)}.`;
+        load = (per * f) / (mhz * 1e6),
+        maxHz = (mhz * 1e6) / per;
+      const loadTxt =
+        load > 1
+          ? `<b class="badt">ponad 100% (${U.fmt(load, load < 10 ? 1 : 0)}× za dużo)</b>: procedura z narzutem trwa dłużej niż odstęp między przerwaniami, więc program główny nie dostanie czasu procesora`
+          : `<b class="${load > 0.7 ? 'badt' : ''}">${U.fmt(100 * load, 1)}%</b>`;
+      out.innerHTML = `Na jedno przerwanie: ${U.pl(per, 'cykl', 'cykle', 'cykli')} (${U.fmtUs(per, mhz)}). Obciążenie CPU: ${loadTxt}. Maksymalna częstotliwość (100% CPU): ${maxHz >= 1 ? U.fmtHz(maxHz) : U.fmt(maxHz, 3) + ' Hz'}.`;
     };
     ['#calcD', '#calcF', '#calcM'].forEach((s) => (U.$(s, el).oninput = calc));
     calc();
@@ -263,11 +319,21 @@
     if (tl && q) drawTimeline(tl, q, sel.core);
   };
 
+  /** Ostrzeżenie pod źródłem przerwań, którego procedury nie ma w kodzie (wszystkich albo części wariantów). Emulator
+   *  pomija takie źródło (machine.js: „Nie znaleziono … w tablicy wektorów”), więc wynik byłby bez przerwań. */
+  function missHtml(h, i, miss, nVar) {
+    if (!h || !miss.length) return '';
+    const where =
+      miss.length === nVar
+        ? 'W kodzie nie ma procedury'
+        : `W ${miss.length > 1 ? 'wariantach' : 'wariancie'} ${miss.map(esc).join(', ')} nie ma procedury`;
+    return `<tr class="irqmiss"><td colspan="6"><div class="callout warn">${where} <code>${esc(h)}</code>, więc to źródło nie wygeneruje przerwań (emulator je pominie z ostrzeżeniem „Nie znaleziono … w tablicy wektorów”). Dodaj ją, np. <code>void ${esc(h)}(void) { … }</code>, albo wybierz procedurę z listy. <button class="btn sm" data-itpl="${i}">Wstaw szablon procedury</button></div></td></tr>`;
+  }
   /** Przeciążone buildy (program główny bez ani jednego cyklu) z przejściem do każdego z nich. */
   function overList(ks, sel) {
     const over = ks.filter((k) => A.irqOverload(S.results.builds.get(k)));
     if (!over.length) return '';
-    return `<div class="callout overlist"><b>Przeciążenie przerwaniami w ${over.length} z ${ks.length} buildów:</b> ${over
+    return `<div class="callout overlist"><b>Przeciążenie przerwaniami: ${U.ofBuilds(over.length, ks.length)}:</b> ${over
       .map((k) =>
         k === (sel && sel.k)
           ? `<b>${esc(M(k).label)}</b>`
@@ -499,7 +565,7 @@
     U.toast('Dodano #include i sygnaturę ' + f.n + ' do ' + v.id + '/' + file.name, 'ok');
   }
 
-  // =================================================================== AUTOOPTYMALIZATOR
+  // =================================================================== OPTYMALIZATOR
   V.optymalizator = (el) => {
     const st = (S.opt = S.opt || {
       level: 'full',
@@ -517,7 +583,7 @@
     <div class="head2"><div><h1>Optymalizator</h1><p class="lede">Sam szuka najszybszej (albo najmniejszej) wersji kodu: przeszukuje flagi kompilatora, stosuje transformacje źródła (akumulatory, rozwijanie pętli, SMLAD, odwrotność zamiast dzielenia, restrict…) i ich kombinacje, podmienia proste pętle na funkcje CMSIS-DSP. Każdego kandydata kompiluje, symuluje na wybranych rdzeniach i <b>weryfikuje</b>: wyniki muszą zgadzać się z referencją w zadanej tolerancji, a testy przechodzić.</p></div></div>
     <div class="grid2"><div class="panel"><h2>Ustawienia</h2>
       <div class="row wrap"><label class="fld">Wariant startowy <select id="oV">${S.variants.map((v, i) => `<option value="${i}"${i === st.variant ? ' selected' : ''}>${esc(v.id + ' · ' + v.name)}</option>`).join('')}</select></label>
-        <label class="fld">Zakres <select id="oL"><option value="quick"${st.level === 'quick' ? ' selected' : ''}>szybki (≈30 buildów)</option><option value="full"${st.level === 'full' ? ' selected' : ''}>pełny (≈90)</option><option value="deep"${st.level === 'deep' ? ' selected' : ''}>głęboki (≈220)</option></select></label>
+        <label class="fld">Zakres <select id="oL"><option value="quick"${st.level === 'quick' ? ' selected' : ''}>szybki (do 30 buildów)</option><option value="full"${st.level === 'full' ? ' selected' : ''}>pełny (do 90)</option><option value="deep"${st.level === 'deep' ? ' selected' : ''}>głęboki (do 220)</option></select></label>
         <label class="fld">Cel <select id="oG"><option value="time"${st.goal === 'time' ? ' selected' : ''}>najkrótszy czas</option><option value="size"${st.goal === 'size' ? ' selected' : ''}>najmniejszy flash</option><option value="balance"${st.goal === 'balance' ? ' selected' : ''}>kompromis</option></select></label></div>
       <div class="row memrow"><label class="fld sm" data-tip="Maksymalna różnica wyników względem referencji (-O2), względem największej wartości wyjścia. 0 = bit w bit (wyklucza -ffast-math).">Tolerancja <input id="oT" type="number" step="0.00001" min="0" value="${st.tol}"></label>
         <label class="fld sm" data-tip="Kandydaci z większym flashem są odrzucani; puste pole = bez limitu.">Limit flash [KB] <input id="oF" type="number" min="0" value="${st.maxFlash || ''}" placeholder="bez"></label>
@@ -531,10 +597,10 @@
       <div class="panel"><h2>Co jest sprawdzane</h2><ol class="steps">
         <li><b>Referencja</b>: wariant startowy z -O2 na każdym rdzeniu. Jego wyjścia są wzorcem.</li>
         <li><b>Flagi</b>: -O3, -Os, -Ofast, LTO, -funroll-loops, scalanie FMA, ${'GCC: -fvariable-expansion-in-unroller, -fipa-pta, -fsched-pressure'}.</li>
-        <li><b>Transformacje źródła</b>: każda reguła z zakładki Sugestie osobno, z dwoma najlepszymi zestawami flag.</li>
+        <li><b>Transformacje źródła</b>: reguły z zakładki Sugestie, każda osobno (w zakresie szybkim 3 pierwsze, w pozostałych do 8), z dwoma najlepszymi zestawami flag.</li>
         <li><b>CMSIS-DSP</b>: pętle typu iloczyn skalarny, suma, operacje na wektorach, sinf/cosf → odpowiednie funkcje <code>arm_*</code>.</li>
-        <li><b>Kombinacje</b>: najlepszy wariant + kolejna reguła (zachłannie, do 2 kroków).</li>
-        <li><b>Weryfikacja i ranking</b>: odrzucone są buildy z różnicą ponad tolerancję, błędem testu albo awarią. Front Pareto pokazuje najlepsze kompromisy czas/rozmiar.</li></ol></div></div>
+        <li><b>Kombinacje</b> (poza zakresem szybkim): najlepszy wariant + kolejna reguła (zachłannie, do 2 kroków).</li>
+        <li><b>Weryfikacja i ranking</b>: odrzucone są buildy z różnicą ponad tolerancję, błędem testu albo awarią. Ranking i front Pareto (najlepsze kompromisy czas/rozmiar) liczone są osobno dla każdego rdzenia, względem jego -O2.</li></ol></div></div>
     ${res ? optResults(res) : ''}</section>`;
     const rd = () => {
       st.variant = +U.$('#oV', el).value;
@@ -610,7 +676,7 @@
     const best = res.ranking[0];
     return `<div class="panel"><h2>${best ? `Najlepiej: ${esc(best.v.desc || best.v.name)} z ${esc(best.c.label)}: ${U.fmt(best.speedup || 1, 2)}× względem -O2` : 'Brak poprawnych kandydatów'}</h2>
     <p class="sub">${res.builds} buildów, ${res.ranking.length} poprawnych, ${rej.length} odrzuconych. Kompilator: ${esc(res.toolchain ? res.toolchain.banner : '')}.</p>
-    <div class="grid2"><div><div class="fig" id="oSc"></div>${Ch.legend(res.cores.map((id) => ({ color: SER[TM.CORE_ORDER.indexOf(id) % 8], label: TM.CORES[id].short })))}<p class="note">Wyróżnione punkty to front Pareto (nie da się poprawić czasu bez straty rozmiaru).</p></div>
+    <div class="grid2"><div><div class="fig" id="oSc"></div>${Ch.legend(res.cores.map((id) => ({ color: SER[TM.CORE_ORDER.indexOf(id) % 8], label: TM.CORES[id].short })))}<p class="note">Wyróżnione punkty to front Pareto, osobno dla każdego rdzenia (nie da się poprawić czasu bez straty rozmiaru).</p></div>
     <div class="scroll tall"><table class="tbl"><thead><tr><th>#</th><th>kod</th><th>konfiguracja</th><th class="n">cykle</th><th class="n">vs -O2</th><th class="n">flash</th><th class="n">błąd wzgl.</th><th></th></tr></thead><tbody>
     ${top.map((e, i) => `<tr${e.pareto ? ' class="sel"' : ''}><td>${i + 1}</td><td>${esc(e.v.desc || e.v.name)}</td><td>${esc(e.c.label)}</td><td class="n">${U.fmt(e.cyc)}</td><td class="n good">${U.fmt(e.speedup || 1, 2)}×</td><td class="n">${U.fmtB(e.flash)}</td><td class="n">${e.ver.maxRel ? U.fmt(e.ver.maxRel, 6) : '0'}</td><td><button class="lnk" data-apply="${i}">zastosuj</button></td></tr>`).join('')}
     </tbody></table></div></div>

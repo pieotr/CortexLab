@@ -50,7 +50,14 @@ def _download_gcc() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        WORK_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(
+            f"Nie mogę utworzyć folderu roboczego {WORK_DIR} ({exc.strerror or exc}). Wskaż inny folder zmienną "
+            "CORTEXLAB_WORK, np. CORTEXLAB_WORK=~/cortexlab-work python3 -m cortexlab."
+        )
+        return 1
     if paths.WORK_DIR_WARNING:
         print(paths.WORK_DIR_WARNING)
     prune()  # job folders left by earlier runs

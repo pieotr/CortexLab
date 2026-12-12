@@ -284,3 +284,87 @@ test('findings: cached per selected build (S.sel), recomputed when the selection
     Object.assign(CL, saved);
   }
 });
+
+test('findings: direction of a slower variant, plural of cores, the fastest build that computes wrong', () => {
+  const saved = { S: CL.S, VH: CL.ViewsHelpers, App: CL.App, Outputs: CL.Outputs };
+  const strip = (h) => h.replace(/<[^>]+>/g, '');
+  try {
+    // wariant B = kod A z -O0 (ok. 4× wolniejszy), ta sama konfiguracja: zakres w kierunku tytułu, nie 0,2×–0,3×
+    const a = mk('dot', 'A|O2');
+    const b = mk('dot', 'A|O0', 'm4', { key: 'B|O2', v: { id: 'B' }, label: 'B slow' });
+    const m7 = mk('dot', 'A|m7_O2', 'm7', { c: { opt: 'O2', lto: false, fpu: 'hard', flags: '', core: 'm7' } });
+    const m0 = mk('dot', 'A|m0_O2', 'm0', { c: { opt: 'O2', lto: false, fpu: 'soft', flags: '', core: 'm0' } });
+    const ms = [a, b, m7, m0];
+    m7.tPass = 1;
+    m7.tTot = 2; // najszybszy (M7) liczy źle
+    CL.S = {
+      results: { stamp: 7, order: ms.map((m) => m.key), builds: new Map(ms.map((m) => [m.key, m.b])) },
+      benchIdx: 0,
+    };
+    CL.ViewsHelpers = { keysOk: () => ms.map((m) => m.key), M: (k) => ms.find((m) => m.key === k) };
+    CL.App = { irqOverload: () => null };
+    CL.Outputs = null;
+    const f = I.findings();
+    const v = f.find((x) => x.id === 'var-B');
+    assert.match(v.title, /^Wariant B wolniejszy od A: średnio (\d+),(\d+)×/);
+    const g = Number(v.title.match(/średnio ([\d,]+)×/)[1].replace(',', '.'));
+    assert.ok(g > 2, 'B około 4× wolniejszy');
+    assert.match(strip(v.text), /0 z 1 pary na korzyść B\. Czas B \/ czas A w parach od ([\d,]+)× do \1×/);
+    assert.ok(!/0,\d+×/.test(v.text), 'bez krotności < 1 przy wolniejszym wariancie');
+    const conf = f.find((x) => x.id === 'conf');
+    assert.equal(conf.title, 'Modele M7, M0 nie były sprawdzane na płytce');
+    const best = f.find((x) => x.id === 'best');
+    assert.equal(best.key, m7.key);
+    assert.match(strip(best.text), /Uwaga: w najszybszym buildzie testy nie przechodzą \(1 z 2\)/);
+    const t = f.find((x) => x.id === 'tests');
+    assert.match(strip(t.text), /przechodzi 1 z 2 testów/);
+    // jeden rdzeń spoza M4: liczba pojedyncza; wyjścia inne niż w referencji też unieważniają czas najszybszego
+    ms.splice(3, 1);
+    m7.tPass = 2;
+    CL.S.results = Object.assign({}, CL.S.results, { stamp: 8, order: ms.map((m) => m.key) });
+    CL.Outputs = {
+      OC: { same: { level: 0 }, int: { level: 2 } },
+      summary: () => ({
+        ref: a.key,
+        cells: new Map([
+          [a.key, { cls: 'same' }],
+          [m7.key, { cls: 'int' }],
+          [b.key, { cls: 'same' }],
+        ]),
+      }),
+      headline: () => ({ level: 2, text: '1 z 3 buildów daje inne wyniki' }),
+      okKeys: () => ms.map((m) => m.key),
+    };
+    const f2 = I.findings();
+    assert.equal(f2.find((x) => x.id === 'conf').title, 'Model M7 nie był sprawdzany na płytce');
+    assert.match(
+      strip(f2.find((x) => x.id === 'best').text),
+      /w najszybszym buildzie wyjścia różnią się od referencji/,
+    );
+  } finally {
+    Object.assign(CL, saved);
+  }
+});
+
+test('findings: a range of cycles takes the plural of its last number (100…122 cykle, 100…125 cykli)', () => {
+  const saved = { S: CL.S, VH: CL.ViewsHelpers, App: CL.App, Outputs: CL.Outputs };
+  try {
+    const m = mk('dot', 'A|O2');
+    CL.S = { results: { stamp: 9, order: [m.key], builds: new Map([[m.key, m.b]]) }, benchIdx: 0 };
+    CL.ViewsHelpers = { keysOk: () => [m.key], M: () => m };
+    CL.App = { irqOverload: () => null };
+    CL.Outputs = null;
+    const title = (max) => {
+      m.bench = Object.assign({}, m.bench, { kind: 'samples', min: 100, max, avg: 110, runs: [] });
+      CL.S.results.stamp++;
+      m.cyc = max; // klucz pamięci wniosków
+      CL.S.results.builds.get(m.key).run.benches[0].cycles = max;
+      return I.findings().find((f) => f.id === 'var').title;
+    };
+    assert.equal(title(122), 'Czas zależy od danych: 100…122 cykle');
+    assert.equal(title(125), 'Czas zależy od danych: 100…125 cykli');
+    assert.equal(title(112), 'Czas zależy od danych: 100…112 cykli');
+  } finally {
+    Object.assign(CL, saved);
+  }
+});

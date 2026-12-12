@@ -60,6 +60,7 @@ Zasady:
 | `ui/js/app/lessons_data.js` | `node tools/build_lessons.js` | po zmianie asemblera w `ui/js/app/lessons.js` |
 | `ui/js/demo_data.js` | `npm run build:demo` | po zmianie kodu przykładów, harnessu albo runtime (hash wariantów musi się zgadzać, inaczej UI nie użyje danych demo) |
 | `ui/js/data/cmsis_catalog.js` | `python tools/gen_cmsis_catalog.py` | po aktualizacji CMSIS-DSP |
+| `ui/js/emu/mve_tab.js` | `python tools/gen_mve.py arm.json` (`arm.json`: rekordy TableGen ARM z `llvm-tblgen --dump-json`, opis w nagłówku skryptu) | po zmianie listy instrukcji Armv8.1-M albo wersji LLVM |
 | `dist/cortexlab.html` | `npm run build:standalone` | wersja jednoplikowa (Pages, wydania) |
 
 CI sprawdza, czy `lessons_data.js` odpowiada źródłom lekcji.
@@ -73,8 +74,9 @@ CI sprawdza, czy `lessons_data.js` odpowiada źródłom lekcji.
 
 ## Wydanie
 
-1. Zaktualizuj `__version__` w `cortexlab/__init__.py`, `version` w `package.json` i `pyproject.toml`, stopkę
-   w `ui/index.html` i [CHANGELOG.md](../CHANGELOG.md).
+1. Zaktualizuj `__version__` w `cortexlab/__init__.py`, `version` w `package.json` i `pyproject.toml`, `CL.VERSION`
+   w `ui/js/app/shell.js`, numer wersji w nagłówku i stopce `ui/index.html` (`ver-txt`) i
+   [CHANGELOG.md](../CHANGELOG.md). Test w `tests/js/insights.test.js` sprawdza, że wszystkie są równe.
 2. Uruchom wszystkie testy i lint.
 3. Utwórz tag `vX.Y.Z` i wypchnij go: workflow `release.yml` dołączy do wydania `cortexlab.html` i archiwum źródeł.
 

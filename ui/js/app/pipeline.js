@@ -5,22 +5,44 @@
   const U = CL.U,
     T = CL.Thumb,
     ELF = CL.ELF;
-  const REASON_COL = {
-    load: 'var(--s1)',
-    agu: 'var(--s7)',
-    fpu: 'var(--s2)',
-    'fpu-busy': 'var(--s5)',
-    mul: 'var(--s3)',
-    div: 'var(--s4)',
-    flags: 'var(--s6)',
-    branch: 'var(--s8)',
-    fetch: 'var(--s4)',
-    dfetch: 'var(--s4)',
-    alu: 'var(--s7)',
-    mispredict: 'var(--s8)',
-    irq: 'var(--rose)',
-    pair: 'var(--dusk)',
-  };
+  /** Grupy przyczyn przestojów na wykresach słupkowych: rodzeństwo (np. skok i błędna predykcja) to jeden odcinek,
+   *  w tabelach przyczyny zostają osobno. Kolejność odcinków jest stała, a kolory dobrane walidatorem palety
+   *  (OKLab, widzenie normalne i protan/deutan) tak, żeby często sąsiadujące grupy dało się odróżnić w obu motywach.
+   *  „Wykonanie bez przestojów” rysujemy zawsze kolorem var(--line2) (EXEC_COL). */
+  const STALL_GROUPS = [
+    { id: 'load', label: 'dane z pamięci', color: 'var(--s1)', keys: ['load'] },
+    { id: 'alu', label: 'zależność od ALU', color: 'var(--s3)', keys: ['alu', 'agu', 'flags', 'vpr'] },
+    { id: 'muldiv', label: 'mnożenie i dzielenie', color: 'var(--s8)', keys: ['mul', 'div'] },
+    { id: 'fpu', label: 'FPU i Helium', color: 'var(--s4)', keys: ['fpu', 'fpu-busy', 'vec', 'vpipe'] },
+    { id: 'branch', label: 'skoki', color: 'var(--s7)', keys: ['branch', 'mispredict'] },
+    { id: 'fetch', label: 'pobieranie z flash i cache', color: 'var(--s6)', keys: ['fetch', 'dfetch'] },
+    { id: 'pair', label: 'brak pary (dual-issue)', color: 'var(--s5)', keys: ['pair'] },
+    { id: 'irq', label: 'przerwania', color: 'var(--s2)', keys: ['irq'] },
+  ];
+  const EXEC_COL = 'var(--line2)';
+  const GROUP_OF = {};
+  const REASON_COL = {};
+  for (const g of STALL_GROUPS)
+    for (const k of g.keys) {
+      GROUP_OF[k] = g;
+      REASON_COL[k] = g.color;
+    }
+  /** Przestoje pomiaru w grupach (stała kolejność, tylko niezerowe): [{id, label, color, cyc, parts:[[klucz, cykle]]}].
+   *  Nieznana przyczyna trafia do ostatniej grupy „inne”. */
+  function stallGroups(reasons) {
+    const acc = new Map();
+    for (const [k, v] of Object.entries(reasons || {})) {
+      if (!(v > 0)) continue;
+      const g = GROUP_OF[k] || { id: 'other', label: 'inne', color: 'var(--muted)' };
+      const a = acc.get(g.id) || { id: g.id, label: g.label, color: g.color, cyc: 0, parts: [] };
+      a.cyc += v;
+      a.parts.push([k, v]);
+      acc.set(g.id, a);
+    }
+    return STALL_GROUPS.map((g) => acc.get(g.id))
+      .concat(acc.get('other') || [])
+      .filter(Boolean);
+  }
   const REASON_PL = {
     load: 'dane z pamięci',
     agu: 'adres z poprzedniej instr.',
@@ -36,6 +58,9 @@
     mispredict: 'błędna predykcja skoku',
     irq: 'przerwanie (wejście/wyjście)',
     pair: 'brak pary (dual-issue)',
+    vpipe: 'potok Helium zajęty',
+    vec: 'wynik wektora lub FPU',
+    vpr: 'predykat VPR',
   };
   // flagi wierszy śladu (jak CL.Machine.TF)
   const F_PAIR = 1,
@@ -616,8 +641,8 @@
     return (
       '<div class="legend">' +
       items.map(([c, l]) => `<span><i class="lg ${c}"></i>${l}</span>`).join('') +
-      Object.entries({ load: 1, agu: 1, fpu: 1, 'fpu-busy': 1, div: 1 })
-        .map(([k]) => `<span><i class="lg stall" style="--rc:${REASON_COL[k]}"></i>przestój: ${REASON_PL[k]}</span>`)
+      STALL_GROUPS.filter((g) => ['load', 'alu', 'muldiv', 'fpu'].includes(g.id))
+        .map((g) => `<span><i class="lg stall" style="--rc:${g.color}"></i>przestój: ${g.label}</span>`)
         .join('') +
       '</div>'
     );
@@ -708,6 +733,9 @@
     reasonLegend,
     REASON_COL,
     REASON_PL,
+    STALL_GROUPS,
+    EXEC_COL,
+    stallGroups,
     asBuf,
     loopRuns,
     analyze,

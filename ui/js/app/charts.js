@@ -39,6 +39,20 @@
   /** Etykiety punktów bez nachodzenia (w kolejności items = priorytet): dla każdej pierwsze wolne z kilku miejsc wokół
    *  punktu — w granicach box {l, r, t, b}, bez zajętej już etykiety i bez innego punktu z dots [{x, y}].
    *  Zwraca prostokąty {x, y, w, h} (y = góra) albo null, gdy nie ma miejsca: etykieta zostaje wtedy w podpowiedzi. */
+  /** Szerokość etykiety punktu (svg .plab: 12px Inter, wybrany punkt pogrubiony) zmierzona w przeglądarce; bez
+   *  canvas (testy w Node) oszacowana. Szacunek na znak mylił się przy pogrubionych i szerokich literach. */
+  let measCtx;
+  function labelW(text, bold) {
+    if (measCtx === undefined)
+      try {
+        measCtx = (typeof document !== 'undefined' && document.createElement('canvas').getContext('2d')) || null;
+      } catch (e) {
+        measCtx = null;
+      }
+    if (!measCtx) return text.length * (bold ? 7.2 : 6.6);
+    measCtx.font = `${bold ? 700 : 400} 12px Inter, system-ui, sans-serif`;
+    return measCtx.measureText(text).width;
+  }
   function placeLabels(items, box, dots) {
     const h = 14,
       R = 7;
@@ -163,12 +177,13 @@
           out
             .map((p) => (p.short || p.label) + ' (' + yFmt(p.y) + ')')
             .slice(0, 3)
-            .join('; ');
+            .join('; ') +
+          (out.length > 3 ? ` i ${out.length - 3} więcej (najedź)` : '');
         const txt =
           full.length * 6.4 < W - m.l - 40
             ? full
             : `${U.pl(out.length, 'build', 'buildy', 'buildów')} poza skalą (najedź)`;
-        s += `<text class="tick" x="${W - m.r}" y="${m.t - 14}" text-anchor="end" data-tip="${U.esc(out.map((p) => p.label + ': ' + yTip(p.y) + ', ' + U.fmtB(p.x)).join('<br>'))}">${U.esc(txt)}</text>`;
+        s += `<text class="tick" x="${W - m.r}" y="${m.t - 14}" text-anchor="end" data-tip="${U.esc(out.map((p) => U.esc(p.label + ': ' + yTip(p.y) + ', ' + U.fmtB(p.x))).join('<br>'))}">${U.esc(txt)}</text>`;
       }
       // etykiety: wybrany punkt, potem front Pareto od lewej; bez nachodzenia na siebie i na inne punkty,
       // a bez miejsca — tylko w podpowiedzi, punkt dostaje obwódkę „etykieta po najechaniu”
@@ -176,7 +191,8 @@
         .filter((p) => p.pareto || p.sel)
         .sort((a, b) => (b.sel ? 1 : 0) - (a.sel ? 1 : 0) || a.x - b.x);
       const spots = placeLabels(
-        labelled.map((p) => ({ x: sx(p.x), y: sy(p.y), w: (p.short || p.label).length * 6.6 + 6 })),
+        // +8: tekst zaczyna się 3 px od lewej krawędzi, a obwódka (stroke 3 px) wystaje po obu stronach
+        labelled.map((p) => ({ x: sx(p.x), y: sy(p.y), w: labelW(p.short || p.label, p.sel) + 8 })),
         { l: m.l + 2, r: W - m.r, t: m.t - 8, b: H - m.b },
         points.map((p) => ({ x: sx(p.x), y: sy(p.y) })),
       );
@@ -186,7 +202,7 @@
         const x = sx(p.x),
           y = sy(p.y),
           col = SERIES[(p.series || 0) % 8];
-        s += `<g class="pt${p.sel ? ' sel' : ''}" data-key="${U.esc(p.key)}" data-tip="${U.esc(p.tip || p.label)}"><circle cx="${x}" cy="${y}" r="16" class="hit"/>${hidden.has(p) ? `<circle cx="${x}" cy="${y}" r="10" class="nolab"/>` : ''}<circle cx="${x}" cy="${y}" r="${p.sel ? 7 : 5.5}" fill="${col}"${p.pareto ? ' class="pf"' : ''}/></g>`;
+        s += `<g class="pt${p.sel ? ' sel' : ''}" data-key="${U.esc(p.key)}" data-tip="${U.esc(p.tip || U.esc(p.label))}"><circle cx="${x}" cy="${y}" r="16" class="hit"/>${hidden.has(p) ? `<circle cx="${x}" cy="${y}" r="10" class="nolab"/>` : ''}<circle cx="${x}" cy="${y}" r="${p.sel ? 7 : 5.5}" fill="${col}"${p.pareto ? ' class="pf"' : ''}/></g>`;
       }
       labelled.forEach((p, i) => {
         const r = spots[i];
@@ -225,7 +241,15 @@
           segs += `<i style="width:${((100 * v) / max).toFixed(3)}%;${s.color ? 'background:' + s.color : ''}" class="${s.cls || ''}" data-tip="${U.esc(s.tip || '')}"></i>`;
         }
         if (r.segs.reduce((a, s) => a + s.v, 0) > max * 1.001) segs += '<b class="ov" title="poza skalą"></b>';
-        return `<div class="br${r.sel ? ' sel' : ''}${r.dim ? ' dim' : ''}" data-key="${U.esc(r.key || '')}"><div class="bl">${U.esc(r.label)}${r.sub ? `<small>${U.esc(r.sub)}</small>` : ''}</div><div class="bt">${segs}${r.mark != null ? `<b class="mk" style="left:${((100 * r.mark) / max).toFixed(2)}%"></b>` : ''}</div><div class="bv">${r.val}</div></div>`;
+        // znacznik (np. build bazowy) poza przyciętą skalą: na prawej krawędzi, z opisem (inaczej left: 11114 %
+        // rozpychał stronę na dziesiątki tysięcy pikseli)
+        const mk =
+          r.mark == null
+            ? ''
+            : r.mark > max
+              ? '<b class="mk out" style="left:calc(100% - 2px)" title="build bazowy poza skalą (w prawo)"></b>'
+              : `<b class="mk" style="left:${((100 * Math.max(0, r.mark)) / max).toFixed(2)}%"></b>`;
+        return `<div class="br${r.sel ? ' sel' : ''}${r.dim ? ' dim' : ''}" data-key="${U.esc(r.key || '')}"><div class="bl">${U.esc(r.label)}${r.sub ? `<small>${U.esc(r.sub)}</small>` : ''}</div><div class="bt">${segs}${mk}</div><div class="bv">${r.val}</div></div>`;
       })
       .join('');
     if (o.onPick)
@@ -247,10 +271,16 @@
       // o.logY: oś logarytmiczna (wartości dodatnie, rysowane jako log10; podpowiedzi z wartościami)
       const lg = !!o.logY;
       const vals = series.map((s) => (lg ? s.values.map((v) => (v > 0 ? Math.log10(v) : NaN)) : s.values));
-      const all = vals.flatMap((v) => v.filter(Number.isFinite));
       const zero = o.zero && !lg;
-      let y0 = Math.min(...all, zero ? 0 : Infinity),
-        y1 = Math.max(...all, zero ? 0 : -Infinity);
+      // pętla zamiast Math.min(...): przy 65 536 elementach × kilka serii rozwinięcie argumentów przekracza limit
+      let y0 = zero ? 0 : Infinity,
+        y1 = zero ? 0 : -Infinity;
+      for (const v of vals)
+        for (const x of v)
+          if (Number.isFinite(x)) {
+            if (x < y0) y0 = x;
+            if (x > y1) y1 = x;
+          }
       if (!Number.isFinite(y0)) y0 = y1 = 0;
       const pad = lg ? 0.15 : (y1 - y0) * 0.08 || Math.abs(y1) * 0.1 || 1;
       y0 -= pad;

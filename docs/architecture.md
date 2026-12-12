@@ -40,10 +40,10 @@ Zwykły JavaScript bez bundlera. Każdy plik to funkcja natychmiastowa, która d
 | | `runner.js` | komunikacja z helperem, dane demo, metryki, porównanie wyjść (dopasowanie, klasy różnic, tekst) |
 | | `harness.js`, `cparse.js` | generowanie `main()` z sygnatury funkcji, lekki parser C |
 | | `views*.js`, `pipeline.js`, `charts.js`, `editor.js` | widoki zakładek |
-| | `trace_worker.js` | Web Worker zakładki Potok: ślad potoku (`R.traceSpanAsync`, `TraceBuf.pack`/`unpack`) liczony w tle; bez wątków (np. `file://`) ślad liczy się synchronicznie (`R.traceSpan`) |
+| | `trace_worker.js` | Web Worker emulacji w tle: przebiegi buildów w puli (`R.analyzeAsync`, najwyżej 6 wątków, wyniki jak `R.analyze`) i ślad zakładki Potok (`R.traceSpanAsync`, `TraceBuf.pack`/`unpack`). W wersji jednoplikowej wątek powstaje z Bloba: `tools/build_standalone.py` zapisuje treść wątku w `<script type="text/plain" id="cl-trace-worker">`, a skrypty emulatora mają `data-cl-src`. Bez wątków przebiegi i ślad liczą się synchronicznie (`R.analyze`, `R.traceSpan`) |
 | | `elfan.js` | analiza ELF bez interfejsu: kategorie funkcji, bloki podstawowe, dominatory i pętle naturalne, koszt bloków z modelu potoku, koszt linii C, reguły sugestii na kodzie maszynowym |
 | | `elfview.js` | zakładka ELF: skład kodu, rankingi, gorące miejsca, widok funkcji w C/asm, źródła z folderu albo helpera |
-| | `lessons.js`, `examples.js`, `suggest.js`, `optimizer.js` | lekcje, przykłady, reguły sugestii, autooptymalizator |
+| | `lessons.js`, `examples.js`, `suggest.js`, `optimizer.js` | lekcje, przykłady, reguły sugestii, Optymalizator |
 | `data/` | `isa.js`, `cmsis_catalog.js` | opis instrukcji, katalog CMSIS-DSP |
 
 Pliki generowane (nie edytuj ręcznie): `ui/js/demo_data.js`, `ui/js/app/lessons_data.js`,

@@ -53,8 +53,25 @@ float sqrtf(float x)
   float y = v.f; for (int i = 0; i < 4; i++) y = 0.5f * (y + x / y); return y;
 #endif
 }
+/* Pierwsze przybliżenie z sqrtf: poza zakresem float (|x| < 2^-126 albo ≥ 2^127) liczba jest najpierw skalowana
+ * parzystą potęgą dwójki, inaczej (float)x dałby 0 albo nieskończoność, a wynik inf albo NaN. */
 double sqrt(double x)
-{ if (x <= 0.0) return x == 0.0 ? x : (0.0 / 0.0); double y = (double)sqrtf((float)x); for (int i = 0; i < 3; i++) y = 0.5 * (y + x / y); return y; }
+{
+  if (x <= 0.0) return x == 0.0 ? x : (0.0 / 0.0);
+  union { double d; uint64_t u; } v = { x };
+  int e = (int)(v.u >> 52), k = 0;
+  if (e == 0x7FF) return x; /* +inf, NaN */
+  if (e < 0x381 || e > 0x47D) {
+    if (e == 0) { v.d = x * 18014398509481984.0; e = (int)(v.u >> 52) - 54; } /* liczba zdenormalizowana: · 2^54 */
+    k = (e - 1023) >> 1; /* x = m · 2^(2k + 0 albo 1), m w [1, 2) */
+    v.u = (v.u & 0x000FFFFFFFFFFFFFull) | ((uint64_t)(e - 2 * k) << 52);
+    x = v.d;
+  }
+  double y = (double)sqrtf((float)x);
+  for (int i = 0; i < 3; i++) y = 0.5 * (y + x / y);
+  if (k) { v.d = y; v.u += (uint64_t)(int64_t)k << 52; y = v.d; }
+  return y;
+}
 float fabsf(float x) { union { float f; uint32_t u; } v = { x }; v.u &= 0x7FFFFFFFu; return v.f; }
 double fabs(double x) { union { double d; uint64_t u; } v = { x }; v.u &= 0x7FFFFFFFFFFFFFFFull; return v.d; }
 static float cl_sin_core(float x) { float x2 = x * x; return x * (1.0f + x2 * (-1.0f / 6 + x2 * (1.0f / 120 + x2 * (-1.0f / 5040 + x2 * (1.0f / 362880))))); }

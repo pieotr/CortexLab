@@ -3,6 +3,131 @@
 Format według [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracja według
 [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [4.0.0] - 2026-12-13
+
+Przegląd całej aplikacji pod kątem zgodności z prawdą i odporności na dane użytkownika. Sprawdziliśmy każdy przycisk,
+pole i ścieżkę edycji, wszystkie 17 przykładów i ok. 2100 twierdzeń w tekstach. Emulator porównaliśmy z Unicorn
+i QEMU. Emulacja buildów działa teraz w wątkach roboczych, więc strona nie zamiera, a emulator jest o ok. 20 % szybszy.
+Doszedł gotowiec q31/q15 kontra float.
+
+### Dodane
+
+- **Gotowiec „q31 i q15 kontra float: ten sam filtr FIR”** (qfloat): trzy warianty na M0, M4F i M7 z -O2 i -O3 -flto,
+  testy impulsu i stałej oraz gotowy wzorzec w zakładce Dokładność (binary128).
+- **Edytor**: Tab i Shift+Tab wcinają albo cofają wcięcie (także bloku zaznaczonych linii). Po Esc następny Tab
+  wychodzi z edytora, więc klawiatura nie zostaje w nim uwięziona. Enter zachowuje wcięcie, a Ctrl+Z cofa je razem
+  z nową linią. Makra rozpisane na kilka linii są podświetlone w całości. Opis klawiszy jest w skrótach klawiszowych
+  i w opisie pola dla czytników ekranu.
+- **Przerwania**: „+ źródło” proponuje procedurę obsługi, która jest w kodzie, a nie jest jeszcze użyta. Wiersz
+  źródła bez procedury ostrzega i mówi, których wariantów to dotyczy; przycisk „Wstaw szablon procedury” dopisuje ją
+  (w plikach .cpp z `extern "C"`). Pola mają zakresy (częstotliwość 1 Hz…1 GHz, priorytet 0–15, jitter 0–50 %), a zła
+  wartość wraca do poprzedniej z komunikatem. Podpowiedź wyjaśnia, że na M0 priorytet ma 2 bity (4 = 0). Kalkulator
+  obciążenia mówi wprost o przeciążeniu ponad 100 %.
+- **Ustawienia modelu rdzenia**: osobne pola P dla BL i dla CBZ/CBNZ (parametry były w modelu, ale nie dało się ich
+  zmienić).
+- **Import projektu (.json)**: ostrzeżenie o własnych flagach kompilatora w pliku. Wzorzec Dokładności z cudzego
+  projektu (program uruchamiany na komputerze, nie w emulatorze) wymaga potwierdzenia przed pierwszym sprawdzeniem.
+- `exit()` w kodzie kończy program w emulatorze (z funkcjami `atexit`); wcześniej `_exit` z libnosys kręcił się
+  w pętli aż do limitu instrukcji.
+
+### Zmienione
+
+- **Emulacja buildów w puli wątków** (`R.analyzeAsync`, najwyżej 6 wątków). Wyniki są bit w bit takie same jak
+  wcześniej (sprawdzone na 391 buildach demo), a strona reaguje w czasie emulacji. Wszystkie buildy demo liczą się
+  w 7 s zamiast 27 s; otwarcie cm_fft nie blokuje już interfejsu na kilka sekund. Wersja jednoplikowa (z dysku
+  i na GitHub Pages) też liczy w wątkach: wątek powstaje z tekstu emulatora zapisanego w stronie. Gdy wątków nie da
+  się uruchomić, emulacja idzie po kolei, a pasek postępu nadal się odświeża.
+- **Emulator** jest o ok. 20 % szybszy (np. cm_fft na M4 132 → 106 ms, na M0 5,1 → 4,1 s) przy niezmienionych liczbach
+  cykli.
+- **clang**: memcpy, memmove, memset, memcmp i strlen idą przez `__builtin_*` mimo `-ffreestanding`. CMSIS q15/q7 nie
+  kopiuje już danych pętlą bajt po bajcie: cm_q15 CMSIS na M4F zajmuje 2595 cykli zamiast 32 685. Zmieniły się dane
+  demo i wyniki clanga w testach firmware t_cmsis i t_mve.
+- Koniec programu (powrót z `main` albo `exit()`) opróżnia bufory stdio jak w C. Ostatnia linia printf bez `\n`
+  i pliki bez `fclose` trafiają do zakładki Wyjścia; wcześniej ginęły. Buildy GCC z newlib mają na końcu programu ok.
+  10 cykli i 20 bajtów więcej; pomiary benchmarków się nie zmieniają.
+- Teksty przykładów zmierzone na nowo i poprawione: tytuł „clone” (żadna kopia funkcji nie powstaje), opisy cm_dot,
+  cm_sin (szybki sinus; tolerancja wyjścia 5e-5, bo błąd `arm_sin_f32` sięga 1,9e-5), cm_biquad, cm_fft (rozmiary
+  tablic), lto, irq, q15, double, dot, fir. Chipy presetów konfiguracji liczą konfiguracje dla wybranych rdzeni.
+- Rady w Przeglądzie zależą od rdzenia. Na M4 i M33 więcej akumulatorów nie skraca łańcucha VFMA (3 cykle), a pomaga
+  przy VADD i VMUL; „load” na rdzeniach bez opóźnienia LDR mówi o dostępach do PPB.
+- Zatrzymanie w `Default_Handler` to „Przerwanie bez procedury obsługi: SysTick_Handler…” z odnośnikiem do zakładki
+  Przerwania, a nie „HardFault (kod 1)”.
+- Podgląd ELF „do porównania” pokazuje nazwę pliku i liczy go modelem jego rdzenia (plik M7 był liczony jako M4).
+  Przed zastąpieniem wyników porównania pyta.
+- Tytuły z flagami („-O3 -flto”) nie łamią się po myślniku; kilka łańcuchów „a · b · c” to teraz zdania.
+
+### Poprawione
+
+- **Bezpieczeństwo**:
+  - podpowiedzi przechodzą przez listę dozwolonych znaczników, więc nazwa wariantu, flaga albo funkcja z cudzego
+    projektu nie wstawi aktywnego HTML;
+  - helper odrzuca flagi, które uruchamiają programy albo zapisują pliki poza buildem: `-wrapper`, `-fplugin`,
+    `-B`, `@plik`, nieznane `-specs`, `-o`, `-MF`, `-save-temps`, `-fdump-*`, `-Wl,--plugin`, `-Xlinker` i podobne.
+    Flagi użytkownika są odrzucane z komunikatem, a flagi z projektu pomijane.
+- **Import projektu** przyjmuje tylko pola projektu, bez stanu sesji. Odrzuca pliki bez tekstu i konfiguracje
+  z nieznanym poziomem -O, usuwa duplikaty, a nieznany rdzeń zamienia na M4. Ręcznie poprawiony albo uszkodzony plik
+  nie psuje już stanu aplikacji. Nazwa projektu jest przycinana; nazwa zajęta dostaje „(2)”.
+- **Kompilacja w toku a zmiana projektu albo przykładu**: wyniki starego kodu są odrzucane. Wcześniej trafiały do
+  nowego projektu, a przerwane ponowne przeliczenie mieszało stare i nowe wyniki. Przykład otwarty w trakcie
+  przebiegu dostaje własny przebieg zaraz po nim, nie zostaje bez wyników.
+- **Parser C i generator harnessu**:
+  - `int a __attribute__((unused))` nie jest już brany za funkcję;
+  - `int a, b;` daje obie zmienne;
+  - `float buf[N]` ma nazwę `buf`;
+  - niezbalansowane nawiasy w `#if 0` albo w gałęziach `#ifdef` nie połykają dalszych funkcji;
+  - parametr `const float v[N]` z `#define N 16` użytkownika dostaje bufor 16 elementów. Wcześniej dostawał N
+    harnessu i funkcja czytała poza buforem;
+  - typedef tablic i wskaźników do const są rozpoznawane;
+  - funkcje statyczne przez makro (`__STATIC_INLINE`) i nieobsługiwane konstrukcje C++ (przeciążenia, szablony,
+    referencje, argumenty domyślne) nie trafiają na listę funkcji do mierzenia;
+  - enum zdefiniowany w liście parametrów kompiluje się.
+- **Emulator**:
+  - zaokrąglanie VCVTA w Helium;
+  - WFI przy PRIMASK=1 budzi się, gdy czeka przerwanie;
+  - ICSR (NMIPENDSET, RETTOBASE, ISRPENDING);
+  - priorytet wykonania po obniżeniu własnego priorytetu przez procedurę;
+  - zapis SYST_RVR w trakcie odliczania działa od następnego przeładowania;
+  - odczyt CVR zatrzymanego SysTick;
+  - źródło przerwania bez procedury nie działa już jako NMI;
+  - ELF z ogromnymi segmentami albo program potrzebujący ponad 256 MiB pamięci daje polski komunikat zamiast
+    RangeError.
+
+  Porównanie z Unicorn (ok. 170 tys. przypadków, M0…M33) i QEMU (ok. 10 tys. instrukcji MVE): 0 różnic.
+- **Zakładka Wyjścia**:
+  - −0 i NaN są porównywane po bitach;
+  - ULP dla f64 liczy się dokładnie;
+  - po zmianie rodzaju tolerancji domyślne progi są takie jak w konfiguratorze;
+  - w wydrukach `nan` i `-nan` liczą się jako ten sam wynik;
+  - podgląd mówi, gdy wyjście miało ponad 100 000 wartości i zostało obcięte.
+- **Dokładność**:
+  - części liczone na komputerze są scalane w kolejności iteracji, więc statystyki są takie same w każdym przebiegu;
+  - błąd jednej części zatrzymuje pozostałe;
+  - nieliczby w statystykach nie psują odpowiedzi;
+  - log wzorca podaje ścieżki względne;
+  - pomiar po ponownym otwarciu tego samego przykładu nie kończy się błędem „Cannot read properties of undefined”;
+  - wiersz zakresu danych nie wychodzi poza panel.
+- **Ustawienia**: pola modelu rdzenia przyjmują tylko liczby całkowite z zakresu. Zła wartość daje komunikat przy
+  polu, a model się nie zmienia; wcześniej przyjmowały 2.5, 1e12 i −5. Prośba o poprawienie pola znika po zmianie
+  rdzenia, poprawnym zastosowaniu albo resecie, a błąd skanowania projektu po następnym skanowaniu. „Wykryj ponownie”
+  toolchainy nie zostawia błędu bez obsługi, gdy helper nie odpowiada.
+- **Helper**:
+  - zatrzymanie zadania zabija całe drzewo procesów;
+  - komunikaty po polsku przy braku miejsca na dysku, braku uprawnień i za długiej ścieżce;
+  - zajęty port opisany wprost;
+  - chwilowy błąd sieci nie przerywa czekania na kompilację;
+  - helper, który nie odpowiada na `/api/status`, nie blokuje startu strony;
+  - brak pliku źródłowego dla widoku ELF nie daje błędu 400;
+  - pobieranie GCC sprawdza SHA-256, gdy Arm go publikuje.
+- **Wykresy**: etykiety punktów nie nachodzą na siebie (szerokość tekstu jest mierzona, a nie szacowana). Znacznik
+  buildu bazowego poza przyciętą skalą słupków jest pokazany przy krawędzi.
+- Polskie formy przy jednym buildzie („1 z 1 buildu”, „w jedynym buildzie”, „Build się nie skompilował”).
+- **Nauka** przy szerokości ≤ 820 px: przyciski lekcji nie nachodzą na siebie.
+- Nazwa pliku eksportu projektu bez znaków niedozwolonych w nazwach plików.
+- `tools/build_demo.py` daje te same dane przy każdym uruchomieniu.
+- **Teksty**: poprawione twierdzenia w opisach instrukcji, lekcjach, dokumentacji i README. Obejmują czasy instrukcji
+  zgodne z modelem, składnię Armv6-M, odwołania do TRM i RM, rozmiary enumów (GCC 1/2/4 bajty, clang 4) oraz
+  `-falign-loops` przy -O1…-O3. Testy `tests/js/v4_facts.test.js` pilnują ich zgodności z modelem.
+
 ## [3.1.0] - 2026-12-12
 
 Nowa zakładka Dokładność porównuje rozrzut błędów kilku implementacji tej samej funkcji z dokładnym wzorcem. Przykład:

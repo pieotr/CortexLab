@@ -45,27 +45,47 @@
     ulp: 'odległość w krokach float między liczbami, osobno dla każdego elementu (przy wartościach bliskich zera rośnie)',
   };
 
-  /** Te same bity: dla float -0 i +0 to różne wartości (NaN z NaN jest zgodny), dla liczb całkowitych zwykła równość. */
+  const dv64 = new DataView(new ArrayBuffer(8));
+  /** Bity liczby: f32 jako liczba 32-bitowa bez znaku, f64 jako BigInt ze znakiem (JS zachowuje bity NaN). */
+  function fbits(x, type) {
+    if (type === 'f32') return CL.Thumb.f32bits(x) >>> 0;
+    dv64.setFloat64(0, x, true);
+    return dv64.getBigInt64(0, true);
+  }
+  /** NaN z bitami, gdy wyjście ma różne NaN: „NaN 0xffc00000” (np. soft-float i FPU dają NaN z innym znakiem). */
+  const nanText = (x, type) =>
+    'NaN 0x' + (type === 'f32' ? fbits(x, type) : BigInt.asUintN(64, fbits(x, type))).toString(16);
+  /** Te same bity: dla float -0 i +0 to różne wartości, NaN o innych bitach też (oba NaN mieszczą się w każdej
+   *  tolerancji poza „dokładnie”), dla liczb całkowitych zwykła równość. */
   const sameVal = (a, b, type) =>
     isF(type)
-      ? Object.is(a, b) || (Number.isNaN(a) && Number.isNaN(b))
+      ? Number.isNaN(a) && Number.isNaN(b)
+        ? fbits(a, type) === fbits(b, type) // Object.is(NaN, NaN) jest prawdą dla dowolnych bitów
+        : Object.is(a, b)
       : a === b || (Number.isNaN(a) && Number.isNaN(b));
 
-  /** Odległość w ULP: kroki float32 między bitami, dla f64 względem odstępu przy większej wartości. Nieskończoność
-   *  wobec liczby skończonej (przepełnienie, np. +Inf zamiast FLT_MAX) jest nieskończenie daleko. */
+  /** Odległość w ULP: liczba kroków float32 albo float64 między bitami (także przez granicę potęgi dwójki i przez
+   *  zero). Nieskończoność wobec liczby skończonej (przepełnienie, np. +Inf zamiast FLT_MAX) jest nieskończenie
+   *  daleko. */
   function ulpDist(a, b, type) {
     if (Number.isNaN(a) || Number.isNaN(b)) return Number.isNaN(a) && Number.isNaN(b) ? 0 : Infinity;
     if (a === b) return 0;
     if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
     if (type === 'f32') {
-      const t = CL.Thumb.f32bits;
-      const ia = t(a) | 0,
-        ib = t(b) | 0;
+      const ia = fbits(a, type) | 0,
+        ib = fbits(b, type) | 0;
       const oa = ia < 0 ? -2147483648 - ia : ia,
         ob = ib < 0 ? -2147483648 - ib : ib;
       return Math.abs(oa - ob);
     }
-    if (type === 'f64') return Math.abs(a - b) / R.ulpAt64(Math.max(Math.abs(a), Math.abs(b))) || 0;
+    if (type === 'f64') {
+      const ord = (x) => {
+        const v = fbits(x, type);
+        return v < 0n ? -9223372036854775808n - v : v;
+      };
+      const d = ord(a) - ord(b);
+      return Number(d < 0n ? -d : d);
+    }
     return Math.abs(a - b);
   }
 
@@ -92,7 +112,8 @@
       diff++;
       if (first < 0) first = i;
       if (Number.isNaN(a) !== Number.isNaN(b)) nanMis++;
-      let ad = Math.abs(a - b);
+      // dwa NaN o innych bitach: różnica 0 (każda tolerancja poza „dokładnie” je przepuszcza)
+      let ad = Number.isNaN(a) && Number.isNaN(b) ? 0 : Math.abs(a - b);
       if (Number.isNaN(ad)) ad = Infinity;
       if (wAbs < 0 || ad > maxAbs) {
         maxAbs = ad;
@@ -150,7 +171,13 @@
       };
     const s = compareVals(p.o, p.r, tol);
     const cls = s.lenMismatch ? 'shape' : s.exact ? 'same' : s.pass ? 'round' : fo ? 'float' : 'int';
-    return Object.assign({ cls }, s);
+    const res = Object.assign({ cls }, s);
+    if (s.lenMismatch)
+      res.why = `${CL.U.pl(p.o.values.length, 'element', 'elementy', 'elementów')} w tym buildzie, ${p.r.values.length} w referencji`;
+    // różne bity przy różnicy 0: bez wyjaśnienia „|Δ| = 0” przy „float poza tolerancją” wygląda na błąd aplikacji
+    else if (fo && !s.exact && s.maxAbs === 0 && !s.nanMis)
+      res.why = 'te same wartości, inne bity (-0 i +0 albo NaN z innym znakiem lub ładunkiem)';
+    return res;
   }
 
   /** Tolerancja wyjścia po nazwie: wygenerowane wyjścia z „Co mierzymy”, pozostałe domyślna dla typu. */
@@ -271,8 +298,8 @@
         return v | 0;
       case 'u64': // enum z 8 bajtami; liczby JS dokładne do 2^53
         return v < 0 ? v + 18446744073709551616 : v;
-      default:
-        return v === 0 ? 0 : v; // -0 z „-0” w polu liczby całkowitej to 0
+      default: // -0 z „-0” w polu liczby całkowitej (i64) to 0, w polu float zostaje -0
+        return v === 0 && !isF(type) ? 0 : v;
     }
   }
   /**
@@ -484,7 +511,8 @@
     const xb = extraBad(c);
     if (err.length)
       return {
-        text: `${err.length} z ${n} buildów daje inne wyniki niż referencja ${M(c.ref).label}`,
+        // „1 z 4 buildów daje”, „2 z 4 buildów dają”, „5 z 9 buildów daje”
+        text: `${U.ofBuilds(err.length, n)} ${U.plw(err.length, 'daje', 'dają', 'daje')} inne wyniki niż referencja ${M(c.ref).label}`,
         level: 2,
         short: `${err.length}/${n}`,
         note: 'buildów z innym wynikiem',
@@ -492,7 +520,7 @@
     if (xb.level === 2) return { text: xb.text, title: xb.title, level: 2, short: 'błąd', note: xb.note };
     if (warn.length)
       return {
-        text: `${warn.length} z ${n} buildów: float różni się bardziej, niż pozwala tolerancja`,
+        text: `${U.ofBuilds(warn.length, n)}: float różni się bardziej, niż pozwala tolerancja`,
         level: 1,
         short: `${warn.length}/${n}`,
         note: 'float poza tolerancją',
@@ -506,18 +534,23 @@
         short: '1 build',
         note: 'nie ma z czym porównać',
       };
-    if (!c.count.round)
+    // klasy wszystkich komórek, nie tylko najgorsza w buildzie: build z różnicą w tolerancji i wyjściem bez pary
+    // (najgorsza klasa „nie do porównania”) nie jest „identyczny bit w bit”
+    const kinds = new Set();
+    for (const [k, x] of c.cells) if (k !== c.ref) for (const y of x.row.values()) kinds.add(y.cls);
+    const part = kinds.has('skip') ? '; części wyjść nie da się porównać (inny typ albo brak w referencji)' : '';
+    if (!kinds.has('round'))
       return {
-        text: `Wyjścia identyczne we wszystkich ${n} buildach, bit w bit`,
+        text: `Wyjścia identyczne ${U.inAllBuilds(n)}, bit w bit${part}`,
         level: 0,
         short: 'identyczne',
-        note: 'bit w bit',
+        note: part ? 'bit w bit, część bez pary' : 'bit w bit',
       };
     return {
-      text: `Wyjścia zgodne we wszystkich ${n} buildach: różnice float mieszczą się w tolerancji`,
+      text: `Wyjścia zgodne ${U.inAllBuilds(n)}: różnice float mieszczą się w tolerancji${part}`,
       level: 0,
       short: 'zgodne',
-      note: 'w tolerancji',
+      note: part ? 'w tolerancji, część bez pary' : 'w tolerancji',
     };
   }
 
@@ -526,7 +559,7 @@
     const c = summary();
     if (!c) return '';
     const h = headline(c, okKeys().length);
-    return `<div class="kpi${h.level === 2 ? ' bad' : ''}"><span>Wyjścia między buildami</span><b>${esc(h.short || '–')}</b><small>${esc([h.note, h.level ? '' : 'bez pisania testów'].filter(Boolean).join(', '))} · <button class="lnk" data-go="wyjscia">szczegóły →</button></small></div>`;
+    return `<div class="kpi${h.level === 2 ? ' bad' : ''}"><span>Wyjścia między buildami</span><b>${esc(h.short || '–')}</b><small>${esc([h.note, h.level ? '' : 'bez pisania testów'].filter(Boolean).join(', '))} · <button class="lnk" data-go="wyjscia">szczegóły</button></small></div>`;
   }
   /** Ostrzeżenie nad wynikami, gdy wyniki się rozjeżdżają (Porównanie, Kod). */
   function alertHtml() {
@@ -772,6 +805,11 @@
     if (r.kind === 'file') body = fileHtml(base, cur, m, ref, sel.key === c.ref);
     else if (!cur && !base) body = '<p class="muted">Ten build nie wysłał tego wyjścia.</p>';
     else body = valuesHtml(base, cur, m, ref, sel.key === c.ref, r);
+    const cut = [cur, base].find((o) => o && o.total > o.values.length);
+    if (cut)
+      body =
+        `<p class="note">Wyjście ma ${U.fmt(cut.total)} wartości; emulator zapisuje, pokazuje i porównuje pierwsze ${U.fmt(cut.values.length)}.</p>` +
+        body;
     return (
       head +
       tolEditor(r) +
@@ -789,15 +827,17 @@
     const type = (cur || base).type;
     const fl = /^f/.test(type);
     const tol = (r && r.tol) || { kind: 'exact' };
-    const show = (v) => (v == null ? '—' : fl ? fmtNum(v) : U.fmt(v));
-    const refMax = Math.max(0, ...a.filter(Number.isFinite).map(Math.abs));
+    // NaN o różnych bitach (inny werdykt niż „identyczne”) pokazane z bitami
+    const show = (v) => (v == null ? '—' : fl ? (Number.isNaN(v) ? nanText(v, type) : fmtNum(v)) : U.fmt(v));
+    const refMax = maxAbsOf(a);
     // błąd elementu w tej samej mierze co próg kryterium
     const errOf = (i) => {
       if (a[i] === b[i] || (Number.isNaN(a[i]) && Number.isNaN(b[i]))) return 0;
       const d = Math.abs(a[i] - b[i]);
+      if (Number.isNaN(d)) return Infinity; // NaN wobec liczby: jak w compareVals
       if (tol.kind === 'rel') return refMax > 0 ? d / refMax : Infinity;
       if (tol.kind === 'ulp') return ulpDist(b[i], a[i], type);
-      return Number.isNaN(d) ? Infinity : d;
+      return d;
     };
     const over = (i, e) => (tol.kind === 'exact' ? !sameVal(a[i], b[i], type) : !(e <= tol.value));
     if (n === 1) {
@@ -839,6 +879,12 @@
       <div class="scroll tall"><table class="tbl"><thead><tr><th class="n" data-tip="Numer elementu wyjścia: 0 = pierwszy element bufora, wynik skalarny ma tylko element 0. To nie jest numer pomiaru ani zestawu danych.">element</th><th class="n">referencja</th>${isRef ? '' : `<th class="n">ten build</th><th class="n">Δ</th><th class="n" data-tip="${esc('Błąd elementu w tej samej mierze co próg kryterium: ' + TOL_HELP[tol.kind])}">błąd: ${esc(MEASURE[tol.kind])}</th>`}</tr></thead><tbody>${rows.join('')}</tbody></table></div>
       ${!isRef ? `<p class="note">Kryterium tego wyjścia: <b>${esc(tolText(tol))}</b>. Kolumna „błąd” liczy dokładnie tę miarę dla każdego elementu, więc pierwszy wiersz decyduje o werdykcie (wiersze ponad progiem są wyróżnione).${tol.kind === 'rel' ? ' Względna tolerancja odnosi się do największej wartości wyjścia, więc elementy bliskie zera nie dają sztucznie wielkich błędów.' : ''}</p>` : ''}`;
   }
+  /** Największa skończona wartość bezwzględna (pętla: Math.max(...tablica) przy 2 × 100 000 elementów przepełnia stos). */
+  function maxAbsOf(vals) {
+    let mx = 0;
+    for (const v of vals) if (Number.isFinite(v) && Math.abs(v) > mx) mx = Math.abs(v);
+    return mx;
+  }
   function fmtNum(v) {
     if (!Number.isFinite(v)) return String(v);
     if (v === 0) return Object.is(v, -0) ? '-0' : '0';
@@ -847,7 +893,13 @@
   }
   function fileHtml(base, cur, m, ref, isRef) {
     if (!cur && !base) return '<p class="muted">Ten build nie utworzył tego pliku.</p>';
-    const meta = (f) => (f ? `${U.fmtB(f.size)}${f.truncated ? ', obcięty do 1 MiB' : ''}` : 'brak');
+    // pusty plik: zwykle program go nie zamknął (newlib trzyma dane w buforze do fclose albo fflush)
+    const meta = (f) =>
+      f
+        ? f.size
+          ? `${U.fmtB(f.size)}${f.truncated ? ', obcięty do 1 MiB' : ''}`
+          : `pusty${f.name === 'stdout' || f.name === 'stderr' ? '' : ' (jeśli program coś zapisał, zamknij plik przez fclose: bez tego dane zostają w buforze)'}`
+        : 'brak';
     if (isRef || !base || !cur || base.text === cur.text)
       return `<p class="muted">${esc((cur || base).name)}: ${meta(cur || base)}${!isRef && base && cur ? ', identyczny z referencją' : ''}</p><pre class="log ofile">${esc((cur || base).text.slice(0, 200000))}</pre>`;
     return `<p class="muted">Referencja ${meta(base)} · ten build ${meta(cur)}. Poniżej różnice (− referencja, + ten build).</p><div class="diff ofile">${U.diffHtml(base.text.slice(0, 200000), cur.text.slice(0, 200000), 2)}</div>`;
@@ -882,7 +934,19 @@
         const kind = tk.value;
         let value = tv && kind === row.tol.kind ? Number(String(tv.value).replace(',', '.')) : NaN;
         if (kind !== 'exact' && !(value >= 0))
-          value = kind === row.tol.kind ? row.tol.value : kind === 'ulp' ? 16 : kind === 'abs' ? 1e-6 : 1e-5;
+          // domyślne wartości jak w konfiguratorze (views.js DEF_TOLV): double 1e-12, liczby całkowite ±1
+          value =
+            kind === row.tol.kind
+              ? row.tol.value
+              : kind === 'ulp'
+                ? 16
+                : kind === 'abs'
+                  ? /^f/.test(row.type || '')
+                    ? 1e-6
+                    : 1
+                  : row.type === 'f64'
+                    ? 1e-12
+                    : 1e-5;
         tg.set(kind === 'exact' ? { kind } : { kind, value });
         CL.ViewsHelpers.save();
         A.render();
@@ -939,7 +1003,7 @@
     }
   }
   function axisFmt(vals) {
-    const mx = Math.max(0, ...vals.filter(Number.isFinite).map(Math.abs));
+    const mx = maxAbsOf(vals);
     return (v) => (mx && (mx < 1e-3 || mx >= 1e6) ? v.toExponential(1) : U.fmt(v, mx < 10 ? 3 : mx < 1000 ? 1 : 0));
   }
 
@@ -955,7 +1019,7 @@
     }
     return `<div class="panel"><h2>Skąd biorą się wyjścia</h2><p class="sub">Każdy build to prawdziwy kod ARM z kompilatora, wykonany instrukcja po instrukcji w emulatorze Cortex-M w przeglądarce. Nic nie jest kompilowane na PC. Program główny (harness <code>cl_main.c</code>, generowany z panelu „Co mierzymy” albo pisany ręcznie) wysyła wyniki do emulatora tymi liniami:</p>
     ${lines.length ? `<pre class="log">${esc(lines.map((l) => l.trim()).join('\n'))}</pre>` : '<p class="muted">Harness nie ma linii z <code>CL_OUTPUT</code>, <code>printf</code> ani <code>fopen</code>.</p>'}
-    <p class="note">W ręcznym harnessie możesz dodać własne: <code>CL_OUTPUT_F32/I32/Q15/F64("nazwa", wsk, n)</code>, <code>printf</code> (stdout) i <code>fopen("plik.csv", "w")</code> + <code>fprintf</code>. GCC z newlib-nano: przy <code>%f</code> CortexLab sam dodaje <code>-u _printf_float</code>. Ostatnia linia bez <code>\\n</code> pojawi się dopiero po <code>fflush(stdout)</code>. Buildy demo (clang bez newlib) nie mają <code>printf</code>.</p></div>`;
+    <p class="note">W ręcznym harnessie możesz dodać własne: <code>CL_OUTPUT_F32/I32/Q15/F64("nazwa", wsk, n)</code>, <code>printf</code> (stdout) i <code>fopen("plik.csv", "w")</code> + <code>fprintf</code>. GCC z newlib-nano: przy <code>%f</code> CortexLab sam dodaje <code>-u _printf_float</code>. Ostatnia linia bez <code>\\n</code> pojawi się dopiero po <code>fflush(stdout)</code>, a plik z <code>fopen</code> dopiero po <code>fclose</code> (bez niego zostaje pusty). Buildy demo (clang bez newlib) nie mają <code>printf</code>.</p></div>`;
   }
 
   Object.assign(CL.Outputs, {
@@ -972,5 +1036,6 @@
     checkCell,
     specs,
     okKeys,
+    maxAbsOf,
   });
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

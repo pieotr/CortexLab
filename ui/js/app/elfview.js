@@ -244,7 +244,8 @@
     if (!path || tried.has(path) || !R.helper.online || !/^(\/|[A-Za-z]:)/.test(path)) return;
     tried.add(path);
     try {
-      const r = await R.api('/api/fs/read', { path });
+      const r = await R.api('/api/fs/read', { path, probe: true });
+      if (r.text == null) return; // pliku nie ma na tym komputerze
       S.elfSrc.set(EA.normPath(path), r.text);
       done();
     } catch (err) {
@@ -262,8 +263,35 @@
   }
 
   // =================================================================== widok
+  /** Wyniki (stamp), dla których zakładka sama otworzyła bieżący build; po „usuń” nie wraca. */
+  let autoElfFor = null;
   V.elf = (el) => {
     syncEntries();
+    // podgląd z poprzedniego porównania (np. innego przykładu) nie zostaje jako plik: zakładka pokaże bieżący build
+    if (S.results && S.elfs.some((e) => e.auto && e.autoFor !== S.results.stamp)) {
+      const was = S.elfs[S.ea];
+      S.elfs = S.elfs.filter((e) => !(e.auto && e.autoFor !== S.results.stamp));
+      S.ea = Math.max(0, S.elfs.indexOf(was));
+    }
+    // pusta zakładka po porównaniu: od razu bieżący build (wybrany w Przeglądzie/Analizie, inaczej najszybszy)
+    if (!S.elfs.length && S.results && autoElfFor !== S.results.stamp) {
+      autoElfFor = S.results.stamp;
+      const ks = elfKeys();
+      const okKs = ks.filter((k) => {
+        const m = M(k);
+        return m && m.ok && m.cyc > 0;
+      });
+      const rk = okKs.length && CL.Insights ? CL.Insights.ranking(okKs.map(M)) : null;
+      const key = ks.includes(S.sel) ? S.sel : rk && rk.fastest ? rk.fastest.key : okKs[0] || ks[0];
+      const i = key ? entryFor(key) : -1;
+      if (i >= 0) {
+        // podgląd: inny build otwarty z porównania (lista, przycisk „ELF”) zastępuje go, zamiast dokładać plik
+        S.elfs[i].auto = true;
+        S.elfs[i].autoFor = S.results.stamp;
+        S.ea = i;
+        S.eaFn = null;
+      }
+    }
     const E = S.elfs;
     const ei = Math.min(S.ea || 0, Math.max(0, E.length - 1));
     S.ea = ei;
@@ -292,7 +320,8 @@
           }
     }
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>Analiza ELF: kod, rozmiar i cykle</h1><p class="lede">Przeciągnij pliki .elf (np. Debug i Release z CubeIDE) razem ze źródłami albo wskaż folder projektu. Rozdzielę funkcje na Twój kod, HAL i biblioteki, pokażę, co zajmuje najwięcej miejsca i cykli, które linie C kosztują najwięcej, i co można poprawić. ${resKeys.length ? 'Build z ostatniego porównania wybierzesz z listy obok' : 'Build z zakładki Porównanie otworzysz tu przyciskiem „ELF”'}: wtedy cykle pochodzą z emulatora, a nie z szacunku.</p></div>${resPick}</div>
+    <div class="head2"><div><h1>Analiza ELF: kod, rozmiar i cykle</h1><p class="lede">${resKeys.length ? 'Build z porównania wybierzesz z listy „Build z porównania”, a własne pliki .elf przeciągniesz poniżej.' : 'Przeciągnij pliki .elf razem ze źródłami albo otwórz build z zakładki Porównanie przyciskiem „ELF”.'}</p>
+    ${CL.ViewsHelpers.howTo(`<p>Pliki .elf (np. Debug i Release z CubeIDE) przeciągnij razem ze źródłami albo wskaż folder projektu. Rozdzielę funkcje na Twój kod, HAL i biblioteki, pokażę, co zajmuje najwięcej miejsca i cykli, które linie C kosztują najwięcej, i co można poprawić.</p><p>Build z porównania ma cykle z emulatora. Własny plik ma cykle z szacunku, a plik zbudowany z harnessem CortexLab uruchomisz w emulatorze przyciskiem „profiluj”.</p>`)}</div>${resPick}</div>
     <div class="row elfin"><label class="drop grow" id="drop"><input type="file" id="elfIn" multiple><b>Upuść pliki .elf i źródła .c/.h</b> albo kliknij, żeby wybrać</label>
       <div class="srcbox"><label class="btn" for="srcDir">Wskaż folder ze źródłami</label><input type="file" id="srcDir" webkitdirectory multiple hidden>
       <small class="muted">${S.elfSrc.size ? `${S.elfSrc.size} plików źródłowych` : 'Źródła są potrzebne tylko do widoku C'}${R.helper.online ? '. Helper doczyta pliki z dysku sam.' : '.'}</small></div></div>
@@ -314,9 +343,9 @@
   };
 
   function filesPanel(E, ei) {
-    return `<div class="panel"><h2>Pliki</h2><div class="scroll"><table class="tbl"><thead><tr><th>plik</th><th>rdzeń</th><th class="n">.text</th><th class="n">.rodata</th><th class="n">.data</th><th class="n">.bss</th><th class="n">flash</th><th class="n">RAM</th><th>cykle</th><th></th></tr></thead><tbody>${E.map(
+    return `<div class="panel"><h2>Pliki</h2><div class="scroll"><table class="tbl elffiles"><thead><tr><th>plik</th><th>rdzeń</th><th class="n">.text</th><th class="n">.rodata</th><th class="n">.data</th><th class="n">.bss</th><th class="n">flash</th><th class="n">RAM</th><th>cykle</th><th></th></tr></thead><tbody>${E.map(
       (e, i) =>
-        `<tr class="${i === ei ? 'sel' : ''}" data-row="${i}"><td><i class="sw" style="background:${SER[i % 8]}"></i>${esc(e.name)}${fileNotes(e)}</td><td>${coreCell(e)}</td><td class="n">${U.fmt(e.size.cat.text)}</td><td class="n">${U.fmt(e.size.cat.rodata)}</td><td class="n">${U.fmt(e.size.cat.data)}</td><td class="n">${U.fmt(e.size.cat.bss)}</td><td class="n">${U.fmtB(e.size.flash)}</td><td class="n">${U.fmtB(e.size.ram)}</td><td>${e.run ? '<span class="tag" style="--tc:var(--good)">z emulatora</span>' : '<span class="muted">szacunek</span>'}</td><td>${e.harness && !e.run ? `<button class="lnk" data-prof="${i}">profiluj</button> ` : ''}${e.harness ? `<button class="lnk" data-runelf="${i}">do porównania</button> ` : ''}<button class="lnk" data-rm="${i}">usuń</button></td></tr>`,
+        `<tr class="${i === ei ? 'sel' : ''}" data-row="${i}"><td><i class="sw" style="background:${SER[i % 8]}"></i>${esc(e.name)}${fileNotes(e)}</td><td>${coreCell(e)}</td><td class="n">${U.fmt(e.size.cat.text)}</td><td class="n">${U.fmt(e.size.cat.rodata)}</td><td class="n">${U.fmt(e.size.cat.data)}</td><td class="n">${U.fmt(e.size.cat.bss)}</td><td class="n">${U.fmtB(e.size.flash)}</td><td class="n">${U.fmtB(e.size.ram)}</td><td>${e.run ? '<span class="tag" style="--tc:var(--good)">z emulatora</span>' : '<span class="muted">szacunek</span>'}</td><td>${e.harness && !e.run ? `<button class="lnk" data-prof="${i}">profiluj</button> ` : ''}${e.harness && !e.fromKey ? `<button class="lnk" data-runelf="${i}" data-tip="Uruchamia plik w emulatorze i pokazuje go w Porównaniu, Analizie i Potoku jako build E.">do porównania</button> ` : ''}<button class="lnk" data-rm="${i}">usuń</button></td></tr>`,
     ).join('')}</tbody></table></div><div id="elfBars"></div></div>`;
   }
 
@@ -425,20 +454,48 @@
       (b) =>
         (b.onclick = async () => {
           const e = E[+b.dataset.runelf];
-          const cfg = { id: U.hash(e.name).slice(0, 6), label: e.name, opt: '?', lto: false, fpu: 'hard', on: true };
+          if (!e) return;
+          // własny plik zastępuje wyniki porównania (nie da się go dołożyć do siatki wariant × konfiguracja):
+          // przy istniejących wynikach najpierw pytanie
+          const n = S.results ? S.results.order.length : 0;
+          if (n) {
+            const ch = await U.choose(
+              'Zastąpić wyniki porównania?',
+              `Porównanie pokaże tylko plik ${e.name}. Obecne wyniki (${U.pl(n, 'build', 'buildy', 'buildów')}) znikną; wrócisz do nich przyciskiem „Kompiluj i porównaj”.`,
+              [{ id: 'replace', label: 'Zastąp wyniki', pri: true }],
+            );
+            if (ch !== 'replace' || !S.elfs.includes(e)) return;
+          }
+          // rdzeń pliku (wykryty albo wybrany w zakładce): ten sam model co w analizie ELF, etykieta to nazwa pliku
+          const core = entryCore(e);
+          const cfg = {
+            id: U.hash(e.name).slice(0, 6),
+            label: e.name,
+            opt: '?',
+            lto: false,
+            fpu: 'hard',
+            core,
+            on: true,
+          };
           const prevV = S.variants;
-          S.variants = [{ id: 'E', name: 'ELF', files: [] }];
-          await A.analyzeBuilds(
-            {
-              builds: [{ variant: 'E', config: cfg.id, ok: true, bytes: e.bytes }],
-              toolchain: { banner: 'ELF z dysku' },
-            },
-            [{ id: 'E' }],
-            [cfg],
-            'elf',
-            false,
-          );
-          S.variants = prevV;
+          S.variants = [{ id: 'E', name: 'ELF', core, files: [] }];
+          try {
+            await A.analyzeBuilds(
+              {
+                builds: [{ variant: 'E', config: cfg.id, ok: true, bytes: e.bytes }],
+                toolchain: { banner: 'ELF z dysku' },
+              },
+              [{ id: 'E', core }],
+              [cfg],
+              'elf',
+              false,
+            );
+          } finally {
+            S.variants = prevV;
+          }
+          // komunikat poprzedniego „Kompiluj i porównaj” („Gotowe: 22 buildy”) nie dotyczy już tych wyników
+          document.querySelectorAll('#toasts .toast').forEach((t) => t.remove());
+          U.toast(`W porównaniu jest teraz plik ${e.name} (build E).`, 'ok');
           A.setTab('porownanie');
         }),
     );
@@ -1104,7 +1161,10 @@
   }
   /** Opens a build from the comparison in the ELF tab, with the emulator profile and the variant's sources. */
   A.openElf = (key) => {
+    const auto = S.elfs.filter((e) => e.auto && e.fromKey !== key);
+    if (auto.length) S.elfs = S.elfs.filter((e) => !auto.includes(e));
     const i = entryFor(key);
+    if (i >= 0) S.elfs[i].auto = false;
     if (i < 0) return;
     S.ea = i;
     S.eaFn = null;

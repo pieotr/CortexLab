@@ -32,7 +32,13 @@
   function plans() {
     const acc = st();
     const key = U.hash(JSON.stringify([S.variants, S.bench, S.tests, acc.args, acc.outs, acc.call]));
-    if (memo && memo.key === key) return memo.list;
+    if (memo && memo.key === key) {
+      // ten sam kod w nowych obiektach wariantów (np. ten sam przykład otwarty ponownie): plany zostają, ale
+      // wskazują bieżące warianty, bo implementacje szukają planu po wariancie (p.v === i.v)
+      if (memo.list.some((p, k) => p.v !== S.variants[k]))
+        memo.list = memo.list.map((p, k) => Object.assign({}, p, { v: S.variants[k] }));
+      return memo.list;
+    }
     const list = S.variants.map((v) => {
       try {
         const vf = H.variantFiles(v, S.bench, S.tests, null, { main: (rs) => AC.mainC(rs, acc, H) });
@@ -264,8 +270,8 @@
       })
       .join('');
     return `${head}
-      ${ins.length ? `<table class="tbl acc-io"><thead><tr><th>Wejście</th><th>Dane</th><th>Format</th><th>Zakres wartości</th></tr></thead><tbody>${inRows}</tbody></table>` : '<p class="muted">Funkcja nie ma wejść.</p>'}
-      ${base.outs.length ? `<table class="tbl acc-io"><thead><tr><th>Wyjście</th><th>Format</th></tr></thead><tbody>${outRows}</tbody></table>` : ''}
+      ${ins.length ? `<div class="scroll"><table class="tbl acc-io"><thead><tr><th>Wejście</th><th>Dane</th><th>Format</th><th>Zakres wartości</th></tr></thead><tbody>${inRows}</tbody></table></div>` : '<p class="muted">Funkcja nie ma wejść.</p>'}
+      ${base.outs.length ? `<div class="scroll"><table class="tbl acc-io"><thead><tr><th>Wyjście</th><th>Format</th></tr></thead><tbody>${outRows}</tbody></table></div>` : ''}
       <fieldset class="acc-refin"><legend>Wejścia wzorca</legend>
         <label class="ck"><input type="radio" name="accRefIn" value="quant"${acc.refIn === 'quant' ? ' checked' : ''}> te same liczby co implementacja <small class="muted">błąd samych obliczeń</small></label>
         <label class="ck"><input type="radio" name="accRefIn" value="exact"${acc.refIn === 'exact' ? ' checked' : ''}> wartości przed zaokrągleniem do formatu <small class="muted">błąd obliczeń i kwantyzacji wejść</small></label>
@@ -417,8 +423,29 @@
   }
 
   // ------------------------------------------------------------------ sprawdzenie wzorca
+  /** Wzorzec z zaimportowanego pliku projektu uruchamia się poza emulatorem (już „Sprawdź kompilację” uruchamia
+   *  program wzorca, a w nim np. konstruktory z kodu użytkownika): najpierw zgoda. false = użytkownik odmówił. */
+  async function trustRef(acc) {
+    if (!acc.refImported) return true;
+    const ch = await U.choose(
+      'Uruchomić wzorzec z zaimportowanego projektu?',
+      'Wzorzec f0 to program w C, który kompiluje się i działa bezpośrednio na Twoim komputerze, z Twoimi ' +
+        'uprawnieniami (implementacje f1 liczą w emulatorze). Ten wzorzec pochodzi z pliku projektu, a nie od Ciebie. ' +
+        'Uruchom go tylko wtedy, gdy znasz źródło pliku albo przejrzałeś kod w kroku 1.',
+      [{ id: 'go', label: 'Uruchom wzorzec' }],
+    );
+    if (ch !== 'go') {
+      const ed = U.$('#accRefEditor');
+      if (ed) ed.focus();
+      return false;
+    }
+    acc.refImported = false;
+    save();
+    return true;
+  }
   async function checkRef(base, func) {
     const acc = st();
+    if (!(await trustRef(acc))) return;
     const code = acc.ref.code + '\n' + base.sig;
     S.accCheck = { code, busy: true };
     const s0 = U.$('#accChkSt');
@@ -605,6 +632,7 @@
   async function run(sel, used, base, func) {
     if (RUN.running) return;
     const acc = st();
+    if (!(await trustRef(acc))) return;
     const iters = acc.iters;
     const nin = Math.max(1, base.nin);
     // pliki na dysku komputera: wejścia wzorca i wyniki każdej implementacji

@@ -73,12 +73,6 @@ void cl_dwt_init(void)
 #endif
 }
 
-void cl_exit(int code)
-{
-  CL__SIM1(0x00, code);
-  for (;;) { __asm volatile ("" ::: "memory"); }
-}
-
 /* ---------------- printf / fopen → podgląd „Wyjścia” w CortexLab ----------------
  * newlib (nano) woła _write/_open/_close. Te wersje przekazują dane do emulatora; są słabe (weak),
  * więc własne syscalls.c projektu (np. z CubeIDE) ma pierwszeństwo. Nieużywane wycina --gc-sections. */
@@ -108,4 +102,22 @@ __attribute__((weak)) CL_KEEP int _fstat(int fd, struct stat *st)
   st->st_mode = (fd >= 0 && fd < 3) ? S_IFCHR : S_IFREG;   /* terminal: stdout buforowany liniami */
   return 0;
 }
+/* exit() z kodu (newlib: funkcje atexit, opróżnienie stdio, potem _exit) kończy program w emulatorze; _exit z libnosys
+ * kręciłby się w pętli do limitu instrukcji. */
+__attribute__((weak)) CL_KEEP void _exit(int code) { cl_exit(code); }
+/* Powrót z main() działa jak exit() w C: tekst bez '\n' na końcu i pliki bez fclose trafiają do emulatora. Słaba
+ * referencja: program bez stdio nie dołącza przez to fflush; zostaje samo sprawdzenie adresu po main (ok. 20 bajtów,
+ * kilka cykli, poza oknami pomiaru). void * zamiast FILE *: typ FILE (z _reent) nie trafia do informacji debugowych
+ * każdego programu. */
+extern int cl__fflush(void *) __asm__("fflush") __attribute__((weak));
+#define CL__FLUSH() do { if (&cl__fflush != 0) cl__fflush(0); } while (0)
+#else
+#define CL__FLUSH() do { } while (0)
 #endif
+
+void cl_exit(int code)
+{
+  CL__FLUSH();
+  CL__SIM1(0x00, code);
+  for (;;) { __asm volatile ("" ::: "memory"); }
+}

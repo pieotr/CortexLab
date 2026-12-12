@@ -91,9 +91,11 @@
     'fpxfer',
     'fpxfer2',
   ]);
-  // Armv7E-M DSP extension (SIMD on halfwords and bytes, saturating arithmetic, 16-bit MACs) and SSAT/USAT
+  // Armv7E-M DSP extension (SIMD on halfwords and bytes, saturating arithmetic, 16-bit MACs, SSAT16/USAT16).
+  // Plain SSAT/USAT are base Armv7-M (also on M3): useful work in a loop, but not DSP.
+  const SAT_RE = /^[su]sat$/;
   const DSP_RE =
-    /^(?:[su]|q|sh|uh|uq)(?:add|sub|asx|sax)(?:8|16)$|^q(?:d)?(?:add|sub)$|^sml[as]l?dx?$|^smu[as]dx?$|^smla[bt][bt]$|^smlal[bt][bt]$|^smlaw[bt]$|^smul[bt][bt]$|^smulw[bt]$|^smml[as]r?$|^smmulr?$|^[su]sat(?:16)?$|^[su]xta?b16$|^sel$|^usada?8$|^pkh(?:bt|tb)$/;
+    /^(?:[su]|q|sh|uh|uq)(?:add|sub|asx|sax)(?:8|16)$|^q(?:d)?(?:add|sub)$|^sml[as]l?dx?$|^smu[as]dx?$|^smla[bt][bt]$|^smlal[bt][bt]$|^smlaw[bt]$|^smul[bt][bt]$|^smulw[bt]$|^smml[as]r?$|^smmulr?$|^[su]sat16$|^[su]xta?b16$|^sel$|^usada?8$|^pkh(?:bt|tb)$/;
 
   /** Rows of the instruction mix, in display order. */
   const MIX = [
@@ -107,7 +109,7 @@
     { id: 'mul', label: 'mnożenia (MUL, MLA, UMULL…)' },
     { id: 'div', label: 'dzielenia (SDIV, UDIV)' },
     { id: 'fp', label: 'FPU (float/double)' },
-    { id: 'dsp', label: 'DSP i SIMD (SMLAD, QADD, SSAT…)' },
+    { id: 'dsp', label: 'DSP i SIMD (SMLAD, QADD, SSAT16…)' },
     { id: 'mve', label: 'Helium (instrukcje wektorowe)' },
   ];
   const mix0 = () => Object.fromEntries(MIX.map((m) => [m.id, 0]));
@@ -148,7 +150,8 @@
       return Math.max(1, ins.n || 0);
     }
     if (ins.vec) return 1;
-    if (c === 'mul' || c === 'mac' || c === 'div' || FP.has(c) || DSP_RE.test(stem(ins))) return 1;
+    if (c === 'mul' || c === 'mac' || c === 'div' || FP.has(c) || DSP_RE.test(stem(ins)) || SAT_RE.test(stem(ins)))
+      return 1;
     return 0;
   }
   /** Fallback work for loops without data instructions (s += i): everything but loop control. */
@@ -998,7 +1001,7 @@
       out.push({
         lvl: 'bad',
         id: 'core',
-        html: `<b>Różne rdzenie: ${esc(nameA)} i ${esc(nameB)}.</b> Cykle zależą od potoku rdzenia${isaA !== isaB ? ', a zestaw instrukcji jest inny (Armv6-M ma tylko Thumb-1: bez sprzętowego dzielenia, IT, MLA i instrukcji 32-bitowych)' : ''}: różnice w kodzie i w cyklach wynikają w dużej części z rdzenia, nie z opcji kompilacji. Rozmiary porównuj spokojnie, cykle z zastrzeżeniem.`,
+        html: `<b>Różne rdzenie: ${esc(nameA)} i ${esc(nameB)}.</b> Cykle zależą od potoku rdzenia${isaA !== isaB ? ', a zestaw instrukcji jest inny (Armv6-M to prawie sam Thumb-1: bez sprzętowego dzielenia, IT i MLA, a z instrukcji 32-bitowych ma tylko BL, MRS, MSR i bariery)' : ''}: różnice w kodzie i w cyklach wynikają w dużej części z rdzenia, nie z opcji kompilacji. Rozmiary porównuj spokojnie, cykle z zastrzeżeniem.`,
       });
     }
     if (pa.dyn !== pb.dyn)
@@ -1414,7 +1417,7 @@
       [
         'dsp',
         'Instrukcje DSP/SIMD',
-        'kompilator użył instrukcji DSP (np. SMLAD, QADD, SSAT)',
+        'kompilator użył instrukcji DSP (np. SMLAD, QADD, SSAT16)',
         'brak instrukcji DSP w B',
       ],
       ['mve', 'Instrukcje Helium (wektorowe)', 'kod zwektoryzowany', 'kod bez wektoryzacji'],
@@ -1565,8 +1568,11 @@
   /** From the comparison tab: the base build as A, the chosen build as B. */
   function openElfDiff(ka, kb) {
     const EV = CL.ElfView;
+    // podgląd otwarty sam w zakładce ELF (elfview.js) nie zostaje jako trzeci plik obok porównywanej pary
+    S.elfs = S.elfs.filter((e) => !e.auto || e.fromKey === ka || e.fromKey === kb);
     const ia = EV.entryFor(ka),
       ib = EV.entryFor(kb);
+    for (const i of [ia, ib]) if (i >= 0) S.elfs[i].auto = false;
     if (ia < 0 || ib < 0) return U.toast('Ten build nie ma pliku ELF', 'err');
     Object.assign(S.elfDiff, { on: true, a: S.elfs[ia], b: S.elfs[ib], fn: '' });
     S.ea = ib;
@@ -2054,7 +2060,7 @@
     box.innerHTML = `<h2>Przestoje potoku</h2><p class="sub">Cykle ${R.window ? `pomiaru benchmarku „${esc(R.window.name)}”` : 'całego przebiegu'}: wykonanie i przestoje według przyczyny (model czasowy rdzenia).</p>
       <div class="scroll"><table class="tbl"><thead><tr><th>przyczyna</th><th class="n">A → B</th><th class="n">zmiana</th></tr></thead><tbody>
       <tr><td><b>wszystkie cykle</b></td><td class="n">${both(st.totA, st.totB)}</td>${dcell(st.totA, st.totB)}</tr>
-      <tr><td><i class="sw" style="background:var(--dusk)"></i>wykonanie</td><td class="n">${both(st.execA, st.execB)}</td>${dcell(st.execA, st.execB)}</tr>
+      <tr><td><i class="sw" style="background:var(--line2)"></i>wykonanie</td><td class="n">${both(st.execA, st.execB)}</td>${dcell(st.execA, st.execB)}</tr>
       ${st.rows.map((r) => `<tr><td><i class="sw" style="background:${col[r.id] || 'var(--s7)'}"></i>${esc(nm[r.id] || r.id)}</td><td class="n">${both(r.a, r.b)}</td>${dcell(r.a, r.b)}</tr>`).join('')}
       </tbody></table></div>`;
   }

@@ -17,6 +17,7 @@ const browser = Object.fromEntries(
     'setInterval',
     'clearInterval',
     'requestAnimationFrame',
+    'cancelAnimationFrame',
     'performance',
     'Blob',
     'URL',

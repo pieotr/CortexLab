@@ -40,10 +40,15 @@ function assemble(asm, triple) {
   fs.writeFileSync(src, '.syntax unified\n.thumb\n' + asm + '\n');
   try {
     execFileSync('llvm-mc', [...triple, '-filetype=obj', '-o', obj, src], { stdio: 'pipe' });
+    execFileSync('llvm-objcopy', ['-O', 'binary', '--only-section=.text', obj, bin], { stdio: 'pipe' });
   } catch (err) {
+    if (err.code === 'ENOENT') {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      console.error(`Nie znaleziono ${err.path} w PATH: zainstaluj LLVM albo dodaj jego katalog bin do PATH.`);
+      process.exit(1);
+    }
     return { error: String(err.stderr) };
   }
-  execFileSync('llvm-objcopy', ['-O', 'binary', '--only-section=.text', obj, bin]);
   return { hex: fs.readFileSync(bin).toString('hex') };
 }
 
@@ -70,6 +75,12 @@ for (const lesson of global.CL.Lessons.list) {
   }
 }
 
+fs.rmSync(tmp, { recursive: true, force: true });
+if (errors) {
+  // bez części fragmentów lekcje pokazałyby „Brak zasemblowanych danych”: stary plik zostaje
+  console.error(`${errors} fragmentów się nie zasemblowało; popraw asembler lekcji, lessons_data.js bez zmian.`);
+  process.exit(1);
+}
 const data = JSON.stringify({ bin, v6m: binV6m });
 fs.writeFileSync(
   path.join(UI_JS, 'app', 'lessons_data.js'),
@@ -77,8 +88,6 @@ fs.writeFileSync(
     `(function (CL) { const d = ${data}; CL.LESSON_BIN = d.bin; CL.LESSON_BIN_V6M = d.v6m; })(` +
     "typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));\n",
 );
-fs.rmSync(tmp, { recursive: true, force: true });
 console.log(
   `fragmentów: ${Object.keys(bin).length}, w tym zgodnych z ARMv6-M (lekcje wspólne): ${Object.keys(binV6m).length}`,
 );
-process.exitCode = errors ? 1 : 0;

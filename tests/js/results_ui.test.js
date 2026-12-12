@@ -450,3 +450,112 @@ test('enum output buffer: the expected value is checked per element, not per byt
   );
   assert.equal(ch.cells.get('A|O2').get(0).cls, 'same');
 });
+
+test('an example opened during a run gets its own run right after the discarded one', async () => {
+  A.loadExample('dot');
+  S.results = null;
+  const real = R.demoBuilds;
+  let release;
+  R.demoBuilds = async (...a) => {
+    const res = await real(...a);
+    if (!release) await new Promise((r) => (release = r)); // only the first run waits
+    return res;
+  };
+  try {
+    const p = A.runAll({ demo: true });
+    while (!release) await U.sleep(1);
+    A.loadExample('fir'); // openExample: load, then ask for a run (ignored before: a run was in progress)
+    await A.runAll({ demo: true });
+    release();
+    await p;
+    for (let i = 0; i < 400 && !(S.results && !S.running); i++) await U.sleep(5);
+  } finally {
+    R.demoBuilds = real;
+  }
+  assert.equal(S.running, false);
+  assert.ok(S.results, 'the queued run of „fir” produced results');
+  assert.equal(S.results.exId, 'fir');
+  // the same code asked again during a run is not queued (a second click does nothing, as before)
+  const p2 = A.runAll({ demo: true });
+  await A.runAll({ demo: true });
+  await p2;
+  await U.sleep(20);
+  assert.equal(S.running, false);
+});
+
+test('a run started for one example does not put its results into code loaded meanwhile', async () => {
+  A.loadExample('dot');
+  S.results = null;
+  toasts.length = 0;
+  const real = R.demoBuilds;
+  let release;
+  R.demoBuilds = async (...a) => {
+    const res = await real(...a);
+    await new Promise((r) => (release = r));
+    return res;
+  };
+  try {
+    const p = A.runAll({ demo: true });
+    while (!release) await U.sleep(1);
+    A.loadExample('fir'); // the user opens another example while the builds are compiling
+    release();
+    await p;
+  } finally {
+    R.demoBuilds = real;
+  }
+  assert.equal(S.running, false);
+  assert.equal(S.results, null, 'results of „dot” are not shown as results of „fir”');
+  assert.match(toasts.at(-1).msg, /odrzucone/);
+  // edits during a run: the results describe the code that was compiled, not the edited one
+  A.loadExample('dot');
+  const code0 = S.variants[0].files[0].code;
+  let edit;
+  R.demoBuilds = async (...a) => {
+    const res = await real(...a);
+    await new Promise((r) => (edit = r));
+    return res;
+  };
+  try {
+    const p = A.runAll({ demo: true });
+    while (!edit) await U.sleep(1);
+    S.variants[0].files[0].code += '\n// edycja w trakcie\n';
+    edit();
+    await p;
+  } finally {
+    R.demoBuilds = real;
+  }
+  assert.ok(S.results);
+  assert.equal(S.results.variants[0].files[0].code, code0);
+});
+
+test('re-emulation interrupted by another example does not crash or write into the new results', async () => {
+  await run('dot');
+  const old = S.results;
+  const stamp = old.stamp;
+  const p = A.reanalyze();
+  // the user opens another example while the builds are re-emulated (replaceCode clears the results)
+  S.results = null;
+  A.loadExample('fir');
+  assert.equal(await p, false);
+  assert.equal(S.results, null);
+  assert.equal(old.stamp, stamp, 'the abandoned results were not touched');
+  // an uninterrupted re-emulation still works and moves the stamp
+  await run('dot');
+  const s0 = S.results.stamp;
+  assert.equal(await A.reanalyze(), true);
+  assert.ok(S.results.stamp > s0);
+});
+
+test('a base build far outside the trimmed bar scale stays on the chart edge', () => {
+  const el = fakeEl();
+  const rows = [1, 1.1, 1.2, 1.3, 40].map((v, i) => ({
+    label: 'b' + i,
+    segs: [{ v }],
+    val: '',
+    key: 'k' + i,
+    mark: 40,
+  }));
+  CL.Charts.bars(el, rows);
+  assert.doesNotMatch(el.innerHTML, /left:\d{4,}/, 'no marker thousands of percent to the right');
+  assert.match(el.innerHTML, /mk out/);
+});

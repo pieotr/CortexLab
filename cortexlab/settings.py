@@ -61,8 +61,8 @@ def _backup_bad_file() -> None:
         print("Nie udało się zachować uszkodzonej konfiguracji:", exc)
 
 
-def save(cfg: dict) -> None:
-    """Write settings next to the application. A read-only install only logs a warning."""
+def save(cfg: dict) -> OSError | None:
+    """Write settings next to the application. A read-only install only logs a warning (the error is returned)."""
     with _lock:
         if CONFIG_FILE.exists() and _read()[1] == "damaged":
             _backup_bad_file()
@@ -84,6 +84,8 @@ def save(cfg: dict) -> None:
             print("Nie udało się zapisać konfiguracji:", exc)
             with contextlib.suppress(OSError):
                 tmp.unlink()
+            return exc
+        return None
 
 
 @contextlib.contextmanager
@@ -91,11 +93,16 @@ def edit() -> Iterator[dict]:
     """``with settings.edit() as cfg: cfg[...] = ...`` saves the change; an exception in the block saves nothing.
 
     A settings file that exists but cannot be read (permissions, locked by another program) is never replaced
-    with defaults: ``RuntimeError``.
+    with defaults: ``RuntimeError``. A change that cannot be saved is a ``RuntimeError`` too (the UI shows it).
     """
     with _lock:
         cfg, problem = _read()
         if problem and problem != "damaged":
             raise RuntimeError(f"Nie mogę odczytać konfiguracji {CONFIG_FILE}: {problem}")
         yield cfg
-        save(cfg)
+        failed = save(cfg)
+        if failed is not None:
+            raise RuntimeError(
+                f"Nie mogę zapisać ustawień w {CONFIG_FILE} ({failed.strerror or failed}). Zmiana nie została "
+                "zachowana. Przenieś folder CortexLab tam, gdzie masz prawo zapisu (np. do Dokumentów)."
+            )

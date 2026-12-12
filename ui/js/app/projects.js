@@ -156,8 +156,12 @@
   P.rename = (id, name, auto) => {
     const l = list();
     const e = l.find((x) => x.id === id);
+    name = String(name || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
     if (e && name) {
-      e.name = name;
+      e.name = name === e.name ? name : uniqueName(name, id);
       e.auto = !!auto;
       writeList(l);
     }
@@ -228,7 +232,8 @@
     A().persist();
     const name = P.name();
     return {
-      name: name.replace(/[^\w.-]+/g, '_') + '.cortexlab.json',
+      // litery z ogonkami zostają (nazwy plików w UTF-8), znaki niedozwolone w nazwach plików i spacje → _
+      name: (name.replace(/[^\p{L}\p{N}._-]+/gu, '_').replace(/^[._]+|_+$/g, '') || 'projekt') + '.cortexlab.json',
       text: JSON.stringify(
         { format: FORMAT, version: 1, name, exported: new Date().toISOString(), state: A().snapshot() },
         null,
@@ -243,27 +248,33 @@
     } catch (e) {
       throw new Error('To nie jest plik JSON: ' + e.message);
     }
-    const st = o && o.format === FORMAT ? o.state : o && o.variants ? o : null;
-    if (
-      !st ||
-      !Array.isArray(st.variants) ||
-      !st.variants.length ||
-      !st.variants.every((v) => v && Array.isArray(v.files))
-    )
-      throw new Error('Plik nie zawiera projektu CortexLab');
+    const st = A().cleanState(o && o.format === FORMAT ? o.state : o && o.variants ? o : null);
+    if (!st) throw new Error('Plik nie zawiera projektu CortexLab');
+    // wzorzec Dokładności z pliku: program w C uruchamiany na komputerze (nie w emulatorze), więc przed pierwszym
+    // uruchomieniem zakładka pyta o zgodę; gotowy wzorzec przykładu tego nie potrzebuje
+    if (st.acc && st.acc.ref && typeof st.acc.ref.code === 'string' && st.acc.ref.code.trim()) {
+      const ex = CL.Examples.byId(st.exId);
+      const exRef = (ex && ex.acc && ex.acc.ref && ex.acc.ref.code) || '';
+      st.acc = Object.assign({}, st.acc, { refImported: st.acc.ref.code !== exRef });
+    }
+    const nm = typeof o.name === 'string' ? o.name.trim().slice(0, 80) : '';
     A().persist();
     const id = newId();
     U.store.set(KEY(id), st);
     writeList(
-      list().concat([
-        { id, name: uniqueName(o.name || exTitle(st.exId)), updated: Date.now(), exId: st.exId, auto: !o.name },
-      ]),
+      list().concat([{ id, name: uniqueName(nm || exTitle(st.exId)), updated: Date.now(), exId: st.exId, auto: !nm }]),
     );
     setCurrent(id);
     A().applyState(st);
+    // plik bez ustawień pomiaru: funkcja zgadnięta jak przy imporcie plików .c
+    if (!(S.bench.calls || []).length && A().autoBench()) A().persist();
     clearResults();
     return id;
   };
+  /** Dodatkowe flagi kompilatora w konfiguracjach projektu (do ostrzeżenia po imporcie cudzego pliku). */
+  P.customFlags = () => [...new Set((S.configs || []).map((c) => (c.flags || '').trim()).filter(Boolean))];
+  /** Zaimportowany wzorzec Dokładności, którego użytkownik jeszcze nie zatwierdził do uruchomienia. */
+  P.foreignRef = () => !!(S.acc && S.acc.refImported);
 
   // ------------------------------------------------------------------ kilka kart
   let bc = null;
@@ -350,7 +361,7 @@
     return (
       list()
         .slice()
-        .sort((a, b) => a.name.localeCompare(b.name, 'pl'))
+        .sort((a, b) => String(a.name).localeCompare(String(b.name), 'pl'))
         .map((p) => `<option value="${U.esc(p.id)}"${p.id === cur ? ' selected' : ''}>${U.esc(p.name)}</option>`)
         .join('') + '<option value="__new">+ nowy projekt…</option>'
     );
@@ -422,7 +433,23 @@
     try {
       P.importJson(await f.text());
       A().render();
-      U.toast('Wczytano projekt „' + P.name() + '”', 'ok');
+      const fl = P.customFlags();
+      const what = [
+        fl.length ? 'własne flagi kompilatora: ' + fl.join(' · ') + ' (zakładka Kod, konfiguracje)' : '',
+        P.foreignRef()
+          ? 'wzorzec w C dla zakładki Dokładność, który działa na Twoim komputerze (przed pierwszym uruchomieniem padnie pytanie)'
+          : '',
+      ].filter(Boolean);
+      if (what.length)
+        U.toast(
+          'Wczytano projekt „' +
+            P.name() +
+            '”. Ma ' +
+            what.join(' oraz ') +
+            '. Jeśli plik pochodzi z nieznanego źródła, przejrzyj je przed kompilacją.',
+          'warn',
+        );
+      else U.toast('Wczytano projekt „' + P.name() + '”', 'ok');
     } catch (e) {
       U.toast(e.message, 'err');
     }

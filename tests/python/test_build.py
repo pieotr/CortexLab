@@ -184,7 +184,7 @@ class SourceNames(unittest.TestCase):
             seen.append(sources)
             return {"ok": False, "stage": "compile", "log": ""}
 
-        job = mock.Mock(id="names", done=0)
+        job = mock.Mock(id="names", done=0, cancel=False)
         job.add_log.side_effect = logs.append
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

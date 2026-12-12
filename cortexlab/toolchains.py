@@ -168,7 +168,8 @@ def _search_roots() -> list[tuple[str, str, str]]:
         ]
         roots += [(root, "**/bin/arm-none-eabi-gcc.exe", "ARM GNU Toolchain") for root in arm_roots]
     else:
-        for root in ["/opt/st", str(home / "st"), "/Applications"]:
+        # /opt/st and stm32cubeclt_* on Linux, /opt/ST and STM32CubeCLT_* on macOS (glob is case-sensitive there)
+        for root in ["/opt/st", "/opt/ST", str(home / "st"), "/Applications"]:
             roots += [
                 (
                     root,
@@ -183,6 +184,7 @@ def _search_roots() -> list[tuple[str, str, str]]:
                     "STM32CubeIDE",
                 ),
                 (root, "stm32cubeclt*/GNU-tools-for-STM32/bin/arm-none-eabi-gcc", "STM32CubeCLT"),
+                (root, "STM32CubeCLT*/GNU-tools-for-STM32/bin/arm-none-eabi-gcc", "STM32CubeCLT"),
             ]
         for root in ["/opt", "/usr/local", str(home / "opt"), "/Applications/ArmGNUToolchain"]:
             roots += [

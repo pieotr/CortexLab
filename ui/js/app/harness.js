@@ -882,6 +882,8 @@
         ctype: plain ? n : r.ctype,
         own: plain ? !!td : r.own, // nazwa typu z kodu użytkownika (harness deklaruje zmienne właśnie nim)
         cq: !!(r.cq || (plain && cq)),
+        // typedef const float *cfp: wskaźnik na dane const (parametr cfp x to wejście)
+        pcq: dptr === 1 && !r.ptr && !ddims.length && !r.dims.length && !dfn ? !!(cq || r.cq) : !!(!dptr && r.pcq),
         ptr: r.ptr + dptr,
         dims: ddims.concat(r.dims),
         fnptr: !!(r.fnptr || dfn),
@@ -1045,11 +1047,16 @@
     let ptr = b.ptr + tp.decl.ptr,
       dims = tp.decl.dims.concat(b.dims);
     const fnptr = !!(b.fnptr || tp.decl.fnptr || (isParam && tp.decl.fn));
-    if (isParam && dims.length) {
-      ptr += 1; // tablica jako parametr = wskaźnik na pierwszy element
+    // tablica jako parametr = wskaźnik na pierwszy element; wskaźnik na typ tablicowy (const pair_t *p, typedef
+    // int pair_t[2]) już jest wskaźnikiem na tablicę
+    let outer = '';
+    if (isParam && dims.length && (tp.decl.dims.length || !tp.decl.ptr)) {
+      ptr += 1;
+      outer = dims[0]; // float x[N], y[static 4], vec4 v: tyle elementów funkcja może czytać
       dims = dims.slice(1);
     }
-    return Object.assign({}, b, { ptr, dims, fnptr, name: tp.decl.name, isConst: tp.quals.includes('const') });
+    const isConst = tp.quals.includes('const') || (!!b.pcq && !tp.decl.ptr && !tp.decl.dims.length);
+    return Object.assign({}, b, { ptr, dims, fnptr, name: tp.decl.name, isConst, outer });
   }
 
   // bufor wynikowy po nazwie: słowa out, dst, y, res, result, wynik… (pOut, y_out, dstBuf; nie: array, key, delay)
@@ -1078,6 +1085,7 @@
   }
   const SINGLE_NAMES =
     /^(s|p|st|self|obj|this|h|hnd|ps|pS)$|state|ctx|context|cfg|conf|config|inst|handle|param|settings|opts|options/i;
+  const WEAK_SINGLE = /^(s|p|h|ps|pS)$/;
   const ARRAY_NAMES =
     /^(in|out|src|dst|input|output|p?Src|p?Dst|data|items?)$|.s$|arr(ay)?$|list$|buf(fer)?$|tab(le)?$/i;
   /** Argument spec for one parameter (fields with "_" are derived from the code, not chosen by the user). */
@@ -1160,10 +1168,25 @@
           if (!out && plan.some((e) => !e.zero)) a.fill = 'fields'; // pola: wartości w typowych zakresach
         }
       }
+      // parametr zapisany jako tablica ze stałym wymiarem (float v[16], a[SIZE], y[static 4]): bufor tej długości, bo
+      // funkcja może czytać tyle elementów także przy mniejszym N (odczyt poza buforem dawał różne wyniki buildów)
+      const ot = String(r.outer || '')
+        .replace(/\b(static|const|volatile|restrict|__restrict|__restrict__)\b/g, '')
+        .trim();
+      if (ot) {
+        const n = evalConst(ot, env.known);
+        if (Number.isInteger(n) && n > 0 && n <= MAX_LEN)
+          a._declLen = /^[A-Za-z_]\w*$/.test(ot) && ot !== 'N' ? ot : String(n);
+      }
       return a;
     }
     if (r.cat === 'num') return { name, kind: 'val', type: r.type, supported: true, value: 1, _ctype: r.ctype };
     if (r.cat === 'enum') {
+      // enum zdefiniowany w liście parametrów (int f(enum { A, B } e)): jego nazwy zna tylko ta funkcja, main() nie
+      if (/\benum\b[^{};]*\{/.test(p.text)) {
+        const v = ((r.consts || [])[0] || {}).value;
+        return { name, kind: 'val', type: 'i32', supported: true, value: Number.isFinite(v) ? v : 0, _ctype: 'int' };
+      }
       const first = (r.consts || [])[0];
       const a = { name, kind: 'val', type: 'i32', supported: true, value: first ? first.name : 0, _enum: true };
       if (r.ctype) a._ctype = r.ctype;
@@ -1277,10 +1300,14 @@
     // bufor liczb obok struktury: rozmiar dotyczy liczb, a struktura to stan/konfiguracja (chyba że nazwa mówi inaczej)
     const numBuf = args.some((a) => a.kind === 'buf' && a.supported && !a._rec);
     for (const a of args)
-      if (a.kind === 'buf') {
+      if (a.kind === 'buf' && a._declLen) a.len = a._declLen;
+      else if (a.kind === 'buf') {
         if (a._rec) {
           // struktura: zwykle jeden obiekt (stan, konfiguracja); tablica tylko obok parametru rozmiaru
-          if (!nArg || SINGLE_NAMES.test(a.name) || (numBuf && !ARRAY_NAMES.test(a.name))) a.len = '1';
+          // jednoliterowe s, p, h obok samego rozmiaru (shapes(shape_t *s, int n)) to raczej tablica n struktur: bufor
+          // jednej struktury dałby zapis poza nim, a większy bufor niczego nie psuje
+          const single = SINGLE_NAMES.test(a.name) && (numBuf || !WEAK_SINGLE.test(a.name));
+          if (!nArg || single || (numBuf && !ARRAY_NAMES.test(a.name))) a.len = '1';
         } else if (tapArg && nArg && a.dir === 'in' && /^(x|in|src|input|pSrc)/i.test(a.name))
           a.len = nArg.name + ' + ' + tapArg.name + ' - 1';
         else if (tapArg && /^(h|c|coef|coeffs|pCoeffs|wsp)/i.test(a.name)) {
@@ -1408,6 +1435,25 @@
   /** Names of the files the harness generates for every build (a user file with such a name would be replaced). */
   const RESERVED_RE = /^(testy\.c|cl_main\.c|cl_user\.h|cl_harness\.[ch]|cl_startup\.c|cl_link\.ld)$/i;
   /** Functions to measure, from the code as it is now (no compiling): not static, not main. [{name, file, fn}] */
+  /** "static" behind a macro (#define INLINE static inline): main() cannot call such a function either. */
+  function staticByMacro(fn, env) {
+    const head = String(fn.sigText || '');
+    const words = head.slice(0, Math.max(0, head.search(new RegExp(`\\b${fn.name}\\s*\\(`)))).match(/[A-Za-z_]\w*/g);
+    const isStat = (w, depth) => {
+      if (w === '__STATIC_INLINE' || w === '__STATIC_FORCEINLINE') return true; // CMSIS
+      const m = env.macros.get(w);
+      if (!m || m.params || depth > 4) return false;
+      const ws = String(m.body || '').match(/[A-Za-z_]\w*/g) || [];
+      return ws.includes('static') || ws.some((x) => x !== w && isStat(x, depth + 1));
+    };
+    return (words || []).some((w) => isStat(w, 0));
+  }
+  /** A function of a C++ file that C code can call once it gets extern "C" (no template, method, reference or
+   *  default argument). */
+  function cCallable(fn) {
+    if (/\btemplate\b|::|\boperator\b/.test(fn.sigText || '')) return false;
+    return !(fn.params || []).some((p) => /&|=/.test(String(p.text || '').replace(/\[[^\]]*\]/g, '')));
+  }
   function funcList(files) {
     const out = [],
       seen = new Set();
@@ -1422,10 +1468,15 @@
       const src = SRC_RE.test(f.name);
       if (!src && !(HDR_RE.test(f.name) && incOnce(base(f.name)))) continue;
       const sc = scanOf(String(f.code || ''));
+      const cpp = CPP_RE.test(f.name);
+      const count = new Map();
+      if (cpp) for (const fn of sc.funcs) count.set(fn.name, (count.get(fn.name) || 0) + 1);
       for (const fn of (sc && sc.funcs) || [])
-        if (!fn.isStatic && fn.name !== 'main' && !seen.has(fn.name)) {
+        if (!fn.isStatic && !staticByMacro(fn, env) && fn.name !== 'main' && !seen.has(fn.name)) {
           // tylko w gałęzi #if, która się nie kompiluje (#if 0, brak makra): nie ma czego mierzyć
           if (src && !env.funcs.has(fn.name)) continue;
+          // C++: main() w C nie zawoła przeciążenia, szablonu, metody ani funkcji z referencją lub argumentem domyślnym
+          if (cpp && !fn.externC && (count.get(fn.name) > 1 || !cCallable(fn))) continue;
           seen.add(fn.name);
           out.push({ name: fn.name, file: f.name, fn });
         }
@@ -2823,11 +2874,11 @@
       let out;
       if (CPP_RE.test(f.name)) {
         // C++: tylko prototypy i extern (nagłówki C++ nie skompilują się w C); bez przeciążeń, szablonów,
-        // metod i referencji, których C nie zapisze (i tak nie mają powiązania "C")
+        // metod, referencji i argumentów domyślnych, których C nie zapisze (i tak nie mają powiązania "C")
         const many = new Set(),
           seen = new Set();
         for (const fn of scanOf(f.code).funcs) (seen.has(fn.name) ? many : seen).add(fn.name);
-        const cOk = (it) => !many.has(it.name) && !/\btemplate\b|::|\boperator\b|&/.test(it.text);
+        const cOk = (it) => !many.has(it.name) && !/\btemplate\b|::|\boperator\b|&|=/.test(it.text);
         const decl = m.items.filter((it) => (it.k === 'proto' && it.name !== 'main' && cOk(it)) || it.k === 'var');
         // typy z nagłówka wariantu w tych prototypach (real_t, mode_t): nagłówek, jeśli nie ma w nim nic z C++
         const refs = new Set(decl.flatMap((it) => [...(it.refs || [])]));
@@ -3070,17 +3121,22 @@
   const libcRenamed = (hs, names) =>
     [...new Set(hs.flatMap((h) => libcClash(h, names).filter((n) => libcNames(h).decl.has(n))))].sort();
   /**
-   * GCC knows the C library functions as built-ins (also without the header) and warns at a declaration of such a
-   * name with another type (-Wbuiltin-declaration-mismatch): the code's y1 is not Bessel's. Only GCC (clang
-   * -ffreestanding has no such built-ins); 'off' with push, 'on' with pop, 'rest' to the end of the file.
+   * GCC and clang know the C library functions as built-ins (also without the header) and warn at a declaration of
+   * such a name with another type (GCC -Wbuiltin-declaration-mismatch, clang -Wincompatible-library-redeclaration):
+   * the code's y1 is not Bessel's. 'off' with push, 'on' with pop, 'rest' to the end of the file.
    */
   function builtinWarn(mode, renamed) {
-    const G = '#if defined(__GNUC__) && !defined(__clang__)';
-    if (mode === 'on') return [G, '#pragma GCC diagnostic pop', '#endif'];
+    const C1 = '#if defined(__clang__)',
+      G = '#elif defined(__GNUC__)';
+    if (mode === 'on') return [C1, '#pragma clang diagnostic pop', G, '#pragma GCC diagnostic pop', '#endif'];
+    const push = (w) => (mode === 'off' ? [`#pragma ${w} diagnostic push`] : []);
     return [
-      `/* CortexLab: ${renamed.join(', ')} z kodu to nie funkcje biblioteki C (GCC zna je jako wbudowane): bez ostrzeżeń o innym typie */`,
+      `/* CortexLab: ${renamed.join(', ')} z kodu to nie funkcje biblioteki C (kompilator zna je jako wbudowane): bez ostrzeżeń o innym typie */`,
+      C1,
+      ...push('clang'),
+      '#pragma clang diagnostic ignored "-Wincompatible-library-redeclaration"',
       G,
-      ...(mode === 'off' ? ['#pragma GCC diagnostic push'] : []),
+      ...push('GCC'),
       '#pragma GCC diagnostic ignored "-Wbuiltin-declaration-mismatch"',
       '#endif',
     ];

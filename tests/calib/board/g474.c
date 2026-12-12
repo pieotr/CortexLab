@@ -1121,7 +1121,7 @@ __attribute__((naked, noinline, used)) void g4_wfi_seq(__attribute__((unused)) u
 
 /* Prawdziwy sen (noc 10/11.12). r0 = LOAD, r1 = g4_slots, r2 = tryb: bit 0 WFI, bit 1 WFE (SEV + WFE kasują rejestr
  * zdarzeń, drugi WFE usypia), bez obu bitów wątek od razu czeka na flagę; bit 2: DBGMCU_CR.DBG_SLEEP = 0, bit 4:
- * DBG_SLEEP = 1 na czas pomiaru ([RM] 47.6.2; przy DBG_SLEEP = 1 zegar rdzenia biegnie we śnie; STM32_Programmer_CLI
+ * DBG_SLEEP = 1 na czas pomiaru ([RM] 47.16.3; przy DBG_SLEEP = 1 zegar rdzenia biegnie we śnie; STM32_Programmer_CLI
  * zostawia DBGMCU_CR = 0x6, czyli DBG_SLEEP = 0), potem wartość sprzed pomiaru; bit 3:
  * procedura SysTick czyta SYST_CVR zamiast CYCCNT (r1 = adres odczytu w procedurze), bo CYCCNT może stać we śnie.
  * t0 (CYCCNT) tuż przed startem SysTick. Wynik: t1 w S_T1 (CYCCNT albo VAL w chwili wejścia w procedurę). */

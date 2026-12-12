@@ -5,13 +5,22 @@
   const R = {};
   R.helper = { online: false, status: null, base: '' };
 
-  R.probe = async () => {
+  /** Najdłuższe czekanie na /api/status [ms]: aplikacja czeka na nie przy starcie, więc helper, który nie odpowiada
+   *  (zawieszony proces, inny program na tym porcie), nie może jej zablokować. */
+  R.PROBE_MS = 15000;
+  /** Stan helpera; refresh: helper szuka toolchainów od nowa (przycisk „Odśwież” w Ustawieniach, może trwać dłużej). */
+  R.probe = async (refresh) => {
     if (location.protocol === 'file:') {
       R.helper.online = false;
       return R.helper;
     }
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ac ? setTimeout(() => ac.abort(), refresh ? 4 * R.PROBE_MS : R.PROBE_MS) : 0;
     try {
-      const r = await fetch(R.helper.base + '/api/status', { cache: 'no-store' });
+      const r = await fetch(R.helper.base + '/api/status' + (refresh === true ? '?refresh=1' : ''), {
+        cache: 'no-store',
+        signal: ac ? ac.signal : undefined,
+      });
       if (!r.ok) throw new Error(r.status);
       const j = await r.json();
       R.helper.online = !!j.ok;
@@ -19,12 +28,28 @@
     } catch (e) {
       R.helper.online = false;
       R.helper.status = null;
+    } finally {
+      clearTimeout(timer);
     }
     return R.helper;
   };
+  /** Komunikat, gdy helper nie odpowiada (zamknięte okno helpera, zerwane połączenie). */
+  R.NET_ERROR =
+    'Brak połączenia z helperem. Sprawdź, czy okno helpera (CortexLab.bat albo ./cortexlab.sh) nadal działa, i spróbuj ponownie.';
+  /** fetch do helpera: błąd sieci (TypeError „Failed to fetch”) zamieniony na komunikat z poradą (err.net = true). */
+  async function hfetch(path, init) {
+    try {
+      return await fetch(R.helper.base + path, init);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      const err = new Error(R.NET_ERROR);
+      err.net = true;
+      throw err;
+    }
+  }
   R.api = async (path, body) => {
-    const r = await fetch(
-      R.helper.base + path,
+    const r = await hfetch(
+      path,
       body
         ? {
             method: 'POST',
@@ -33,13 +58,25 @@
           }
         : {},
     );
-    const j = await r.json().catch(() => ({ error: 'Niepoprawna odpowiedź helpera' }));
+    const j = await r.json().catch(() => ({ error: 'Niepoprawna odpowiedź helpera (HTTP ' + r.status + ')' }));
     if (!r.ok || j.error) throw new Error(j.error || 'HTTP ' + r.status);
     return j;
   };
+  /** Ile razy z rzędu stan zadania może się nie odczytać (chwilowy błąd sieci), zanim waitJob się podda. */
+  R.JOB_RETRIES = 5;
   R.waitJob = async (id, onProgress) => {
+    let fails = 0;
     for (;;) {
-      const j = await R.api('/api/jobs/' + id);
+      let j;
+      try {
+        j = await R.api('/api/jobs/' + id);
+        fails = 0;
+      } catch (e) {
+        // zadanie dalej działa w helperze: chwilowy błąd połączenia nie przerywa czekania
+        if (!e.net || ++fails > R.JOB_RETRIES) throw e;
+        await U.sleep(350 * fails);
+        continue;
+      }
       if (onProgress) onProgress(j);
       if (j.state !== 'running') {
         if (j.state === 'error') throw new Error(j.error || 'Błąd zadania');
@@ -61,8 +98,8 @@
     );
   };
   R.fetchBytes = async (url) => {
-    const r = await fetch(R.helper.base + url);
-    if (!r.ok) throw new Error('Nie mogę pobrać ' + url);
+    const r = await hfetch(url);
+    if (!r.ok) throw new Error('Nie mogę pobrać ' + url + ' (HTTP ' + r.status + '). Skompiluj ponownie.');
     return new Uint8Array(await r.arrayBuffer());
   };
   R.gunzip = async (bytes) => {
@@ -88,7 +125,14 @@
     });
     const done = await R.waitJob(job.id, onProgress);
     const res = done.result;
-    for (const b of res.builds) if (b.ok) b.bytes = await R.fetchBytes(b.elf);
+    // pliki ELF wszystkich buildów naraz (lokalny helper, kilkadziesiąt plików)
+    await Promise.all(
+      res.builds
+        .filter((b) => b.ok)
+        .map(async (b) => {
+          b.bytes = await R.fetchBytes(b.elf);
+        }),
+    );
     return { builds: res.builds, toolchain: res.toolchain };
   };
 
@@ -100,8 +144,11 @@
     for (const [k, b64] of Object.entries(d.builds)) {
       const [variant, config] = k.split('|');
       if (configs && !configs.some((c) => c.id === config)) continue;
-      out.push({ variant, config, ok: true, log: '', cmds: [], bytes: await R.gunzip(U.b64ToBytes(b64)) });
+      out.push({ variant, config, ok: true, log: '', cmds: [], bytes: R.gunzip(U.b64ToBytes(b64)) });
     }
+    // rozpakowanie wszystkich buildów naraz
+    const bytes = await Promise.all(out.map((x) => x.bytes));
+    out.forEach((x, i) => (x.bytes = bytes[i]));
     return {
       builds: out,
       toolchain: { banner: CL.DEMO.toolchain + ' — dane demo', kind: 'clang', source: 'wbudowane demo' },
@@ -112,22 +159,33 @@
   // powtarzają dokładnie ten sam przebieg
   const runOpts = new WeakMap();
 
-  /** Uruchom ELF i policz metryki. */
-  R.analyze = (bytes, core, opts) => {
+  /** ELF i opcje przebiegu dla R.analyze / R.analyzeAsync. */
+  function prepRun(bytes, core, opts) {
     const elf = CL.ELF.parseELF(bytes);
     const size = CL.ELF.sizeStats(elf);
-    let run = null,
-      error = null;
     const o = Object.assign({ core, maxIns: (opts && opts.maxIns) || 40e6 }, opts || {});
     runOpts.set(elf, o);
+    return { elf, size, o };
+  }
+  /** Przebieg CL.Machine.run → {run, error} (wyjątek emulatora jako komunikat). */
+  function runSync(elf, o) {
     try {
-      run = CL.Machine.run(elf, o);
+      return { run: CL.Machine.run(elf, o), error: null };
     } catch (e) {
-      error = String(e.message || e);
+      return { run: null, error: String(e.message || e) };
     }
+  }
+  function analyzed(elf, size, r) {
+    const run = r.run;
+    let error = r.error;
     if (run && !run.ok) error = run.halted.msg || 'Zatrzymano: ' + run.halted.kind;
     if (run) R.groupBenches(run);
     return { elf, size, run, error };
+  }
+  /** Uruchom ELF i policz metryki. */
+  R.analyze = (bytes, core, opts) => {
+    const { elf, size, o } = prepRun(bytes, core, opts);
+    return analyzed(elf, size, runSync(elf, o));
   };
 
   /** Pomiary jednego benchmarku (ten sam id) zebrane w jeden wpis run.benches[i]; surowe pomiary: run.benchRuns.
@@ -158,14 +216,22 @@
       if (kind === 'repeat') rep = warm.reduce((a, b) => (b.cycles < a.cycles ? b : a));
       else if (kind === 'samples') rep = list.slice().sort((a, b) => a.cycles - b.cycles)[(list.length - 1) >> 1];
       const out = Object.assign({}, rep);
-      const cyc = list.map((b) => b.cycles);
       out.kind = kind;
       out.reps = list.length;
       out.repIndex = list.indexOf(rep);
       out.runs = list.map((b) => ({ cycles: b.cycles, ins: b.ins }));
-      out.min = Math.min(...cyc);
-      out.max = Math.max(...cyc);
-      out.total = cyc.reduce((x, y) => x + y, 0);
+      // pętla zamiast Math.min(...cyc): ponad ~120 tys. pomiarów przekracza limit argumentów (RangeError)
+      let min = Infinity,
+        max = -Infinity,
+        total = 0;
+      for (const b of list) {
+        if (b.cycles < min) min = b.cycles;
+        if (b.cycles > max) max = b.cycles;
+        total += b.cycles;
+      }
+      out.min = min;
+      out.max = max;
+      out.total = total;
       out.avg = out.total / list.length;
       out.cold = cold.cycles;
       out.warm = kind === 'repeat' ? rep.cycles : null;
@@ -254,16 +320,40 @@
     twPending.clear();
     ps.forEach((p) => p(null));
   }
+  /** Adres js/app/trace_worker.js albo null, gdy wątków nie ma: emulator z osobnych plików (nie wersja jednoplikowa
+   *  dist/cortexlab.html, gdzie skrypty są wklejone w stronę), strona z serwera (nie file://). */
+  let blobUrl = null;
+  function workerUrl() {
+    if (typeof Worker === 'undefined' || typeof document === 'undefined' || typeof location === 'undefined')
+      return null;
+    const emu = document.querySelector('script[src$="emu/machine.js"]');
+    if (emu)
+      return location.protocol === 'file:'
+        ? null
+        : emu.getAttribute('src').replace(/emu\/machine\.js$/, 'app/trace_worker.js');
+    // wersja jednoplikowa (tools/build_standalone.py, także z dysku): wątek z Bloba, tekst emulatora ze skryptów strony
+    if (blobUrl) return blobUrl;
+    const inl = document.getElementById('cl-trace-worker');
+    if (!inl || typeof Blob === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return null;
+    const parts = ['self.global = self;'];
+    for (const src of (inl.dataset.imports || '').split(',')) {
+      const s = src && document.querySelector(`script[data-cl-src="${src}"]`);
+      if (!s) return null;
+      parts.push(s.textContent);
+    }
+    parts.push(inl.textContent);
+    blobUrl = URL.createObjectURL(new Blob([parts.join('\n;\n')], { type: 'text/javascript' }));
+    return blobUrl;
+  }
   function traceWorker() {
     if (tw || twBroken) return tw;
-    // emulator z osobnych plików (nie wersja jednoplikowa dist/cortexlab.html, gdzie skrypty są wklejone w stronę)
-    const emu = typeof document !== 'undefined' && document.querySelector('script[src$="emu/machine.js"]');
-    if (typeof Worker === 'undefined' || !emu || typeof location === 'undefined' || location.protocol === 'file:') {
+    const url = workerUrl();
+    if (!url) {
       twBroken = true;
       return null;
     }
     try {
-      tw = new Worker(emu.getAttribute('src').replace(/emu\/machine\.js$/, 'app/trace_worker.js'));
+      tw = new Worker(url);
     } catch (e) {
       twBroken = true;
       return null;
@@ -277,6 +367,8 @@
       if (e && e.preventDefault) e.preventDefault();
       twFail();
     };
+    // odpowiedź, której nie da się odczytać: bez tego obietnica śladu nigdy by się nie skończyła
+    tw.onmessageerror = () => twFail();
     return tw;
   }
   /** Jak R.traceSpan, ale w wątku roboczym (bytes: plik ELF, key: klucz buildu do pamięci podręcznej wątku).
@@ -321,10 +413,135 @@
   };
 
   /** Ten sam ELF bez przerwań (porównanie w zakładce Przerwania): benchmarki zgrupowane jak w R.analyze. */
-  R.withoutIrq = (elf, core) => {
+  R.withoutIrq = (elf, core) => R.groupBenches(CL.Machine.run(elf, noIrqOpts(elf, core)));
+  function noIrqOpts(elf, core) {
     const o = Object.assign({ maxIns: 40e6 }, runOpts.get(elf) || {}, { core });
     delete o.irq;
-    return R.groupBenches(CL.Machine.run(elf, o));
+    return o;
+  }
+
+  // ---- emulacja buildów w puli wątków roboczych: przebieg dużego buildu trwa sekundy, interfejs ma reagować, a kilka
+  // buildów liczy się naraz. Wątek (js/app/trace_worker.js) dostaje bajty ELF-u i opcje, odsyła wynik CL.Machine.run
+  // (zwykłe dane, kopia strukturalna). ELF parsuje się w oknie jak w R.analyze, więc ślad i R.withoutIrq działają na
+  // r.elf bez zmian. Bez wątków (Node, file://, wersja jednoplikowa, błąd wątku, wynik nie do skopiowania) przebieg
+  // idzie synchronicznie, po oddaniu sterowania. Wynik jest taki sam; jedynie kolejność kluczy w classes ({klasa:
+  // cykle}) idzie za rejestrem klas wątku (w oknie też zależy od historii), a wartości są całkowite i te same.
+  R.POOL_MAX = 6;
+  R.POOL_IDLE_MS = 30000; // wolne wątki po tym czasie są zamykane (pamięć)
+  let pool = [],
+    poolBroken = false,
+    poolSeq = 0,
+    poolIdle = 0;
+  const poolQueue = [],
+    poolLive = new Set(); // zadania bez wyniku (R.analyzeStop je przerywa)
+  function poolSize() {
+    const hc = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 2;
+    return Math.max(1, Math.min(R.POOL_MAX, hc - 1));
+  }
+  function poolFail() {
+    poolBroken = true;
+    const jobs = poolQueue.splice(0);
+    for (const s of pool) {
+      s.w.terminate();
+      if (s.job) jobs.push(s.job);
+    }
+    pool = [];
+    jobs.forEach((j) => j.done(null));
+  }
+  function poolWorker(url) {
+    const s = { w: new Worker(url), job: null };
+    s.w.onmessage = (e) => {
+      const job = s.job;
+      s.job = null;
+      if (job && job.id === e.data.id) job.done(e.data);
+      poolNext();
+    };
+    s.w.onerror = (e) => {
+      if (e && e.preventDefault) e.preventDefault();
+      poolFail();
+    };
+    // odpowiedź, której nie da się odczytać: zadanie liczy się synchronicznie
+    s.w.onmessageerror = () => poolFail();
+    return s;
+  }
+  function poolNext() {
+    clearTimeout(poolIdle);
+    const url = poolBroken ? null : workerUrl();
+    if (!url) {
+      poolQueue.splice(0).forEach((j) => j.done(null));
+      return;
+    }
+    while (poolQueue.length) {
+      let s = pool.find((x) => !x.job);
+      if (!s && pool.length < poolSize()) {
+        try {
+          pool.push((s = poolWorker(url)));
+        } catch (e) {
+          poolFail();
+          return;
+        }
+      }
+      if (!s) break;
+      const job = poolQueue.shift();
+      try {
+        s.w.postMessage({ id: job.id, run: true, bytes: job.bytes, opts: job.opts });
+        s.job = job;
+      } catch (err) {
+        job.done(null); // np. opcja, której nie da się skopiować do wątku: synchronicznie
+      }
+    }
+    if (pool.length && pool.every((x) => !x.job)) poolIdle = setTimeout(R.analyzeStop, R.POOL_IDLE_MS);
+  }
+  /** CL.Machine.run(elf, o) w puli → Promise {run, error} jak runSync. */
+  function poolRun(elf, bytes, o) {
+    return new Promise((resolve, reject) => {
+      const job = { id: ++poolSeq, bytes, opts: o };
+      const end = () => poolLive.delete(job);
+      job.cancel = () => {
+        end();
+        const err = new Error('Przerwano');
+        err.cancelled = true;
+        reject(err);
+      };
+      job.done = (d) => {
+        if (!poolLive.has(job)) return;
+        if (d && d.ok) {
+          end();
+          resolve({ run: d.run, error: null });
+        } else if (d && d.error != null) {
+          end();
+          resolve({ run: null, error: d.error });
+        } else
+          setTimeout(() => {
+            if (!poolLive.has(job)) return;
+            end();
+            resolve(runSync(elf, o));
+          }, 0);
+      };
+      poolLive.add(job);
+      poolQueue.push(job);
+      poolNext();
+    });
+  }
+  /** Jak R.analyze (te same argumenty i wynik), ale przebieg w puli wątków. Przerwanie: R.analyzeStop() (obietnica
+   *  kończy się błędem z err.cancelled = true). */
+  R.analyzeAsync = async (bytes, core, opts) => {
+    const { elf, size, o } = prepRun(bytes, core, opts);
+    return analyzed(elf, size, await poolRun(elf, bytes, o));
+  };
+  /** Jak R.withoutIrq(elf, core) w puli wątków; elf z R.analyze / R.analyzeAsync, bytes: ten sam plik ELF. */
+  R.withoutIrqAsync = async (elf, core, bytes) => {
+    const r = await poolRun(elf, bytes, noIrqOpts(elf, core));
+    if (!r.run) throw new Error(r.error);
+    return R.groupBenches(r.run);
+  };
+  /** Przerywa wszystkie przebiegi w puli (wątki są zamykane, nowe zadanie uruchamia nowe). */
+  R.analyzeStop = () => {
+    clearTimeout(poolIdle);
+    for (const s of pool) s.w.terminate();
+    pool = [];
+    poolQueue.length = 0;
+    [...poolLive].forEach((j) => j.cancel());
   };
 
   // ---- porównanie wyjść (ULP dla float)
@@ -488,6 +705,8 @@
     parts.push(s.slice(last));
     return { parts, nums };
   }
+  /** Wartość liczby z tekstu printf: „inf”, „-infinity” i „nan” też (JS nie czyta „inf”). */
+  const txtNum = (t) => (/inf/i.test(t) ? (t[0] === '-' ? -Infinity : Infinity) : /nan/i.test(t) ? NaN : +t);
   /** Krok zapisu liczby: 1.2340 → 1e-4, 1.5e-3 → 1e-4. */
   function quantum(t) {
     const m = /^[-+]?\d*(?:\.(\d*))?(?:[eE]([-+]?\d+))?$/.exec(t);
@@ -520,9 +739,10 @@
         continue;
       }
       floats++;
-      const vx = +x,
-        vy = +y,
-        d = Math.abs(vx - vy);
+      const vx = txtNum(x),
+        vy = txtNum(y);
+      if (Number.isNaN(vx) && Number.isNaN(vy)) continue; // nan i -nan: jak dwa NaN o innych bitach w wyjściach
+      const d = vx === vy ? 0 : Math.abs(vx - vy);
       const allowed = 1.01 * Math.max(quantum(x), quantum(y)) + tol * ulpAt(Math.max(Math.abs(vx), Math.abs(vy)));
       if (!(d <= allowed)) maxRel = Math.max(maxRel, Number.isFinite(d) ? d / Math.max(Math.abs(vx), 1e-30) : Infinity);
     }
@@ -603,12 +823,9 @@
     }
     const count = {};
     for (const [, c] of cells) count[c.cls] = (count[c.cls] || 0) + 1;
-    const maxUlp = Math.max(
-      0,
-      ...[...cells.values()].flatMap((c) =>
-        [...c.row.values()].filter((x) => x.cls === 'round').map((x) => x.scaleUlp || 0),
-      ),
-    );
+    let maxUlp = 0;
+    for (const c of cells.values())
+      for (const x of c.row.values()) if (x.cls === 'round') maxUlp = Math.max(maxUlp, x.scaleUlp || 0);
     return { ref: ref.key, rows, cells, variants, count, maxUlp, empty: !rows.length };
   };
 

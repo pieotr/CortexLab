@@ -1,4 +1,4 @@
-/* CortexLab — autooptymalizator: przeszukiwanie flag kompilatora, transformacji źródła (reguły sugestii
+/* CortexLab — optymalizator: przeszukiwanie flag kompilatora, transformacji źródła (reguły sugestii
  * i ich kombinacje) oraz zamian na funkcje CMSIS-DSP. Każdy kandydat jest kompilowany, symulowany
  * i weryfikowany (wyjścia względem referencji, testy jednostkowe). Wynik: ranking i front Pareto. */
 (function (CL) {
@@ -22,7 +22,7 @@
         opt: 'Ofast',
         lto: false,
         flags: '',
-        d: 'reasocjacja float (zmienia wyniki w granicach ULP)',
+        d: '-ffast-math: reasocjacja float, bez NaN i inf (wyniki mogą się różnić bardziej niż o kilka ULP)',
         fast: true,
       },
       { k: 'Ofast+LTO', opt: 'Ofast', lto: true, flags: '', d: '', fast: true },
@@ -33,7 +33,7 @@
         opt: 'O2',
         lto: false,
         flags: '-ffp-contract=fast -fno-math-errno',
-        d: 'scalanie a*b+c w VFMA, sqrtf bez errno',
+        d: 'scalanie a*b+c w VFMA także między instrukcjami (GCC robi to domyślnie, clang nie), sqrtf bez errno',
         fast: true,
       },
       {
@@ -187,12 +187,24 @@
     const tf = b.run.tests.filter((t) => !t.pass);
     if (tf.length) return { ok: false, why: 'testy: ' + tf.map((t) => t.name).join(', ') };
     if (!ref) return { ok: true, maxRel: 0 };
+    // an output of the reference the candidate does not give is a different program, not a faster one
+    const gone = ref.run.outputs.find((o) => !b.run.outputs.some((x) => x.name === o.name));
+    if (gone) return { ok: false, why: 'brak wyjścia ' + gone.name };
     const cmp = R.compareOutputs(ref.run.outputs, b.run.outputs);
     let worst = 0,
       worstAbs = 0;
     for (const c of cmp) {
-      if (c.missing) return { ok: false, why: 'brak wyjścia ' + c.name };
-      const scale = Math.max(1e-6, c.refMax || 0);
+      if (c.missing) return { ok: false, why: 'wyjście spoza referencji ' + c.name };
+      if (c.lenMismatch) return { ok: false, why: 'inna liczba elementów wyjścia ' + c.name };
+      // integers change only when the program does something else: no tolerance, except with -ffast-math flags
+      // (float computed in another order can round to another integer)
+      if (c.diff && /^[iu]\d+$/.test(c.type || '') && !(b.c && b.c.fast))
+        return { ok: false, why: `wyjście całkowite ${c.name} różni się od referencji`, maxRel: c.maxRel };
+      // scale: the largest finite value of the reference (an inf in it would make every difference look like 0)
+      const rv = (ref.run.outputs.find((o) => o.name === c.name) || {}).values || [];
+      let fin = 0;
+      for (const v of rv) if (Number.isFinite(v) && Math.abs(v) > fin) fin = Math.abs(v);
+      const scale = Math.max(1e-6, fin);
       worst = Math.max(worst, (c.maxAbs || 0) / scale);
       worstAbs = Math.max(worstAbs, c.maxAbs || 0);
     }
@@ -204,6 +216,55 @@
           maxRel: worst,
         };
   }
+
+  O.verify = verify;
+
+  /**
+   * Ranking and Pareto front of verified candidates. Each core is measured against its own -O2 reference: cycles
+   * (and flash) of different cores are not comparable, so the score is the ratio to the reference of the core and
+   * the Pareto front is built per core. Sets on every candidate: cyc, flash, speedup, pareto.
+   */
+  O.rank = (cand, refs, opts) => {
+    const benchCyc = (e) => (e.run && e.run.benches[0] ? e.run.benches[0].cycles : Infinity);
+    for (const e of cand) {
+      e.cyc = benchCyc(e);
+      e.flash = e.size ? e.size.flash : null;
+      const r = refs[e.c.core];
+      e.speedup = r && e.cyc ? benchCyc(r) / e.cyc : null;
+      e.pareto = false;
+    }
+    const ok = cand.filter((e) => e.ver && e.ver.ok && e.cyc < Infinity);
+    const fits = ok.filter((e) => !opts.maxFlash || (e.flash || 0) <= opts.maxFlash * 1024);
+    const rel = (e, k) => {
+      const r = refs[e.c.core];
+      const base = r && (k === 'cyc' ? benchCyc(r) : r.size && r.size.flash);
+      const v = k === 'cyc' ? e.cyc : e.flash;
+      return v == null ? Infinity : base ? v / base : v;
+    };
+    const score = (e) =>
+      opts.goal === 'size'
+        ? rel(e, 'flash')
+        : opts.goal === 'balance'
+          ? Math.log(rel(e, 'cyc')) + 0.5 * Math.log(rel(e, 'flash'))
+          : rel(e, 'cyc');
+    fits.sort((a, b) => score(a) - score(b) || a.cyc - b.cyc);
+    const pareto = [];
+    for (const core of [...new Set(ok.map((e) => e.c.core))]) {
+      let bestF = Infinity;
+      ok.filter((e) => e.c.core === core)
+        .sort((a, b) => a.cyc - b.cyc || (a.flash ?? Infinity) - (b.flash ?? Infinity))
+        .forEach((e) => {
+          if (e.flash != null && e.flash < bestF) {
+            pareto.push(e);
+            bestF = e.flash;
+          }
+        });
+    }
+    pareto.forEach((e) => {
+      e.pareto = true;
+    });
+    return { ok, ranking: fits, pareto };
+  };
 
   // ---- przebieg ---------------------------------------------------------------------
   O.run = async (opts, onStage) => {
@@ -219,7 +280,8 @@
     const kind = tc ? tc.kind : 'gcc';
     const cores = opts.cores && opts.cores.length ? opts.cores : [S.coreId];
     const base = S.variants[opts.variant || 0];
-    const fpuMode = (c) => (EX.hasFpu(c) ? 'hard' : 'hard');
+    // FPU w rdzeniu: hard; bez FPU konfiguracja i tak liczy float programowo (EX.mkCfg pomija tryb FPU w id)
+    const fpuMode = () => 'hard';
     const flagSets = O.flagSets(kind, opts.level);
     const budget = { quick: 30, full: 90, deep: 220 }[opts.level] || 60;
     const cand = [];
@@ -237,9 +299,11 @@
       const use = pairs.slice(0, left);
       const vs = [...new Set(use.map((p) => p[0]))],
         cs = [...new Map(use.map((p) => [p[1].id, p[1]])).values()];
+      // each variant only with its own configurations of the cut list: the build is variants × configurations,
+      // which without "only" would build more than the budget allows
       const req = vs.map((v) => {
         const vf = H.variantFiles(v, S.bench, S.tests, null);
-        return { id: v.id, name: v.name, files: vf.files };
+        return { id: v.id, name: v.name, files: vf.files, only: use.filter((p) => p[0] === v).map((p) => p[1].id) };
       });
       log(`${stage}: ${use.length} buildów…`);
       const res = await R.buildFragment(
@@ -356,30 +420,7 @@
       }
     }
     // ranking
-    const ok = cand.filter((e) => e.ver && e.ver.ok && benchCyc(e) < Infinity);
-    for (const e of cand) {
-      e.cyc = benchCyc(e);
-      e.flash = e.size ? e.size.flash : null;
-      const r = refs[e.c.core];
-      e.speedup = r && e.cyc ? benchCyc(r) / e.cyc : null;
-    }
-    const fits = ok.filter((e) => !opts.maxFlash || (e.flash || 0) <= opts.maxFlash * 1024);
-    const score = (e) =>
-      opts.goal === 'size' ? e.flash : opts.goal === 'balance' ? Math.log(e.cyc) + 0.5 * Math.log(e.flash) : e.cyc;
-    fits.sort((a, b) => score(a) - score(b));
-    const pareto = [];
-    let bestF = Infinity;
-    ok.slice()
-      .sort((a, b) => a.cyc - b.cyc || a.flash - b.flash)
-      .forEach((e) => {
-        if (e.flash < bestF) {
-          pareto.push(e);
-          bestF = e.flash;
-        }
-      });
-    pareto.forEach((e) => {
-      e.pareto = true;
-    });
+    const { ok, ranking: fits, pareto } = O.rank(cand, refs, opts);
     log(`Gotowe: ${builds} buildów, ${ok.length} poprawnych kandydatów.`);
     return { cand, ranking: fits, pareto, refs, builds, budget, toolchain: tc, cores };
   };

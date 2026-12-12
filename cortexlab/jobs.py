@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures as cf
+import errno
 import os
 import shutil
 import threading
@@ -13,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import paths
+from .paths import IS_WIN
 
 _LOG_KEEP = 400
 _LOG_SEND = 60
@@ -45,7 +47,14 @@ class Job:
         self.t0 = time.time()
         self.t1: float | None = None
         self.cancel = False
+        #: Folder under ``WORK_DIR/jobs`` used by the job besides its own (accuracy session); prune leaves it alone.
+        self.folder: str | None = None
         self._lock = threading.Lock()
+
+    def advance(self, n: int = 1) -> None:
+        """``done += n`` from any thread (a plain ``+=`` from several pool threads can lose steps)."""
+        with self._lock:
+            self.done += n
 
     def add_file(self, path, name: str) -> str:
         """Publish a file under ``/api/files/<job>/<name>``."""
@@ -72,6 +81,35 @@ class Job:
             }
 
 
+def error_text(exc: BaseException) -> str:
+    """Message for the UI: file system errors in Polish, with what to do (else ``str(exc)``)."""
+    if not isinstance(exc, OSError) or isinstance(exc, (ConnectionError, TimeoutError)):
+        return str(exc)
+    name = exc.filename or ""
+    where = f" ({name})" if name else ""
+    work = f"folder roboczy {paths.WORK_DIR}; inny ustawisz zmienną CORTEXLAB_WORK"
+    code = exc.errno
+    if code in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)) or getattr(exc, "winerror", None) == 112:
+        return f"Brak miejsca na dysku{where}. Zwolnij miejsce i spróbuj jeszcze raz ({work})."
+    if code == errno.EROFS:
+        return f"Dysk jest tylko do odczytu{where}. Uruchom CortexLab z folderu z prawem zapisu ({work})."
+    if isinstance(exc, PermissionError):
+        hint = " albo plik jest otwarty w innym programie (np. antywirus)" if IS_WIN else ""
+        return f"Brak uprawnień do zapisu lub odczytu{where}{hint}. Sprawdź prawa dostępu ({work})."
+    if code == errno.ENAMETOOLONG or (getattr(exc, "winerror", None) in (3, 206) and len(str(name)) > 240):
+        return (
+            f"Ścieżka jest za długa{where}. Przenieś CortexLab do krótszej ścieżki (np. C:\\CortexLab) "
+            "albo ustaw CORTEXLAB_WORK na krótki folder."
+        )
+    if isinstance(exc, FileNotFoundError):
+        return f"Nie ma takiego pliku ani folderu{where}."
+    if isinstance(exc, NotADirectoryError):
+        return f"To nie jest folder{where}."
+    if isinstance(exc, IsADirectoryError):
+        return f"To jest folder, a nie plik{where}."
+    return str(exc)
+
+
 JOBS: dict[str, Job] = {}
 _prune_lock = threading.Lock()
 _last_prune = [0.0]
@@ -87,7 +125,7 @@ def start(kind: str, fn: Callable[..., object], *args) -> Job:
             job.result = fn(job, *args)
             job.state = "done"
         except Exception as exc:  # reported to the UI, never raised
-            job.error = str(exc)
+            job.error = error_text(exc)
             job.add_log(traceback.format_exc())
             job.state = "error"
         job.t1 = time.time()
@@ -125,13 +163,14 @@ def prune(now: float | None = None) -> list[str]:
             if i >= _KEEP_NEWEST or now - (job.t1 or job.t0) > _KEEP_SECONDS:
                 JOBS.pop(job.id, None)
                 removed.append(job.id)
+        busy = {j.folder for j in list(JOBS.values()) if j.state == "running" and j.folder}
         root = paths.WORK_DIR / "jobs"
         try:
             folders = list(root.iterdir())
         except OSError:
             return removed
         for folder in folders:
-            if folder.name in JOBS or not folder.is_dir():
+            if folder.name in JOBS or folder.name in busy or not folder.is_dir():
                 continue
             if folder.name in removed or now - _newest_mtime(folder) > _KEEP_SECONDS:
                 shutil.rmtree(folder, ignore_errors=True)

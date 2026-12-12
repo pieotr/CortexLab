@@ -399,6 +399,8 @@
         const c = matchClose(T, k);
         d.dims.push(src.slice(T[k].e, T[c].s).trim());
         k = c + 1;
+      } else if (attrLike(T, k)) {
+        k = matchClose(T, k + 1) + 1; // int a __attribute__((unused)): atrybut, nie lista parametrów
       } else if (t.v === '(') {
         if (d.dims.length) break;
         d.fn = true;
@@ -613,8 +615,84 @@
     });
     return { name: T[n].v, nameAt: n, ret: joinToks(retOf(T, a, n)), params, sigEnd: T[j].e, open: j + 1 };
   }
+  /**
+   * Tokens without the code of #if branches that cannot be read together. A group #if … #else … #endif whose branch
+   * has unbalanced braces or parentheses (a function header with "{" in each branch, a dead "#if 0" fragment) keeps
+   * only one branch: the one that certainly compiles (#if 1, #ifdef of a macro defined above), else the one that
+   * likely compiles (#ifndef X / #else after #ifdef X of a macro this file does not define, as the harness assumes),
+   * else the first one that may compile. Without this every function after such a group would be read as part of the
+   * body. Balanced groups stay whole (the harness decides which branch counts, with the macros of all files).
+   * Directives stay.
+   */
+  function ppFilter(T) {
+    if (!T.some((t) => t.t === 'pp' && /^#\s*if/.test(t.v))) return T;
+    const defs = new Set(),
+      stack = [],
+      groups = [];
+    // 3: kompiluje się na pewno, 2: raczej tak, 1: nie wiadomo, 0.5: raczej nie, 0: na pewno nie
+    const isDef = (n) => (defs.has(n) ? 3 : /^__/.test(n) ? 1 : 0.5);
+    const not = (v) => (v === 1 ? 1 : v === 3 ? 0 : v === 0.5 ? 2 : 3);
+    const cond = (p) => {
+      if (p.dir === 'ifdef' || p.dir === 'elifdef') return isDef(p.name);
+      if (p.dir === 'ifndef' || p.dir === 'elifndef') return not(isDef(p.name));
+      const e = String(p.expr || '')
+        .replace(/\s+/g, '')
+        .replace(/^\((.*)\)$/, '$1');
+      if (/^0+[uUlL]*$/.test(e)) return 0;
+      if (/^[1-9]\d*[uUlL]*$/.test(e)) return 3;
+      const m = e.match(/^(!?)defined\(?([A-Za-z_]\w*)\)?$/);
+      if (m) return m[1] ? not(isDef(m[2])) : isDef(m[2]);
+      return 1;
+    };
+    const elseOf = (br) => (br.every((b) => b.v === 0) ? 3 : br.every((b) => b.v <= 0.5) ? 2 : 1);
+    T.forEach((t, i) => {
+      if (t.t !== 'pp') return;
+      const p = ppInfo(t.v);
+      const top = stack[stack.length - 1];
+      if (p.dir === 'define' && p.name) defs.add(p.name);
+      else if (p.dir === 'undef') defs.delete(p.name);
+      else if (p.dir === 'if' || p.dir === 'ifdef' || p.dir === 'ifndef') stack.push({ br: [{ at: i, v: cond(p) }] });
+      else if (top && /^(elif|elifdef|elifndef|else)$/.test(p.dir))
+        top.br.push({ at: i, v: p.dir === 'else' ? elseOf(top.br) : cond(p) });
+      else if (top && p.dir === 'endif') {
+        top.end = i;
+        groups.push(stack.pop());
+      }
+    });
+    const drop = new Uint8Array(T.length);
+    // grupy wewnętrzne kończą się wcześniej, więc są już rozstrzygnięte, gdy liczymy nawiasy zewnętrznej
+    for (const g of groups) {
+      const range = (k) => [g.br[k].at + 1, k + 1 < g.br.length ? g.br[k + 1].at : g.end];
+      const unbalanced = g.br.some((b, k) => {
+        const [a, e] = range(k);
+        let br = 0,
+          pa = 0;
+        for (let j = a; j < e; j++) {
+          if (drop[j] || T[j].t !== 'op') continue;
+          const v = T[j].v;
+          if (v === '{') br++;
+          else if (v === '}') br--;
+          else if (v === '(') pa++;
+          else if (v === ')') pa--;
+        }
+        return br !== 0 || pa !== 0;
+      });
+      if (!unbalanced) continue;
+      let keep = -1;
+      g.br.forEach((b, k) => {
+        if (b.v > 0 && (keep < 0 || b.v > g.br[keep].v)) keep = k;
+      });
+      g.br.forEach((b, k) => {
+        if (k === keep) return;
+        const [a, e] = range(k);
+        for (let j = a; j < e; j++) if (T[j].t !== 'pp') drop[j] = 1;
+      });
+    }
+    return drop.some((x) => x) ? T.filter((t, i) => !drop[i]) : T;
+  }
+
   function scanTop(src) {
-    const T = lex(src);
+    const T = ppFilter(lex(src));
     const funcs = [],
       globals = [],
       typedefs = [],
@@ -810,38 +888,35 @@
     if (cur.trim()) out.push(cur);
     return out;
   }
+  /** Global variables of a declaration (tokens without the final ";"): one entry per declarator (int a, *p = &a;),
+   *  also pointers to functions (void (*cb)(void);). Prototypes and type-only declarations give none. Entries of one
+   *  declaration share text, s and e (the whole declaration). */
   function parseGlobal(src, toks, out) {
-    // skip prototypes: id ( ... ) without '='
-    const eq = toks.findIndex((t) => t.v === '=');
-    const head = eq >= 0 ? toks.slice(0, eq) : toks;
-    if (head.some((t) => t.v === '(')) return;
-    if (
-      head.some((t) => t.v === 'struct' || t.v === 'enum' || t.v === 'union') &&
-      !head.some((t) => t.t === 'id' && !KW.has(t.v) && !TYPES.has(t.v))
-    )
-      return;
-    const ids = head.filter((t) => t.t === 'id' && !KW.has(t.v) && !TYPES.has(t.v) && !QUAL.has(t.v));
-    if (!ids.length) return;
-    const nameT = ids[ids.length - 1];
+    if (toks.some((t) => t.t === 'pp')) toks = toks.filter((t) => t.t !== 'pp');
+    if (!toks.length) return;
+    const d = parseDecl(toks, 0, toks.length, src);
+    if (d.typedef || !d.decls.length) return; // typedef, sama definicja struct/union/enum
     const txt = src.slice(toks[0].s, toks[toks.length - 1].e);
-    const quals = head.map((t) => t.v);
-    out.push({
-      name: nameT.v,
-      text: txt,
-      s: toks[0].s,
-      e: toks[toks.length - 1].e + 1,
-      line: toks[0].line,
-      isStatic: quals.includes('static'),
-      isConst: quals.includes('const') && !head.some((t) => t.v === '*'),
-      isVolatile: quals.includes('volatile'),
-      isExtern: quals.includes('extern'),
-      isArray: head.some((t) => t.v === '['),
-      base: head
-        .filter((t) => (t.t === 'id' && TYPES.has(t.v)) || t.v === 'unsigned')
-        .map((t) => t.v)
-        .join(' '),
-      hasInit: eq >= 0,
-    });
+    const spec = toks.slice(0, d.specEnd).map((t) => t.v);
+    for (const dc of d.decls) {
+      if (!dc.name || (dc.fn && !dc.fnptr)) continue; // prototyp: int f(int);
+      const dt = toks.slice(dc.a, dc.end).map((t) => t.v);
+      out.push({
+        name: dc.name,
+        text: txt,
+        s: toks[0].s,
+        e: toks[toks.length - 1].e + 1,
+        line: toks[0].line,
+        isStatic: spec.includes('static'),
+        isConst: (spec.includes('const') && !dc.ptr) || !!dc.cptr,
+        isVolatile: spec.includes('volatile') || dt.includes('volatile'),
+        isExtern: spec.includes('extern'),
+        isArray: dc.dims.length > 0,
+        isFnPtr: !!dc.fnptr,
+        base: d.kw ? '' : spec.filter((v) => TYPES.has(v) || v === 'unsigned').join(' '),
+        hasInit: !!dc.init,
+      });
+    }
   }
 
   // ---- statement parser over a token range (function body)

@@ -604,7 +604,7 @@ test('structures with an enum member go out member by member (layout of the comp
   assert.doesNotMatch(pm.files['cl_main.c'], /cl_put/);
 });
 
-test('GCC built-in names from the code: no -Wbuiltin-declaration-mismatch in cl_user.h and the tests that declare them', () => {
+test('built-in names from the code: no GCC -Wbuiltin-declaration-mismatch, no clang -Wincompatible-library-redeclaration in cl_user.h and the tests that declare them', () => {
   const files = kod(GLOBALS_C);
   const calls = [specOf(files, 'acc')];
   const vf = H.variantFiles(
@@ -614,29 +614,32 @@ test('GCC built-in names from the code: no -Wbuiltin-declaration-mismatch in cl_
     null,
   );
   const hdr = vf.files['cl_user.h'];
-  const G = '#if defined\\(__GNUC__\\) && !defined\\(__clang__\\)\n';
-  // tylko w cl_user.h (push … pop) i tylko GCC: clang -ffreestanding nie ma tych funkcji wbudowanych
+  const CL1 = '#if defined\\(__clang__\\)\n';
+  const G = '#elif defined\\(__GNUC__\\)\n';
+  const CW = '#pragma clang diagnostic ignored "-Wincompatible-library-redeclaration"\n';
+  const GW = '#pragma GCC diagnostic ignored "-Wbuiltin-declaration-mismatch"\n';
+  // tylko w cl_user.h (push … pop); clang bez -ffreestanding też zna te funkcje jako wbudowane
   assert.match(
     hdr,
     new RegExp(
-      `^#include <stddef\\.h>\n/\\* CortexLab: index, log2, y1 z kodu to nie funkcje biblioteki C .*\\*/\n${G}#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored "-Wbuiltin-declaration-mismatch"\n#endif\n/\\* z pliku kod\\.c \\*/`,
+      `^#include <stddef\\.h>\n/\\* CortexLab: index, log2, y1 z kodu to nie funkcje biblioteki C .*\\*/\n${CL1}#pragma clang diagnostic push\n${CW}${G}#pragma GCC diagnostic push\n${GW}#endif\n/\\* z pliku kod\\.c \\*/`,
       'm',
     ),
   );
-  assert.match(hdr, new RegExp(`${G}#pragma GCC diagnostic pop\n#endif\n$`));
+  assert.match(hdr, new RegExp(`${CL1}#pragma clang diagnostic pop\n${G}#pragma GCC diagnostic pop\n#endif\n$`));
   // testy.c: y0 testów pod nazwą funkcji z <math.h>, do końca pliku
   const t = vf.files['testy.c'].split('#line')[0];
   assert.match(
     t,
     new RegExp(
-      `#include <math\\.h>\n#undef log2\n#undef y0\n#undef y1\n/\\* CortexLab: y0 z kodu .*\\*/\n${G}#pragma GCC diagnostic ignored "-Wbuiltin-declaration-mismatch"\n#endif\n#include "cl_user\\.h"\n`,
+      `#include <math\\.h>\n#undef log2\n#undef y0\n#undef y1\n/\\* CortexLab: y0 z kodu .*\\*/\n${CL1}${CW}${G}${GW}#endif\n#include "cl_user\\.h"\n`,
     ),
   );
   assert.doesNotMatch(t, /diagnostic push/);
   // bez nazw z biblioteki C: bez pragm
   const k = kod('void acc(const float *in, int n) { (void)in; (void)n; }');
   const kv = H.variantFiles({ id: 'A', files: k }, { N: 4, calls: [specOf(k, 'acc')] }, 'TEST(e) { sqrtf(2); }', null);
-  assert.doesNotMatch(kv.files['cl_user.h'] + kv.files['testy.c'], /pragma GCC/);
+  assert.doesNotMatch(kv.files['cl_user.h'] + kv.files['testy.c'], /pragma (GCC|clang)/);
 });
 
 test('own <stdint.h> typedefs in a header only the tests include: testy.c sees <stdint.h> types under other names', () => {

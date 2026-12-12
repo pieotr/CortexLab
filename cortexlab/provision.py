@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import platform
+import re
 import shutil
 import sys
 import tarfile
@@ -43,7 +44,8 @@ XPACK_SHA256 = {
         "darwin-arm64.tar.gz": "f52ea3760c53b25d726a7345be60a210736293db85f92daa39d1d22d34e2c995",
     },
 }
-#: Official Arm archives (no published hash list in a stable location, so no SHA check).
+#: Official Arm archives. Arm publishes the SHA-256 of each next to it (``<archive>.sha256asc``): it is checked
+#: when it can be read (see ``_published_sha256``).
 ARM_DOWNLOADS = [
     (
         "14.2.rel1",
@@ -141,6 +143,18 @@ def _fetch(job: Job, url: str, dest: Path) -> str:
     return digest.hexdigest()
 
 
+def _published_sha256(url: str) -> str | None:
+    """SHA-256 that Arm publishes next to an archive (``<url>.sha256asc``: ``<hash>  <name>``), or ``None``."""
+    request = urllib.request.Request(url + ".sha256asc", headers={"User-Agent": "CortexLab/" + __version__})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            text = response.read(4096).decode("ascii", errors="replace")
+    except (OSError, ValueError):
+        return None
+    found = re.search(r"\b[0-9a-fA-F]{64}\b", text)
+    return found.group(0).lower() if found else None
+
+
 def _candidates(req: dict) -> list[tuple[str, str, str | None]]:
     if req.get("url"):
         return [("custom", req["url"], None)]
@@ -195,6 +209,10 @@ def download_toolchain(job: Job, req: dict) -> dict:
         partial = target.with_name(name + ".partial")
         try:
             got = _fetch(job, url, archive)
+            if not sha and name.startswith("arm-"):
+                sha = _published_sha256(url)
+                if not sha:
+                    job.add_log(f"Arm nie podał sumy SHA-256 ({url}.sha256asc): archiwum bez sprawdzenia sumy.")
             if sha:
                 if got != sha:
                     raise RuntimeError(f"niezgodna suma SHA-256 ({got[:12]}… zamiast {sha[:12]}…)")

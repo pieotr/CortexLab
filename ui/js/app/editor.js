@@ -30,6 +30,11 @@
       }
       if (c === '#' && (i === 0 || /\n\s*$/.test(src.slice(Math.max(0, i - 40), i)))) {
         let e = src.indexOf('\n', i);
+        // makro w kilku liniach: linia zakończona „\” ciągnie się dalej
+        while (e > 0 && e < n && /\\\s*$/.test(src.slice(Math.max(i, e - 4), e))) {
+          const nx = src.indexOf('\n', e + 1);
+          e = nx < 0 ? n : nx;
+        }
         if (e < 0) e = n;
         push('c-pp', src.slice(i, e));
         i = e;
@@ -98,30 +103,88 @@
       if (this.opts.label) this.ta.setAttribute('aria-label', this.opts.label);
       this.notes = {};
       this.marks = {};
+      this.ta.setAttribute(
+        'aria-description',
+        'Tab wstawia wcięcie, Shift+Tab je zmniejsza. Żeby wyjść z edytora klawiszem Tab, najpierw naciśnij Esc.',
+      );
+      this.leave = false; // po Esc następny Tab przenosi fokus dalej, zamiast wstawiać wcięcie
+      this.raf = 0;
       this.ta.addEventListener('input', () => {
-        this.render();
+        // podświetlanie i numery linii raz na klatkę (duży plik, szybkie pisanie), zmiana w stanie od razu
+        if (!this.raf && typeof requestAnimationFrame === 'function')
+          this.raf = requestAnimationFrame(() => {
+            this.raf = 0;
+            this.render();
+          });
+        else if (typeof requestAnimationFrame !== 'function') this.render();
         if (this.opts.onChange) this.opts.onChange(this.ta.value);
       });
       this.ta.addEventListener('scroll', () => this.sync());
-      this.ta.addEventListener('keydown', (e) => {
-        if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey) {
-          e.preventDefault();
-          const s = this.ta.selectionStart,
-            en = this.ta.selectionEnd;
-          this.ta.setRangeText('    ', s, en, 'end');
-          this.ta.dispatchEvent(new Event('input'));
+      this.ta.addEventListener('blur', () => (this.leave = false));
+      this.ta.addEventListener('keydown', (e) => this.key(e));
+    }
+    /** Wstawienie tekstu w miejsce zaznaczenia z zachowaniem historii Ctrl+Z (execCommand), inaczej setRangeText. */
+    insert(text, s, en) {
+      const ta = this.ta;
+      ta.setSelectionRange(s, en);
+      let done = false;
+      try {
+        done =
+          typeof document !== 'undefined' && document.execCommand && document.execCommand('insertText', false, text);
+      } catch (err) {
+        done = false;
+      }
+      if (!done) {
+        ta.setRangeText(text, s, en, 'end');
+        ta.dispatchEvent(new Event('input'));
+      }
+    }
+    key(e) {
+      const ta = this.ta;
+      if (e.isComposing || e.keyCode === 229) return; // IME: Enter i Tab należą do okna kompozycji
+      if (e.key === 'Escape') {
+        this.leave = true;
+        return;
+      }
+      if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (this.leave) {
+          this.leave = false;
+          return; // zwykłe przejście do następnego (Shift: poprzedniego) elementu
         }
-        if (e.key === 'Enter') {
-          const s = this.ta.selectionStart;
-          const ls = this.ta.value.lastIndexOf('\n', s - 1) + 1;
-          const ind =
-            (this.ta.value.slice(ls, s).match(/^\s*/) || [''])[0] +
-            (/\{\s*$/.test(this.ta.value.slice(ls, s)) ? '    ' : '');
-          e.preventDefault();
-          this.ta.setRangeText('\n' + ind, s, this.ta.selectionEnd, 'end');
-          this.ta.dispatchEvent(new Event('input'));
+        e.preventDefault();
+        const v = ta.value,
+          s = ta.selectionStart,
+          en = ta.selectionEnd;
+        const ls = v.lastIndexOf('\n', s - 1) + 1;
+        const multi = v.slice(s, en).includes('\n');
+        if (!e.shiftKey && !multi) {
+          this.insert('    ', s, en);
+          return;
         }
-      });
+        // kilka linii albo Shift+Tab: wcięcie całych linii zaznaczenia
+        let le = en > s && v[en - 1] === '\n' ? en - 1 : en;
+        le = v.indexOf('\n', le);
+        if (le < 0) le = v.length;
+        const lines = v.slice(ls, le).split('\n');
+        const out = lines.map((l) => (e.shiftKey ? l.replace(/^( {1,4}|\t)/, '') : l.length ? '    ' + l : l));
+        const first = out[0].length - lines[0].length;
+        const text = out.join('\n');
+        if (text === v.slice(ls, le)) return;
+        this.insert(text, ls, le);
+        // zaznaczenie obejmuje te same linie co przed zmianą
+        const ns = Math.max(ls, s + first);
+        ta.setSelectionRange(multi ? ls : ns, multi ? ls + text.length : Math.max(ns, en + first));
+        return;
+      }
+      this.leave = false;
+      if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        const s = ta.selectionStart;
+        const ls = ta.value.lastIndexOf('\n', s - 1) + 1;
+        const before = ta.value.slice(ls, s);
+        const ind = (before.match(/^[ \t]*/) || [''])[0] + (/\{\s*$/.test(before) ? '    ' : '');
+        e.preventDefault();
+        this.insert('\n' + ind, s, ta.selectionEnd);
+      }
     }
     get value() {
       return this.ta.value;
@@ -136,6 +199,8 @@
       this.render();
     }
     render() {
+      if (this.raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.raf);
+      this.raf = 0;
       const v = this.ta.value;
       this.hl.innerHTML = highlight(v) + '\n';
       const lines = v.split('\n').length;

@@ -82,7 +82,7 @@
       step: 8,
       g4: 8,
       src: 'rm',
-      ref: 'RM0440 3.3.2 (64 bity); D: alu, vmul_subn — 6 cykli na 8 B',
+      ref: 'RM0440 3.3.1 (64 bity); D: alu, vmul_subn — 6 cykli na 8 B',
     },
     {
       key: 'artLines',
@@ -185,12 +185,12 @@
     // M4: VADD + VMRS r0, FPSCR 3 cycles, VDIV + VMRS 16); 0: only for VCMP / VMSR
     vmrsWait: 0,
     // Exceptions (nvic.js). irqAtPend 1: the entry starts when the exception arrives, also in the middle of an
-    // instruction or of a stall; UDIV/SDIV are abandoned, LDM/STM/PUSH/POP interrupted and executed again after the
-    // return; 0: it starts after the instruction. ppbPend: a set-pending or clear-pending store to ISPR/ICPR, ICSR or
-    // STIR takes effect that many cycles after it started; stStart: SysTick counts from that many cycles after the
-    // store that enables it. irqLate: cycles from the arrival of a late-arriving or pop-pre-empting exception to its
-    // handler (0: irqTail); lateCut: the last cycles of an entry that no longer accept a late arrival; firstCut: an
-    // exception that arrives in the last cycles of an entry lets the first instruction of the handler execute.
+    // instruction or of a stall; UDIV/SDIV are abandoned, LDM/STM/PUSH/POP interrupted and continued after the
+    // return (ICI); 0: it starts after the instruction. ppbPend: a set-pending or clear-pending store to ISPR/ICPR,
+    // ICSR or STIR takes effect that many cycles after it started; stStart: SysTick counts from that many cycles after
+    // the store that enables it. irqLate: cycles from the arrival of a late-arriving or pop-pre-empting exception to
+    // its handler (0: irqTail); lateCut: the last cycles of an entry that no longer accept a late arrival; firstCut:
+    // an exception that arrives in the last cycles of an entry lets the first instruction of the handler execute.
     irqAtPend: 0,
     // retLook 1: an exception that arrives when one of the next two instructions of a handler is its exception return
     // is tail-chained after that return instead of preempting the handler (nvic.js)
@@ -853,7 +853,20 @@
   }
   // instruction classes as small integers (per-class cycle totals are summed in a typed array)
   const CLS_NAMES = [],
-    CLS_IDX = new Map();
+    CLS_IDX = new Map(),
+    CLS_F = []; // CF bits of each class (pairOK)
+  // class bits for the M7 pairing rules: memory, multiply, FP arithmetic, never in channel 0 / never in channel 1
+  const CF = { MEM: 1, MUL: 2, FPAR: 4, NO_A: 8, NO_B: 16 };
+  function clsFlags(cls) {
+    const no = ['div', 'bkpt', 'undef', 'loadm', 'storem', 'fploadm', 'fpstorem', 'fpxfer2', 'loadd', 'stored'];
+    return (
+      (MEMCLS.has(cls) ? CF.MEM : 0) |
+      (MULCLS.has(cls) ? CF.MUL : 0) |
+      (FPARITH.has(cls) ? CF.FPAR : 0) |
+      (no.includes(cls) || cls === 'it' || cls === 'call' || cls === 'tb' ? CF.NO_A : 0) |
+      (no.includes(cls) ? CF.NO_B : 0)
+    );
+  }
   function clsIndex(ins) {
     let i = ins._ci;
     if (i >= 0) return i;
@@ -862,6 +875,7 @@
       i = CLS_NAMES.length;
       CLS_NAMES.push(ins.cls);
       CLS_IDX.set(ins.cls, i);
+      CLS_F.push(clsFlags(ins.cls));
     }
     if (ins._ci !== undefined || Object.isExtensible(ins)) ins._ci = i;
     return i;
@@ -906,39 +920,15 @@
   // channel 0" (direct / indirect branches) — normally a branch in channel 0 does pair. A taken (or mispredicted)
   // branch redirects the fetch, so accountDual() never offers it as `a`; only a correctly predicted not-taken
   // conditional branch (B<c>, CBZ/CBNZ) pairs with the next instruction. TBB/TBH always branch.
+  // Never paired: DIV, BKPT, UNDEF, LDM/STM, VLDM/VSTM, LDRD/STRD, VMOV of two registers in either channel; IT, BL
+  // and TBB/TBH in channel 0; two memory accesses, two multiplies, two FP arithmetic instructions, two shifts; doubles.
   function pairOK(a, b) {
     if (!a || !b) return false;
-    const ca = a.cls,
-      cb = b.cls;
-    if (
-      ca === 'div' ||
-      cb === 'div' ||
-      ca === 'bkpt' ||
-      cb === 'bkpt' ||
-      ca === 'undef' ||
-      cb === 'undef' ||
-      ca === 'it'
-    )
-      return false;
-    if (ca === 'call' || ca === 'tb') return false;
-    if (MEMCLS.has(ca) && MEMCLS.has(cb)) return false;
-    if (MULCLS.has(ca) && MULCLS.has(cb)) return false;
-    if (FPARITH.has(ca) && FPARITH.has(cb)) return false;
+    const fa = CLS_F[clsIndex(a)],
+      fb = CLS_F[clsIndex(b)];
+    if (fa & CF.NO_A || fb & CF.NO_B || fa & fb & (CF.MEM | CF.MUL | CF.FPAR)) return false;
     if (m7Shift(a) && m7Shift(b)) return false;
-    if (
-      ca === 'loadm' ||
-      ca === 'storem' ||
-      cb === 'loadm' ||
-      cb === 'storem' ||
-      ca === 'fploadm' ||
-      cb === 'fploadm' ||
-      ca === 'fpstorem' ||
-      cb === 'fpstorem'
-    )
-      return false;
     if (a.dp || b.dp) return false;
-    if (ca === 'fpxfer2' || cb === 'fpxfer2' || ca === 'loadd' || cb === 'loadd' || ca === 'stored' || cb === 'stored')
-      return false;
     for (let i = 0; i < a.wi.length; i++) if (b.ri.indexOf(a.wi[i]) >= 0 || b.wi.indexOf(a.wi[i]) >= 0) return false;
     for (let i = 0; i < a.ws.length; i++) if (b.rs.indexOf(a.ws[i]) >= 0 || b.ws.indexOf(a.ws[i]) >= 0) return false;
     if (a.wf && (b.rf || b.cond >= 0)) return false; // druga instrukcja nie może czytać flag ustawianych przez pierwszą
@@ -990,6 +980,8 @@
     const m = /\.[a-z]*?(8|16|32|64)\b/.exec(mn);
     return m ? +m[1] : 32;
   }
+  // EPU pipes as indices (Timer.pf, m55Epu pi)
+  const PIPE = { LS: 0, I: 1, F: 2, SY: 3 };
   /** Pipes (one per tick), latency, SRF write-port hazard and decode occupancy of an EPU instruction. */
   function m55Epu(ins, P) {
     const cached = ins._m55;
@@ -1141,7 +1133,27 @@
     // instructions which alternate two pipes (VABAV: I/F, VLDRW/VSTRW [Qm, #imm]: LS/I) keep their SOG throughput
     // (1/2, 1/4) when repeated: no overlap with the previous instruction that uses the same two pipes
     const mix = new Set(pipes).size > 1 ? [...new Set(pipes)].sort().join() : '';
-    return (ins._m55 = { P, pipes, lat, srf, noOverI, de, busy, accLat, t1, alt, mix });
+    // writes VPR (VCMP, VPT, VCTP, VPNOT, VMSR P0…): the next predicated instruction waits for it
+    const vpr = cls === 'vcmp' || /^MVE_V(CTP|PNOT)|P0|VPR/.test(rec);
+    // pipes as indices into Timer.pf
+    const pi = pipes.map((x) => PIPE[x]),
+      altP = alt ? [alt] : null,
+      altI = alt ? [PIPE[alt]] : null;
+    return (ins._m55 = { P, pipes, lat, srf, noOverI, de, busy, accLat, t1, alt, mix, vpr, pi, altP, altI });
+  }
+  /** Kind of a scalar ALU instruction on M55: 1 writes SP, 2 CX stage (latency cxLat), 3 shifted register operand
+   *  (latency 2), 0 the rest. Cached on the instruction (in ins._m55, which only vector instructions use otherwise):
+   *  the regular expressions cost more than the rest of the timing model. */
+  function m55Alu(ins) {
+    const c = ins._m55;
+    if (typeof c === 'number') return c;
+    const mn = ins.mn.replace(/\.w$/, '');
+    let k = 0;
+    if (ins.wi.indexOf(13) >= 0) k = 1;
+    else if (M55_CX.test(mn)) k = 2;
+    else if (ins.shift && M55_DPREG.test(mn) && /, (lsl|lsr|asr|ror) #[1-9]|, rrx$/.test(ins.ops)) k = 3;
+    if (c !== undefined || Object.isExtensible(ins)) ins._m55 = k;
+    return k;
   }
   // VPT/VPST mask: number of predicated instructions in the block
   function vptLen(m) {
@@ -1164,8 +1176,11 @@
   class Timer {
     constructor(params) {
       const base = (params && params.id && CORES[params.id]) || CORES.m4;
-      this.p = Object.assign({}, base, params || {});
-      this.p.mem = Object.assign({}, base.mem, (params && params.mem) || {});
+      const p = Object.assign({}, base, params || {});
+      p.mem = Object.assign({}, base.mem, (params && params.mem) || {});
+      // Object.assign of ~90 parameters leaves the object in dictionary mode (V8: every P.x in the hot path is a hash
+      // lookup); a spread copy has fast properties and one shared hidden class for every timer of the same core
+      this.p = { ...p };
       this.reset();
     }
     reset() {
@@ -1232,7 +1247,7 @@
       this.lastIns = null;
       this.dpFree = 0;
       // M55
-      this.pf = { LS: 0, I: 0, F: 0, SY: 0 };
+      this.pf = new Float64Array(4); // when the pipes LS, I, F, SY are free (PIPE)
       this.ve = null;
       this.fs = new Float64Array(32);
       this.racc = new Float64Array(16);
@@ -1318,7 +1333,7 @@
     }
     /** Instruction fetch through the prefetch unit of the core (fetchQ words fetched ahead of decode, one bus
      *  transfer at a time, a transfer under way cannot be abandoned) from:
-     *  - flash read 64 bits at a time (STM32G4, RM0440 3.3.2–3.3.3): a read of ws + 1 cycles on one read port; the
+     *  - flash read 64 bits at a time (STM32G4, RM0440 3.3.1, 3.3.3): a read of ws + 1 cycles on one read port; the
      *    interface keeps the last line read (a word of it in one cycle); with the ART on the lines read go to the
      *    instruction cache (LRU, artLines × 16 B) and the next line is read ahead while the port is free;
      *  - SRAM on the System bus (0x2000_0000…0x3FFF_FFFF, sFetch extra cycles per word);
@@ -1747,12 +1762,12 @@
       if (pass)
         switch (cls) {
           case 'alu': {
-            const mn = ins.mn.replace(/\.w$/, '');
-            if (ins.wi.indexOf(13) >= 0) {
+            const k = m55Alu(ins);
+            if (k === 1) {
               lat = 2;
               occ = 2;
-            } else if (M55_CX.test(mn)) lat = P.cxLat;
-            else if (ins.shift && M55_DPREG.test(mn) && /, (lsl|lsr|asr|ror) #[1-9]|, rrx$/.test(ins.ops)) lat = 2;
+            } else if (k === 2) lat = P.cxLat;
+            else if (k === 3) lat = 2;
             break;
           }
           case 'store':
@@ -1898,7 +1913,7 @@
       let pw = '';
       // earliest start allowed by the pipes: tick 0 may overlap the last tick of the previous vector instruction
       // if the pipes differ (SOG 4.1; MVE scalar shifts never overlap), and each tick needs its pipe free
-      const pipeReady = (pipes) => {
+      const pipeReady = (pipes, pidx) => {
         let t = base;
         pw = '';
         if (v) {
@@ -1914,22 +1929,23 @@
             pw = 'vpipe';
           }
         }
-        for (let i = 0; i < pipes.length; i++)
-          if (this.pf[pipes[i]] - i > t) {
-            t = this.pf[pipes[i]] - i;
+        for (let i = 0; i < pidx.length; i++)
+          if (this.pf[pidx[i]] - i > t) {
+            t = this.pf[pidx[i]] - i;
             pw = 'fpu-busy';
           }
         return t;
       };
       let pipes = E.pipes,
-        need = pipeReady(pipes),
+        pidx = E.pi,
+        need = pipeReady(pipes, pidx),
         why = pw || (fpen ? 'fetch' : '');
       if (E.alt && need > base) {
         // VMOV register -> lane: the F pipe when the I pipe is busy
-        const alt = [E.alt],
-          t = pipeReady(alt);
+        const t = pipeReady(E.altP, E.altI);
         if (t < need) {
-          pipes = alt;
+          pipes = E.altP;
+          pidx = E.altI;
           need = t;
           why = pw || (fpen ? 'fetch' : '');
         }
@@ -2010,10 +2026,10 @@
         }
         if (ins.wf) this.flagsReady = start + lat;
         if (ins.wfp) this.fpflagsReady = start + lat;
-        if (cls === 'vcmp' || /^MVE_V(CTP|PNOT)|P0|VPR/.test(ins.rec || '')) this.vprReady = start + lat;
+        if (E.vpr) this.vprReady = start + lat;
       }
-      for (let i = 0; i < k; i++) this.pf[pipes[i]] = Math.max(this.pf[pipes[i]], start + i + 1);
-      if (E.busy > 1) this.pf[pipes[0]] = Math.max(this.pf[pipes[0]], start + E.busy);
+      for (let i = 0; i < k; i++) this.pf[pidx[i]] = Math.max(this.pf[pidx[i]], start + i + 1);
+      if (E.busy > 1) this.pf[pidx[0]] = Math.max(this.pf[pidx[0]], start + E.busy);
       const kk = k + extra;
       this.ve = {
         s: start,

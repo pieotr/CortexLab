@@ -49,7 +49,7 @@
       this.vtor = this.opts.vtor || 0;
       this.lspen = this.opts.lazyFp !== false;
       this.aspen = true;
-      this.st = { ctrl: 0, load: 0, start: 0, flag: 0, next: Infinity };
+      this.st = { ctrl: 0, load: 0, start: 0, flag: 0, next: Infinity, val: 0 }; // val: SYST_CVR while stopped
       this.sources = [];
       // set-pending and clear-pending writes to the NVIC / SCB that take effect ppbPend cycles after the store
       // started ({num, at, clr}, in program order)
@@ -104,10 +104,16 @@
     group(p) {
       return p < 0 ? p : p & ~((2 << this.prigroup) - 1);
     }
+    /** Highest group priority among the active exceptions, read from the priority registers now (Arm ARM
+     *  ExecutionPriority uses ExceptionPriority[i], so a handler that changes its own priority changes it too). */
+    activePrio() {
+      let p = 256;
+      for (const a of this.active) p = Math.min(p, this.group(this.prioOf(a.num)));
+      return p;
+    }
     execPrio() {
       const c = this.cpu;
-      let p = 256;
-      for (const a of this.active) p = Math.min(p, this.group(a.prio));
+      let p = this.activePrio();
       if (c.basepri && c.basepri & this.mask) p = Math.min(p, this.group(c.basepri & this.mask));
       if (c.primask) p = Math.min(p, 0);
       if (c.faultmask) p = Math.min(p, -1);
@@ -181,6 +187,13 @@
       for (const l of this.later) if (l.at < n) n = l.at;
       if (this.st.next < n) n = this.st.next;
       this.next = n;
+    }
+    /** SYST_CVR of the running SysTick at time t; el < 0: the rest of a count started before a LOAD write or
+     *  before the counter was stopped. */
+    cvr(t) {
+      const st = this.st,
+        el = Math.floor(t - st.start);
+      return (st.load - (el < 0 ? el : el % (st.load + 1))) >>> 0;
     }
     /** Pends the source and SysTick events due at time t (before t when `before` is set). */
     fire(t, before) {
@@ -339,10 +352,16 @@
       this.dirty = true;
       if (this.p.excRetFold) this.unmask = { t: this.now(), pc };
     }
+    /** Priority an exception must beat to end WFI: the execution priority, but with PRIMASK = 1 only the active
+     *  exceptions count (Armv7-M B1.5.19, Armv6-M B1.5.16): such an exception wakes the core and stays pending. */
+    wakePrio() {
+      const c = this.cpu;
+      return !c.primask || c.faultmask ? this.execPrio() : this.activePrio();
+    }
     wait(cpu) {
       cpu.sleep = 0;
       const b = this.best();
-      if (b && this.group(b.prio) < this.execPrio()) return;
+      if (b && this.group(b.prio) < this.wakePrio()) return;
       if (this.next === Infinity) return; // brak źródeł: WFI zachowuje się jak NOP
       this.timer.skipTo(this.next);
       this.tl(this.now(), this.now(), 0, 'sleep');
@@ -766,17 +785,23 @@
         }
         case 0xe000e014:
           return this.st.load;
-        case 0xe000e018: {
-          if (!(this.st.ctrl & 1)) return this.st.load;
-          const el = Math.floor(this.timer.ppbNow(this.cpu.curIns()) - this.st.start);
-          return (this.st.load - (el % (this.st.load + 1))) >>> 0;
-        }
+        case 0xe000e018:
+          return this.st.ctrl & 1 ? this.cvr(this.timer.ppbNow(this.cpu.curIns())) : this.st.val;
         case 0xe000e01c:
           return 0x40000000 | Math.round(((this.p.clockMHz || 100) * 1000) / 8);
         case 0xe000ed04: {
           let v = this.cpu.ipsr & 0x1ff;
           const b = this.best();
           if (b) v |= (b.num & 0x1ff) << 12;
+          // RETTOBASE (Armv7-M: Handler mode with no other active exception), ISRPENDING (an external interrupt
+          // pending), NMIPENDSET
+          if (this.p.arch !== 'v6m' && this.cpu.ipsr && this.active.length <= 1) v |= 1 << 11;
+          for (let n = 16; n < this.nexc; n++)
+            if (this.pending[n]) {
+              v |= 1 << 22;
+              break;
+            }
+          if (this.pending[2]) v |= 1 << 31;
           if (this.pending[14]) v |= 1 << 28;
           if (this.pending[15]) v |= 1 << 26;
           return v >>> 0;
@@ -835,32 +860,48 @@
       }
       switch (a) {
         case 0xe000e010: {
-          const was = this.st.ctrl & 1;
-          this.st.ctrl = v & 7;
-          if (v & 1 && !was) {
-            this.st.start = this.now() + (this.p.stStart || 0);
-            this.st.next = this.st.start + this.st.load + 1;
+          const st = this.st,
+            was = st.ctrl & 1;
+          if (was && !(v & 1)) {
+            // stop: SYST_CVR keeps the count reached (B3.3.1)
+            const t = this.now();
+            if (t >= st.next) this.fire(t);
+            st.val = this.cvr(t);
           }
-          if (!(v & 1)) this.st.next = Infinity;
+          st.ctrl = v & 7;
+          if (v & 1 && !was) {
+            // the count goes on from SYST_CVR; from 0 (after a write to SYST_CVR) the counter reloads SYST_RVR first
+            st.start = this.now() + (this.p.stStart || 0) + (st.val ? st.val - st.load : 0);
+            st.next = st.start + st.load + 1;
+          }
+          if (!(v & 1)) st.next = Infinity;
           this.recalc();
           return true;
         }
-        case 0xe000e014:
-          this.st.load = v & 0xffffff;
-          if (this.st.ctrl & 1) {
-            this.st.next = this.st.start + this.st.load + 1;
+        case 0xe000e014: {
+          // RVR (Armv7-M B3.3.3): the count in progress goes on to zero, the new value is loaded at the wrap
+          const st = this.st;
+          if (st.ctrl & 1) {
+            const t = this.now();
+            if (t >= st.next) this.fire(t);
+            st.load = v & 0xffffff;
+            st.start = st.next - (st.load + 1); // later periods start from the new value
             this.recalc();
-          }
+          } else st.load = v & 0xffffff;
           return true;
+        }
         case 0xe000e018:
           this.st.start = this.now();
           this.st.flag = 0;
+          this.st.val = 0;
           if (this.st.ctrl & 1) {
             this.st.next = this.st.start + this.st.load + 1;
             this.recalc();
           }
           return true;
         case 0xe000ed04:
+          // ICSR: NMIPENDSET (bit 31), PENDSVSET/CLR (28/27), PENDSTSET/CLR (26/25)
+          if (v & (1 << 31)) this.setPend(2);
           if (v & (1 << 28)) this.setPend(14);
           if (v & (1 << 26)) this.setPend(15);
           if (v & (1 << 27)) this.clrPend(14);
@@ -959,9 +1000,15 @@
 
   // mapowanie nazwy funkcji obsługi na numer wyjątku przez przeszukanie tablicy wektorów
   function handlerMap(elf, mem, vtBase, n) {
-    const byAddr = new Map();
+    const byAddr = new Map(),
+      skip = new Set();
     for (const f of elf.funcs) {
-      byAddr.set(f.addr >>> 0, f.name);
+      const a = f.addr >>> 0;
+      byAddr.set(a, f);
+      // procedura domyślna i jej słabe aliasy (SysTick_Handler, PendSV_Handler… z runtime/cl_startup.c albo ze
+      // startupu CubeMX): to procedury, których program nie ma, a nie obsługa pierwszego wektora, który na nie wskazuje
+      if ([f.name, ...(f.aliases || [])].some((nm) => /^(cl_Default_Handler|Default_Handler|Reset_Handler)$/.test(nm)))
+        skip.add(a);
     }
     const out = {},
       names = {};
@@ -973,14 +1020,13 @@
         break;
       }
       const a = (v & ~1) >>> 0;
-      const nm = byAddr.get(a);
-      if (nm && !(nm in out) && !/^(Default_Handler|Reset_Handler|cl_default_handler)$/.test(nm)) {
-        out[nm] = i;
-        names[i] = nm;
+      const f = byAddr.get(a);
+      if (!f || skip.has(a)) continue;
+      if (!(f.name in out)) {
+        out[f.name] = i;
+        names[i] = f.name;
       }
-      if (nm)
-        for (const f of elf.funcs)
-          if (f.addr >>> 0 === a && f.aliases) for (const al of f.aliases) if (!(al in out)) out[al] = i;
+      for (const al of f.aliases || []) if (!(al in out)) out[al] = i;
     }
     return { byName: out, names };
   }

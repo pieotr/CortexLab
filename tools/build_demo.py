@@ -6,7 +6,10 @@ The demo lets the browser UI run every unchanged example without the helper. Bui
 
 Usage:
     node tools/gen_requests.js /tmp/demo_req.json
-    python tools/build_demo.py /tmp/demo_req.json
+    python tools/build_demo.py /tmp/demo_req.json [output.js]   (default: ui/js/demo_data.js)
+
+The output is the same byte for byte when nothing changed: every example builds in a folder named after it (the
+DWARF line table keeps the folder path) and gzip gets no time stamp.
 """
 
 from __future__ import annotations
@@ -23,9 +26,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from cortexlab import toolchains  # noqa: E402
+from cortexlab import paths, toolchains  # noqa: E402
 from cortexlab.build import fragment_build  # noqa: E402
 from cortexlab.jobs import Job  # noqa: E402
+from cortexlab.procs import sanitize_name  # noqa: E402
 
 DEBUG_SECTIONS = [
     ".debug_info",
@@ -49,13 +53,13 @@ def neutral_prefix(n: int) -> bytes:
 
 
 def anonymize(data: bytes) -> bytes:
-    """Hide the build machine's absolute paths (repo checkout, home folder) in a demo ELF.
+    """Hide the build machine's absolute paths (repo checkout, home folder, work folder) in a demo ELF.
 
     The line table keeps directory strings such as /home/<user>/…/cortexlab-repo/third_party/…; the demo is
     published, so they become same-length relative paths (././…/third_party/…). Same length means no offset in
     .debug_line or .debug_line_str moves; the UI finds shipped sources by the third_party/ or runtime/ suffix.
     """
-    for prefix in sorted({str(ROOT), str(Path.home())}, key=len, reverse=True):
+    for prefix in sorted({str(ROOT), str(Path.home()), str(paths.WORK_DIR)}, key=len, reverse=True):
         p = prefix.rstrip("/").encode()
         if len(p) > 1:
             data = data.replace(p + b"/", neutral_prefix(len(p)) + b"/")
@@ -121,8 +125,22 @@ def source_lines(lines: dict[str, set[int]]) -> dict[str, dict[str, str]]:
     return out
 
 
+def demo_job(example: str) -> Job:
+    """Job with a fixed id (and an empty folder) for one example: a random job id would land in the line table."""
+    job = Job("demo")
+    job.id = "demo_" + sanitize_name(example)
+    shutil.rmtree(paths.WORK_DIR / "jobs" / job.id, ignore_errors=True)
+    return job
+
+
+def pack(elf: bytes) -> str:
+    """gzip without a time stamp (mtime=0), as base64."""
+    return base64.b64encode(gzip.compress(elf, 9, mtime=0)).decode()
+
+
 def main() -> int:
     requests = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    out = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else ROOT / "ui" / "js" / "demo_data.js"
     clang = next((t for t in toolchains.detect(force=True) if t["kind"] == "clang"), None)
     objcopy = shutil.which("llvm-objcopy")
     dwarfdump = shutil.which("llvm-dwarfdump")
@@ -135,7 +153,7 @@ def main() -> int:
     lines: dict[str, set[int]] = {}
     failures = 0
     for req in requests:
-        job = Job("demo")
+        job = demo_job(req["example"])
         res = fragment_build(job, {"variants": req["variants"], "configs": req["configs"], "toolchain": clang["id"]})
         builds = {}
         for b in res["builds"]:
@@ -144,15 +162,15 @@ def main() -> int:
                 print("FAIL", req["example"], b["variant"], b["config"], b["log"][:800])
                 continue
             elf = job.files[b["elf"].rsplit("/", 1)[-1]]
-            builds[f"{b['variant']}|{b['config']}"] = base64.b64encode(gzip.compress(strip(elf, objcopy), 9)).decode()
+            builds[f"{b['variant']}|{b['config']}"] = pack(strip(elf, objcopy))
             if dwarfdump:
                 for path, nums in used_lines(elf, dwarfdump).items():
                     lines.setdefault(path, set()).update(nums)
         demo["examples"][req["example"]] = {"hash": req["hash"], "builds": builds}
+        shutil.rmtree(paths.WORK_DIR / "jobs" / job.id, ignore_errors=True)
         print(f"{req['example']}: {len(builds)} ELF, {sum(map(len, builds.values())) // 1024} KiB base64")
     demo["src"] = source_lines(lines)
     print(f"linie źródeł CMSIS-DSP i runtime: {sum(map(len, demo['src'].values()))} w {len(demo['src'])} plikach")
-    out = ROOT / "ui" / "js" / "demo_data.js"
     out.write_text(
         "/* CortexLab: przykłady skompilowane wcześniej clangiem (tryb demo bez helpera). "
         "Plik generowany przez tools/build_demo.py. */\n"

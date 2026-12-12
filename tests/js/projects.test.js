@@ -31,6 +31,7 @@ load([
   'app/harness.js',
   'app/examples.js',
   'app/runner.js',
+  'app/accuracy.js',
   'app/main.js',
   'app/projects.js',
 ]);
@@ -199,4 +200,88 @@ test('one project model: the name follows the example only when the app chose it
   // renaming to the same title does not produce „(2)” for the project itself
   assert.equal(P.list().filter((p) => p.name === EX.byId('fir').title).length, 1);
   U.choose = async () => answer;
+});
+
+test('a hand-edited or foreign project file cannot break the app state', () => {
+  local.clear();
+  newTab();
+  const id0 = P.current();
+  // not a project at all, or variants without usable files
+  assert.throws(
+    () => P.importJson('{"format":"cortexlab-project","state":{"variants":[{"files":[{"name":1}]}]}}'),
+    /nie zawiera/,
+  );
+  assert.throws(() => P.importJson('[1,2]'), /nie zawiera/);
+  assert.equal(P.current(), id0, 'a rejected file does not switch the project');
+  // session fields and broken entries are dropped, the rest is repaired
+  const text = JSON.stringify({
+    format: 'cortexlab-project',
+    name: 42,
+    state: {
+      exId: 'dot',
+      variants: [
+        { id: 'A', name: 'ok', files: [{ name: 'a.c', code: 'int f(int x){return x;}' }, { name: 'b.c' }, null] },
+        { id: 'B', files: 'zle' },
+      ],
+      tests: 7,
+      running: true,
+      results: { fake: 1 },
+      tab: 'ustawienia',
+      configs: [
+        { opt: 'O2', core: 'm4', flags: '-funroll-loops' },
+        { opt: 'O2', core: 'm4', flags: '-funroll-loops' },
+        { opt: 'O9', core: 'm4' },
+        { opt: 'O1', core: 'nie-ma-takiego' },
+        'x',
+      ],
+      cores: ['m4', 'zle', 3],
+    },
+  });
+  const tabBefore = S.tab;
+  P.importJson(text);
+  assert.notEqual(P.current(), id0);
+  assert.equal(S.running, false);
+  assert.equal(S.results, null);
+  assert.equal(S.tab, tabBefore, 'the open tab is not part of a project');
+  assert.equal(S.variants.length, 1);
+  assert.deepEqual(
+    S.variants[0].files.map((f) => f.name),
+    ['a.c'],
+  );
+  assert.equal(S.tests, '');
+  assert.deepEqual(
+    S.configs.map((c) => c.id),
+    ['O2_' + U.hash('-funroll-loops').slice(0, 4), 'O1'],
+    'duplicates and unknown levels dropped, unknown core → M4',
+  );
+  assert.deepEqual(S.cores, ['m4']);
+  assert.equal(typeof P.name(), 'string');
+  assert.deepEqual(P.customFlags(), ['-funroll-loops'], 'custom flags are reported after an import');
+  // the stored copy is the repaired one
+  assert.equal(P.load(P.current()).running, undefined);
+  // renaming: spaces collapsed, an existing name gets a number, an empty name is ignored
+  P.rename(P.current(), '  Mój   test  ');
+  assert.equal(P.name(), 'Mój test');
+  P.rename(id0, 'Mój test');
+  assert.equal(P.name(id0), 'Mój test (2)');
+  P.rename(P.current(), '   ');
+  assert.equal(P.name(), 'Mój test');
+});
+
+test('a reference from an imported project must be confirmed before it runs on the computer', () => {
+  local.clear();
+  newTab();
+  // foreign reference code: flagged
+  const st = JSON.parse(JSON.stringify(A.snapshot()));
+  st.acc = { ref: { func: 'f0', code: '__attribute__((constructor)) static void x(void) {}\n' } };
+  P.importJson(JSON.stringify({ format: 'cortexlab-project', name: 'obcy', state: st }));
+  assert.equal(P.foreignRef(), true);
+  // the example's own ready reference (qfloat): not flagged
+  A.loadExample('qfloat');
+  P.importJson(JSON.stringify({ format: 'cortexlab-project', name: 'gotowiec', state: A.snapshot() }));
+  assert.equal(P.foreignRef(), false);
+  // a project without a reference: not flagged
+  A.loadExample('dot');
+  P.importJson(JSON.stringify({ format: 'cortexlab-project', name: 'bez', state: A.snapshot() }));
+  assert.equal(P.foreignRef(), false);
 });

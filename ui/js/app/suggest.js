@@ -28,12 +28,14 @@
   function substVar(src, scan, s, e, v, c, rename) {
     // replace loop var tokens with (v + c) and rename accumulators
     const edits = [];
-    for (const t of scan.T) {
+    for (let i = 0; i < scan.T.length; i++) {
+      const t = scan.T[i];
       if (t.s < s || t.e > e || t.t !== 'id') continue;
+      // a member with the name of the variable (p[i].i, q->acc) is not the variable
+      const p = scan.T[i - 1];
+      if (p && (p.v === '.' || p.v === '->')) continue;
       if (t.v === v && c) {
-        const i = scan.T.indexOf(t),
-          p = scan.T[i - 1],
-          n = scan.T[i + 1];
+        const n = scan.T[i + 1];
         const bare = p && p.v === '[' && n && n.v === ']';
         edits.push({ s: t.s, e: t.e, t: bare ? `${v} + ${c}` : `(${v} + ${c})` });
       } else if (rename && rename[t.v]) edits.push({ s: t.s, e: t.e, t: rename[t.v] });
@@ -166,6 +168,27 @@
       const n = num(canon.limit) - num(canon.start) + (canon.op === '<=' ? 1 : 0);
       return Number.isFinite(n) && n > 0 ? n : 0;
     };
+    // a function or macro of the user named like a <math.h> function (round, log…) is not the double one: its
+    // name with "f" would call another function
+    let own = null;
+    const ownFn = (name) => {
+      own =
+        own ||
+        new Set([
+          ...ctx.files
+            .flatMap((f) => (/\.(c|cc|cpp|cxx|h|hh|hpp)$/i.test(f.name) ? C.scanTop(f.code).funcs : []))
+            .map((f) => f.name),
+          ...(String(ctx.allCode || '').match(/^[ \t]*#[ \t]*define[ \t]+[A-Za-z_]\w*/gm) || []).map((m) =>
+            m.split(/\s+/).pop(),
+          ),
+        ]);
+      return own.has(name);
+    };
+    // a variable declared volatile anywhere in the code: "volatile int x", "volatile int a, x;" (not the next
+    // parameter after a volatile one: f(volatile uint32_t *reg, int n))
+    const isVolatile = (x) =>
+      new RegExp('\\bvolatile\\b[^;{}(),]*\\b' + x + '\\b').test(ctx.allCode || src) ||
+      new RegExp('\\bvolatile\\b[^;{}()]*\\b' + x + '\\b[^;{}()]*;').test(ctx.allCode || src);
     for (const fn of scan.funcs) {
       const root = C.parseFunc(scan, fn);
       const fnText = src.slice(fn.bodyS, fn.bodyE);
@@ -186,13 +209,30 @@
           C.has(T, bs, be, 'return') ||
           C.has(T, bs, be, 'goto');
         const innerLoop = C.has(T, bs, be, 'for') || C.has(T, bs, be, 'while');
+        // a static local in the body is one object for all iterations: copies of the body would get one each
+        const hasStatic = C.has(T, bs, be, 'static');
         const asg = C.assigned(T, bs, be);
         // the rewrites test the limit once per 2 or 4 iterations: it must not change in the body and must not be a
         // call (sizeof is a constant)
+        // also memory the limit reads (*pn, p->n, n[0]) must not be written in the body, a volatile limit must be
+        // read as often as before, and a function called in the body may change a global limit
+        const lim = canon ? canon.limit.replace(/\bsizeof\s*\((?:[^()]|\([^()]*\))*\)/g, '1').trim() : '';
+        const limIds = lim.replace(/(\.|->)\s*[A-Za-z_]\w*/g, '').match(/[A-Za-z_]\w*/g) || [];
+        const limDeref = /\[|->|(^|[^\w\s)\]]\s*)\*/.test(lim);
+        const scalarLocal = (x) =>
+          fn.params.some((p) => p.name === x && !p.ptr) || (!!declType(scan, src, fn, x, false) && !isPtrLocal(x));
+        const isPtrLocal = (x) => new RegExp('\\*\\s*' + x + '\\s*[=;,)]').test(fnText);
+        const constName = (x) =>
+          new RegExp('^[ \\t]*#[ \\t]*define[ \\t]+' + x + '[ \\t]+\\(?[-+\\w. ]*\\)?[ \\t]*$', 'm').test(
+            ctx.allCode || src,
+          ) || new RegExp('\\benum\\b[^;{]*\\{[^}]*\\b' + x + '\\b').test(ctx.allCode || src);
         const limitOk =
           canon &&
           !/[A-Za-z_]\w*\s*\(/.test(canon.limit.replace(/\bsizeof\s*\(/g, '(')) &&
-          (canon.limit.match(/[A-Za-z_]\w*/g) || []).every((x) => !asg.has(x));
+          limIds.every((x) => !asg.has(x)) &&
+          !limIds.some(isVolatile) &&
+          !(limDeref && [...asg].some((x) => x.endsWith('[]') || !scalarLocal(x))) &&
+          !(C.hasCall(T, bs, be) && limIds.some((x) => !scalarLocal(x) && !constName(x)));
         // a loop variable declared before the loop keeps its type and its final value (it may be used after the loop)
         const initV = canon ? (canon.decl ? `${canon.decl} ` : '') + `${canon.v} = ${canon.start};` : '';
         const line = T[node.si].line;
@@ -203,7 +243,7 @@
           in2 = in1 + '    ';
         const stmts = node.body.type === 'block' ? node.body.items : [node.body];
         // --- (1) accumulation chain
-        if (canon && limitOk && !hasJump && !innerLoop && !asg.has(canon.v)) {
+        if (canon && limitOk && !hasJump && !innerLoop && !hasStatic && !asg.has(canon.v)) {
           const accs = [];
           for (const st of stmts) {
             if (st.type !== 'expr') continue;
@@ -212,7 +252,13 @@
             if (t0.t === 'id' && t1 && (t1.v === '+=' || t1.v === '-=') && t0.v !== canon.v) accs.push(t0.v);
           }
           const uniq = [...new Set(accs)];
+          // a function called in the body may read the accumulator: a global, or a local whose address is taken;
+          // with partial sums it would see another value
+          const bodyCall = C.hasCall(T, bs, be);
+          const local = (a) => fn.params.some((p) => p.name === a) || !!declType(scan, src, fn, a, false);
+          const seen = (a) => new RegExp('&\\s*' + a + '\\b').test(fnText) || (bodyCall && !local(a));
           const okAcc = uniq.filter((a) => {
+            if (seen(a)) return false;
             let uses = 0,
               asTarget = 0;
             for (let k = bs; k <= be; k++)
@@ -298,8 +344,15 @@
             const op = (mac ? 'VFMA' : 'VADD') + sfx;
             const lat = dblAcc ? (mac ? core.dpMacLat : core.dpAddLat) : mac ? core.fpMacLat : core.fpAddLat;
             const occ = (dblAcc ? (mac ? core.dpMacOcc : core.dpAddOcc) : mac ? core.fpMacOcc : 1) || 1;
+            // liczby całkowite (model czasu): M3 MLA 2 cykle także bez zależności, M55 wynik MLA po 2 cyklach
+            const intChain =
+              mac && core.mlaCycles > 1
+                ? `Dla liczb całkowitych <code>ADD</code> daje wynik w następnym cyklu, a <code>MLA</code> zajmuje na ${cn} ${core.mlaCycles} cykle także bez zależności, więc łańcuch nie czeka dłużej niż trwa sama instrukcja: zysk to głównie ${K}× rzadszy licznik i skok`
+                : mac && core.id === 'm55' && core.mulLat > 1
+                  ? `Na ${cn} <code>MLA</code> daje wynik po ${core.mulLat} cyklach, więc w jednym łańcuchu każda iteracja na niego czeka; ${K} niezależne akumulatory to usuwają, a pętla ${K}× rzadziej płaci za licznik i skok`
+                  : `Dla liczb całkowitych <code>ADD</code> i <code>MLA</code> dają wynik w następnym cyklu, więc sam łańcuch nie czeka: zysk to głównie ${K}× rzadszy licznik i skok`;
             const chain = !fpAcc
-              ? `Dla liczb całkowitych <code>ADD</code> i <code>MLA</code> dają wynik w następnym cyklu, więc sam łańcuch nie czeka: zysk to głównie ${K}× rzadszy licznik i skok${core.dual ? ` oraz równoległe wykonanie niezależnych dodawań (${cn} wykonuje dwie instrukcje naraz)` : ''}.`
+              ? `${intChain}${core.dual ? ` oraz równoległe wykonanie niezależnych dodawań (${cn} wykonuje dwie instrukcje naraz)` : ''}.`
               : occ > 1
                 ? `Na ${cn} <code>${op}</code> daje wynik po ${lat} ${lat === 1 ? 'cyklu' : 'cyklach'} i zajmuje FPU na ${occ} ${cyc(occ)}, więc kolejne ${op} i tak czekają: akumulatory skrócą tu głównie narzut pętli (licznik, porównanie, skok) i pozwolą grupować odczyty.`
                 : `Na ${cn} <code>${op}</code> daje wynik po ${lat} ${lat === 1 ? 'cyklu' : 'cyklach'}, ale FPU przyjmuje nową instrukcję co cykl, więc ${K} niezależne łańcuchy liczą się równolegle. Do tego pętla ${K}× rzadziej płaci za licznik i skok.`;
@@ -366,16 +419,29 @@
           if (asg.has(d.v) || (canon && d.v === canon.v)) continue;
           const isF = floatNames.has(d.v) || (T[k - 1] && floatNames.has(T[k - 1].v));
           if (!isF) continue;
-          const inv = 'inv_' + d.v;
+          let inv = 'inv_' + d.v;
+          while (new RegExp('\\b' + inv + '\\b').test(src)) inv += '_';
+          // a double divisor keeps the division in double: 1.0 / d, not a float
+          const dbl = /\b(double|float64_t)\b/.test(declType(scan, src, fn, d.v, true) || '');
+          // the loop is the body of if/else/while/for/do or follows a label: the declaration needs its own block
+          const pv = T[node.si - 1];
+          const wrap = !!pv && (pv.v === ')' || pv.v === ':' || pv.v === 'else' || pv.v === 'do');
           const edits = [
             {
               s: forS,
               e: forS,
-              t: `const float ${inv} = 1.0f / ${d.v};   /* CortexLab: jedno dzielenie przed pętlą */\n${ind}`,
+              t: `${wrap ? '{ ' : ''}const ${dbl ? 'double' : 'float'} ${inv} = ${dbl ? '1.0' : '1.0f'} / ${d.v};   /* CortexLab: jedno dzielenie przed pętlą */\n${ind}`,
             },
           ];
+          if (wrap) edits.push({ s: forE, e: forE, t: ' }' });
           for (let q = bs; q < be; q++)
-            if (T[q].v === '/' && T[q + 1] && T[q + 1].v === d.v)
+            if (
+              T[q].v === '/' &&
+              T[q].t === 'op' &&
+              T[q + 1] &&
+              T[q + 1].v === d.v &&
+              !(T[q + 2] && ['[', '(', '.', '->'].includes(T[q + 2].v))
+            )
               edits.push({ s: T[q].s, e: T[q + 1].e, t: '* ' + inv });
           out.push({
             rule: 'recip',
@@ -385,9 +451,11 @@
             file: file.name,
             title: `Dzielenie przez „${d.v}” w pętli → mnożenie przez odwrotność`,
             why: `${
-              core.hasFPU
-                ? `<code>VDIV.F32</code> na ${cn} zajmuje FPU na <b>${core.fpDivOcc} cykli</b>, a <code>VMUL</code> 1 cykl.`
-                : `${cn} nie ma FPU: dzielenie float to funkcja <code>__aeabi_fdiv</code>, wyraźnie wolniejsza od mnożenia (<code>__aeabi_fmul</code>).`
+              dbl
+                ? `Dzielenie double (${core.hasDP ? `<code>VDIV.F64</code> na ${cn}` : 'funkcja <code>__aeabi_ddiv</code>'}) jest wielokrotnie wolniejsze od mnożenia.`
+                : core.hasFPU
+                  ? `<code>VDIV.F32</code> na ${cn} zajmuje FPU na <b>${core.fpDivOcc} cykli</b>, a <code>VMUL</code> 1 cykl.`
+                  : `${cn} nie ma FPU: dzielenie float to funkcja <code>__aeabi_fdiv</code>, wyraźnie wolniejsza od mnożenia (<code>__aeabi_fmul</code>).`
             } „${U.esc(d.v)}” nie zmienia się w pętli, więc wystarczy jedno dzielenie przed nią. Kompilator może to zrobić sam dopiero przy <code>-freciprocal-math</code> (część <code>-ffast-math</code>/<code>-Ofast</code>), bo y·(1/x) nie zawsze daje bit w bit ten sam wynik co y/x.`,
             code: applyEdits(src, edits),
           });
@@ -400,12 +468,39 @@
           // the condition must not change inside the loop: no variable of it assigned, no call in it; a global can
           // change in a function the loop calls, memory read through a pointer can change by a store in the loop
           const local = (x) => fn.params.some((p) => p.name === x && !p.ptr) || !!declType(scan, src, fn, x);
-          const deref = C.has(T, st.cond[0], st.cond[1], '[') || C.has(T, st.cond[0], st.cond[1], '->');
+          const deref = ['[', '->', '*'].some((op) => C.has(T, st.cond[0], st.cond[1], op));
+          // names in the condition, without members (p->mode, s.flag)
+          const names = [];
+          for (let k = st.cond[0]; k <= st.cond[1]; k++)
+            if (T[k].t === 'id' && cond.has(T[k].v) && !(T[k - 1] && ['.', '->'].includes(T[k - 1].v)))
+              names.push(T[k].v);
+          // a volatile variable (a flag set by an interrupt, a register) can change between iterations; so can
+          // memory read through a global pointer or a macro (GPIOA->IDR)
+          const vol = isVolatile;
+          const own = (x) => fn.params.some((p) => p.name === x) || !!declType(scan, src, fn, x);
+          // a name from outside the function: a global of the code, an enum constant or a macro of a constant is
+          // fixed; a macro that reads memory (#define REG (*(volatile uint32_t *)…)) or a name from a header the
+          // code does not show (GPIOA) is not
+          const all = ctx.allCode || src;
+          const outside = (x) => {
+            if (own(x)) return false;
+            const def = new RegExp('^[ \\t]*#[ \\t]*define[ \\t]+' + x + '\\b(.*)$', 'm').exec(all);
+            if (def) return /volatile|->|\*|\[|\b[A-Za-z_]\w*\s*\(/.test(def[1]);
+            if ((scan.globals || []).some((g) => g.name === x)) return false;
+            if (new RegExp('\\benum\\b[^;{]*\\{[^}]*\\b' + x + '\\b').test(all)) return false;
+            return !new RegExp(
+              '\\b(?:int|unsigned|signed|char|short|long|float|double|bool|_Bool|[A-Za-z_]\\w*_t)\\b[^;(){}=]*\\b' +
+                x +
+                '\\s*[=;,[]',
+            ).test(all);
+          };
           const variant =
             [...cond].some((x) => asg.has(x) || (canon && x === canon.v)) ||
             C.hasCall(T, st.cond[0], st.cond[1]) ||
             (C.hasCall(T, bs, be) && [...cond].some((x) => !local(x))) ||
-            (deref && [...asg].some((x) => x.endsWith('[]')));
+            names.some(vol) ||
+            names.some(outside) ||
+            (deref && (names.some((x) => !own(x)) || [...asg].some((x) => x.endsWith('[]') || !local(x))));
           if (!variant && cond.size) {
             const head = src.slice(T[node.si].s, T[node.body.si].s).trim();
             const thenTxt = src.slice(T[st.then.si].s, T[st.then.ei].e),
@@ -419,7 +514,7 @@
               line,
               file: file.name,
               title: `Wyciągnij stały warunek „${cTxt}” przed pętlę`,
-              why: `Warunek nie zmienia się w pętli, a i tak jest sprawdzany i skacze się na nim w każdej iteracji. Po wyciągnięciu powstają dwie czyste pętle bez rozgałęzień, które łatwiej rozwinąć i przestawić. GCC (<code>-funswitch-loops</code>) i clang robią to same dopiero od <code>-O3</code>.${core.dual ? ` ${cn} dobrze przewiduje taki skok, więc zysk będzie mniejszy niż na prostszych rdzeniach.` : ''}`,
+              why: `Warunek nie zmienia się w pętli, a i tak jest sprawdzany i skacze się na nim w każdej iteracji. Po wyciągnięciu powstają dwie czyste pętle bez rozgałęzień, które łatwiej rozwinąć i przestawić. Kompilator potrafi to zrobić sam w prostych pętlach (GCC 14 nawet z <code>-O2</code>), w większych zwykle nie, więc porównaj warianty.${core.dual ? ` ${cn} dobrze przewiduje taki skok, więc zysk będzie mniejszy niż na prostszych rdzeniach.` : ''}`,
               code: applyEdits(src, [{ s: forS, e: forE, t: repl }]),
             });
           }
@@ -431,14 +526,29 @@
           lits = [],
           dfns = [];
         let firstLine = 0;
+        // a constant outside the float range would become inf or 0 (1e39f, 1e-50f)
+        const inFloat = (v) => {
+          const x = parseFloat(v);
+          return (
+            !Number.isFinite(x) || x === 0 || (Number.isFinite(Math.fround(x)) && Math.abs(x) >= 1.1754943508222875e-38)
+          );
+        };
         for (let k = fn.open; k <= fn.close; k++) {
           const t = T[k];
-          if (t.t === 'num' && /[.eE]/.test(t.v) && !/^0x/i.test(t.v) && !/[fFlL]$/.test(t.v)) {
+          if (t.t === 'num' && /[.eE]/.test(t.v) && !/^0x/i.test(t.v) && !/[fFlL]$/.test(t.v) && inFloat(t.v)) {
             edits.push({ s: t.e, e: t.e, t: 'f' });
             if (!lits.includes(t.v)) lits.push(t.v);
             firstLine = firstLine || t.line;
           }
-          if (t.t === 'id' && DOUBLE_FN.test(t.v) && T[k + 1] && T[k + 1].v === '(') {
+          const pv = T[k - 1];
+          if (
+            t.t === 'id' &&
+            DOUBLE_FN.test(t.v) &&
+            T[k + 1] &&
+            T[k + 1].v === '(' &&
+            !(pv && ['.', '->', '::'].includes(pv.v)) &&
+            !ownFn(t.v)
+          ) {
             edits.push({ s: t.e, e: t.e, t: 'f' });
             if (!dfns.includes(t.v)) dfns.push(t.v);
             firstLine = firstLine || t.line;
@@ -504,7 +614,11 @@
             line: fn.line,
             file: file.name,
             title: `Dodaj „restrict” do wskaźników ${fn.name}()`,
-            why: `Funkcja zapisuje przez <code>${U.esc(written.map((p) => p.name).join(', '))}</code>, a kompilator musi zakładać, że ten zapis może nadpisać dane wskazywane przez inne wskaźniki (aliasing). Wtedy po każdym zapisie odczytuje je od nowa i nie może przesunąć odczytów przed zapis. <code>restrict</code> to obietnica, że bufory się nie nakładają. Efekt zależy od kompilatora i rdzenia: często żaden, czasem kilkadziesiąt procent, zdarza się też wolniejszy kod, więc porównaj warianty. Uwaga: jeśli bufory jednak się nakładają (np. przetwarzanie w miejscu, y == x), wynik będzie błędny.`,
+            why: `Funkcja zapisuje przez <code>${U.esc(written.map((p) => p.name).join(', '))}</code>, a kompilator musi zakładać, że ten zapis może nadpisać dane wskazywane przez inne wskaźniki (aliasing). Wtedy po każdym zapisie odczytuje je od nowa i nie może przesunąć odczytów przed zapis. <code>restrict</code> to obietnica, że bufory się nie nakładają. Efekt zależy od kompilatora i rdzenia: często żaden, czasem kilkadziesiąt procent, zdarza się też wolniejszy kod, więc porównaj warianty. Uwaga: jeśli bufory jednak się nakładają (np. przetwarzanie w miejscu, y == x), wynik będzie błędny.${
+              usesFloat || ptrs.some((p) => /\b(float|double|float32_t|float64_t)\b/.test(p.base || ''))
+                ? ' Wynik float może się też różnić na ostatnich bitach: z <code>restrict</code> kompilator częściej wektoryzuje pętlę, a wtedy bywa, że liczy mnożenie i dodawanie osobno (GCC dla Cortex-M55: <code>VMUL</code> + <code>VADD</code> zamiast <code>VFMA</code>).'
+                : ''
+            }`,
             code: fixed,
           });
         }
@@ -522,6 +636,12 @@
       const read = ctx.files.some((f) => re.test(f.code.replace(g.text, '')));
       const ext = new RegExp('SIM_EXTERNAL_WRITE\\s*\\(\\s*"' + g.name + '"').test(ctx.tests || '');
       if (read && !writtenSomewhere) {
+        // a pointer: the pointer itself is volatile (int *volatile p), not the data it points to
+        const star = new RegExp('\\*\\s*(?=' + g.name + '\\b)').exec(g.text);
+        const at = star ? g.s + star.index + star[0].length : g.s;
+        // a declaration "extern int x;" in another file (a header) would then conflict: volatile goes there too
+        const extRe = new RegExp('\\bextern\\s+(?!")[^;{}]*\\b' + g.name + '\\b');
+        const exts = ctx.files.filter((f) => extRe.test(f.name === file.name ? src.replace(g.text, '') : f.code));
         out.push({
           rule: 'volatile',
           impact: ext ? 'błąd' : 'ostrzeżenie',
@@ -533,8 +653,11 @@
             `Zmienna globalna jest tylko czytana. Jeśli modyfikuje ją coś spoza widocznego kodu C (ISR, DMA, debugger, bootloader, moduł skompilowany bez LTO), to przy <code>-flto</code> kompilator widzi cały program i uzna ją za stałą. Usunie gałęzie, które od niej zależą, a często i samą zmienną. Typowy objaw: cała gałąź kodu znika z binarki. Rozwiązanie: <code>volatile</code>, wtedy każdy odczyt naprawdę sięga do pamięci. To poprawka poprawności, nie przyspieszenie: kod z <code>volatile</code> bywa wolniejszy. Samo <code>__attribute__((used))</code> zachowuje symbol, ale nie gwarantuje, że odczyty nie zostaną zastąpione stałą.` +
             (ext
               ? '<br><b>Testy używają SIM_EXTERNAL_WRITE dla tej zmiennej, więc w buildach -flto test padnie.</b>'
+              : '') +
+            (exts.length
+              ? `<br>Deklarację <code>extern</code> w ${U.esc(exts.map((f) => f.name).join(', '))} zmień tak samo (<code>volatile</code>), inaczej kompilator zgłosi sprzeczne deklaracje. Tę zmianę zrób w edytorze.`
               : ''),
-          code: src.slice(0, g.s) + 'volatile ' + src.slice(g.s),
+          code: exts.length ? null : src.slice(0, at) + 'volatile ' + src.slice(at),
         });
       }
     }
@@ -627,9 +750,16 @@
     }
     const rs = Object.entries(reasons).sort((x, y) => y[1] - x[1]);
     const v7pipe = !k.dual && k.arch !== 'v6m' && !k.m55;
+    const plc = (n) => U.plw(n, 'cykl', 'cykle', 'cykli');
+    // double on the FPU of this core takes the FPU for several cycles (Cortex-M55: VFMA.F64 23)
+    const dpBusy = k.hasDP && Math.max(k.dpAddOcc || 1, k.dpMulOcc || 1, k.dpMacOcc || 1) > 1;
     const tips = {
       fpu: 'Wyniki FPU są używane natychmiast. Rozbij akumulację na kilka niezależnych zmiennych albo przeplataj niezależne obliczenia.',
-      'fpu-busy': `FPU jest zajęte przez długie instrukcje: ${k.fpMacOcc > 1 ? `VFMA/VMLA (na ${cn} ${k.fpMacOcc} cykle) albo ` : ''}VDIV/VSQRT (na ${cn} ${k.fpDivOcc} cykli). Zastąp dzielenie mnożeniem przez odwrotność.${k.fpMacOcc > 1 ? ' Przy łańcuchu VFMA rozważ VMUL+VADD z kilkoma akumulatorami.' : ''}`,
+      'fpu-busy': `FPU ${cn} jest zajęte przez długie instrukcje: ${k.fpMacOcc > 1 ? `VFMA/VMLA (${k.fpMacOcc} ${plc(k.fpMacOcc)}), ` : ''}VDIV/VSQRT (${k.fpDivOcc} ${plc(k.fpDivOcc)})${
+        dpBusy
+          ? `, a także działania na double (VADD.F64 ${k.dpAddOcc} ${plc(k.dpAddOcc)}, VMUL.F64 ${k.dpMulOcc}, VFMA.F64 ${k.dpMacOcc})`
+          : ''
+      }. Zastąp dzielenie mnożeniem przez odwrotność${dpBusy ? ', a double tam, gdzie wystarczy, zamień na float' : ''}.${k.fpMacOcc > 1 ? ' Przy łańcuchu VFMA rozważ VMUL+VADD z kilkoma akumulatorami.' : ''}`,
       branch: `Dużo cykli traci się na skokach (${k.arch === 'v6m' ? `${1 + k.branchP} cykle` : v7pipe ? '1+P, czyli 2–4 cykle' : 'kilka cykli'} za każdy wykonany skok). Rozwiń pętlę albo wyciągnij warunki przed pętlę.`,
       mispredict:
         'Skoki są źle przewidywane: warunki zależne od danych. Pomaga kod bez skoków (wyrażenia warunkowe kompilowane do IT/VSEL, min/max) albo wyciągnięcie warunku przed pętlę.',

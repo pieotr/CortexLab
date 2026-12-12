@@ -55,7 +55,8 @@ W zakładce **Ustawienia**:
 
 Zakładki są w panelu po lewej, w grupach: **Pomiar** (Kod, Przegląd, Porównanie, Analiza, Wyjścia, Dokładność,
 Potok, Przerwania, Testy), **Optymalizacja** (Sugestie, Optymalizator), **Twój firmware** (Firmware, ELF)
-i **Wiedza** (CMSIS-DSP, Instrukcje, Nauka), na końcu Ustawienia. Ctrl+B zwija panel do ikon; poniżej 900 px
+i **Wiedza** (CMSIS-DSP, Instrukcje, Nauka), na końcu Ustawienia. Ctrl+B albo przycisk ☰ w nagłówku zwija panel do ikon
+i aplikacja zapamiętuje ten wybór; bez niego panel zwija się sam w oknie węższym niż 1280 px. Poniżej 900 px
 szerokości panel jest poziomym paskiem pod nagłówkiem. Przycisk **Kompiluj i porównaj** i postęp kompilacji są
 w nagłówku na każdej zakładce. Obok jest przełącznik jasnego i ciemnego motywu (zapamiętywany w przeglądarce).
 
@@ -69,9 +70,10 @@ Esc zamyka.
 | Ctrl+K | paleta poleceń |
 | Ctrl+Enter | kompiluj i porównaj |
 | Alt+1…9 | zakładka o tym numerze w panelu |
-| Ctrl+B | zwiń albo rozwiń panel zakładek |
+| Ctrl+B | zwiń albo rozwiń panel zakładek (gdy fokus nie jest w polu tekstowym) |
 | ← → / ↑ ↓ | poprzednia, następna zakładka (gdy fokus jest na panelu) |
 | ? | lista skrótów |
+| Esc | zamknij okno albo paletę |
 
 ## Zakładka Kod
 
@@ -101,8 +103,11 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
 - **Warianty**: „+ wariant” kopiuje kod do zmian. Każdy wariant można przypiąć do własnego rdzenia (np. A na M4F,
   B na M0); bez przypięcia wariant jest budowany dla wszystkich zaznaczonych rdzeni.
 - **Rdzenie i konfiguracje**: zaznacz rdzenie i konfiguracje kompilatora albo wybierz preset (Standard, Szybkie,
-  LTO tak/nie, FPU kontra CPU, Wszystkie rdzenie). Każda konfiguracja to poziom optymalizacji, LTO, tryb FPU i dodatkowe
-  flagi.
+  LTO tak/nie, FPU kontra CPU, Wszystkie rdzenie albo „M0, M4F, M7”). Każda konfiguracja to poziom optymalizacji,
+  LTO, tryb FPU i dodatkowe flagi. Flagi, które uruchamiają inne programy, ładują kod albo zapisują pliki poza
+  folderem buildu (`-wrapper`, `-fplugin`, `-B`, `@plik`, `-o`, `-save-temps`, `-Xclang -load`, nieznane `-specs`),
+  helper odrzuca z komunikatem, a z flag importowanego projektu je pomija. Projekt `.json` z własnymi flagami
+  albo z wzorcem Dokładności pokazuje po imporcie ostrzeżenie.
 - **Co mierzymy** (panel obok edytora) to konfigurator pomiaru. Po wybraniu funkcji generator sam proponuje kompletną
   konfigurację z typów parametrów, a wygenerowany program pomiarowy (harness `cl_main.c`) zawsze się kompiluje.
   Opis poniżej, w części „Co mierzymy”.
@@ -147,12 +152,12 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
   dostaje „pola: typowe wartości”: float od −1 do 1, liczby całkowite 0–15, `bool` 0/1, enum jedną ze stałych,
   liczniki i indeksy (`count`, `idx`, `len`, `head`…) 0, wskaźniki, pola bitowe i unie zostają zerami. Pojedyncze
   pole ustalisz w „pola struktury”; zamiast pól można podać bajty (zera, losowe, stała, CSV).
-- **Wyjścia**: wynik funkcji i bufory, które funkcja może zmienić. „Obserwuj” decyduje, czy wyjście jest porównywane
-  między buildami. **Tolerancja** jest osobna dla każdego wyjścia: dokładnie (domyślnie dla liczb całkowitych),
-  względna (domyślnie dla float: 1e-5 największej wartości wyjścia, dla double 1e-12), bezwzględna albo w ULP.
-  Struktury są porównywane bajt po bajcie (bez wypełnienia między polami i bez wskaźników). Enum ma w GCC dla
-  arm-none-eabi 1–2 bajty, a w clangu 4, więc bufory enumów są porównywane element po elemencie, a struktury z polem
-  enum pole po polu (enum i pole bitowe jako liczba 4- albo 8-bajtowa). Dzięki temu buildy GCC i clang dają te same
+- **Wyjścia**: wynik funkcji i bufory, które funkcja może zmienić. Pole wyboru przy nazwie wyjścia decyduje, czy
+  wyjście jest porównywane między buildami. **Tolerancja** jest osobna dla każdego wyjścia: dokładnie (domyślnie dla
+  liczb całkowitych), względna (domyślnie dla float: 1e-5 największej wartości wyjścia, dla double 1e-12), bezwzględna
+  albo w ULP. Struktury są porównywane bajt po bajcie (bez wypełnienia między polami i bez wskaźników). Enum ma w GCC
+  dla arm-none-eabi najmniejszy rozmiar, który mieści jego stałe (1, 2 albo 4 bajty), a w clangu zawsze 4, więc bufory
+  enumów są porównywane element po elemencie, a struktury z polem enum pole po polu (enum i pole bitowe jako liczba 4- albo 8-bajtowa). Dzięki temu buildy GCC i clang dają te same
   wyjścia.
 - **Zaawansowane** (zwinięte): **Powtórzenia** (to samo wywołanie na tych samych, przywracanych danych: pierwszy
   pomiar to zimny start, wynikiem jest najszybszy z kolejnych), **Ziarno danych** (ta sama liczba daje te same dane),
@@ -228,8 +233,8 @@ Jeden build (wybór w prawym górnym rogu, domyślnie najszybszy) i jeden benchm
 - **Wyrównanie celów skoków**: skok do 32-bitowej instrukcji leżącej pod adresem 4n+2 trwa o cykl dłużej (TRM M4,
   sprawdzone na NUCLEO-G474RE). Tabela pokazuje każde takie miejsce w pomiarze (początek pętli, wejście do funkcji,
   powrót z wywołania, inny cel skoku), liczbę wykonań i koszt. „Sprawdź eksperymentem” przelicza program z modelem bez
-  tej kary; zysk równa się sumie z tabeli. Jak poprawić: GCC `-falign-loops=4` (przy `-O2` i `-O3`; przy `-Os` GCC
-  ignoruje wyrównanie), clang wyrównuje pętle sam.
+  tej kary; zysk równa się sumie z tabeli. Jak poprawić: GCC `-falign-loops=4` (działa przy `-O1`…`-O3`; przy `-Os`
+  i `-Oz` GCC tę opcję pomija), clang wyrównuje początki pętli sam (poza `-Oz`).
 - **Poza modelem: instrukcje pamięci i FPU pod 4n+2** (M4, M33): na płytce ciągi 32-bitowych odczytów, zapisów
   i VMUL (LDR.W, STR.W, VLDR, VSTR) leżące pod adresem 4n+2 trwały dłużej niż pod 4n. Panel liczy wykonania takich
   instrukcji i podaje górną granicę, o ile płytka może być wolniejsza: do 0,3 cyklu na wykonanie (w kernelach
@@ -237,7 +242,8 @@ Jeden build (wybór w prawym górnym rogu, domyślnie najszybszy) i jeden benchm
   i ile zostałoby po przesunięciu pętli o 2 bajty. Przy flashu bez ART granicy nie ma (płytka nie pokazała tam kary).
 - **Co jeśli: zegar i pamięć flash**: przycisk przelicza ten sam program przy 16, 34, 68, 102, 136 i 170 MHz
   z wait-states STM32G4 (RM0440, zakres 1 w trybie boost: 0 WS do 34 MHz, potem +1 co 34 MHz) i akceleratorem ART,
-  przy 170 MHz także bez ART i z kodem w RAM. Flash liczy model pamięci STM32G4 (jak preset w Ustawieniach). Tabela:
+  przy 170 MHz także bez ART i z kodem w pamięci bez opóźnień (jak CCM SRAM; kod w SRAM1 jest na płytce wolniejszy,
+  bo idzie magistralą S). Flash liczy model pamięci STM32G4 (jak preset w Ustawieniach). Tabela:
   cykle, czas, przestoje pobierania. Model buildu się nie zmienia.
 - **Zmienność i budżet czasu**: przy kilku pomiarach (Co mierzymy → Zaawansowane) min, średnia, max, pierwszy
   (zimny) pomiar i czas każdego pomiaru. Kalkulator budżetu: przy podanej liczbie wywołań na sekundę obciążenie CPU
@@ -292,10 +298,13 @@ wypisany przez `printf` (stdout) i pliki zapisane przez `fopen` + `fprintf`/`fwr
   element bufora; to nie jest numer pomiaru ani zestawu), wartości, Δ i błąd w mierze kryterium (wiersze ponad progiem
   są wyróżnione); „Pobierz CSV” zapisuje wartości. Dla tekstu i plików:
   treść albo różnice linia po linii. Wiersze `CL_LOG` wybranego buildu są pod podglądem.
-- **Tekst w wydrukach**: liczby całkowite muszą się zgadzać, liczby z kropką mogą różnić się o ostatnią wypisaną cyfrę.
-  Z GCC (newlib-nano) aplikacja sama dodaje `-u _printf_float`, gdy kod formatuje float. Ostatnia linia bez `\n`
-  pojawia się dopiero po `fflush(stdout)`. Odczyt plików nie jest symulowany, a buildy demo (clang bez newlib) nie mają
-  `printf`.
+- **Tekst w wydrukach**: liczby całkowite muszą się zgadzać, liczby z kropką mogą różnić się o ostatnią wypisaną cyfrę
+  (`nan` i `-nan` to ten sam wynik, jak dwa NaN w wyjściach binarnych). Z GCC (newlib-nano) aplikacja sama dodaje
+  `-u _printf_float`, gdy kod formatuje float. Koniec programu (powrót z `main` albo `exit()`) opróżnia bufory jak w C:
+  ostatnia linia bez `\n` i pliki bez `fclose` też trafiają do podglądu; program, który się nie kończy, musi wywołać
+  `fflush`. Odczyt plików nie jest symulowany, a buildy demo (clang bez newlib) nie mają `printf`.
+- **Długie wyjścia**: emulator zapisuje pierwsze 100 000 wartości jednego `CL_OUTPUT`; podgląd mówi, gdy wyjście było
+  dłuższe.
 
 Status wyjść widać też w Porównaniu (kafelek „Wyjścia między buildami” i ostrzeżenie nad wykresami), w zakładce
 Testy i pod przyciskiem „Kompiluj i porównaj”.
@@ -350,7 +359,15 @@ podać w zmiennej `CORTEXLAB_HOST_CC`. Bez helpera zakładka mówi, czego brakuj
   liczbie iteracji albo rdzeniowi wariantu.
 - **Pobierz CSV** zapisuje statystyki wszystkich implementacji i elementów.
 
-Ustawienia zakładki zapisują się w projekcie.
+Ustawienia zakładki zapisują się w projekcie. Wzorzec z zaimportowanego pliku projektu (nie Twój i nie z gotowego
+przykładu) przed pierwszym sprawdzeniem albo uruchomieniem wymaga potwierdzenia, bo program wzorca działa na
+komputerze, a nie w emulatorze.
+
+Gotowy przykład: **„q31 i q15 kontra float: ten sam filtr FIR”** (lista przykładów w zakładce Kod). Ma trzy warianty
+tego samego filtru z 8 współczynnikami i od razu wpisany wzorzec, więc wystarczy kliknąć „Policz rozrzut błędów”.
+Wariant q15 ma błąd rzędu 10⁻⁵ i ujemną średnią z obcinania wyniku, a q31 i float są o kilka rzędów dokładniejsze.
+W zakładce Porównanie ten sam przykład pokazuje drugą stronę: na Cortex-M0 bez FPU wersje stałoprzecinkowe są
+szybsze (q15 około trzech razy), a na Cortex-M7 z FPU najszybszy jest float.
 
 ## Zakładka Potok
 
@@ -404,7 +421,8 @@ Gdy procedura obsługi trwa dłużej niż odstęp między przerwaniami, każdy p
 (tail-chaining), część zgłoszeń przepada, a program główny nie dostaje ani jednego cyklu. Emulator rozpoznaje to po
 20 000 kolejnych tail-chainach przerwań ze źródeł okresowych bez limitu liczby i kończy przebieg (zamiast liczyć do
 limitu 40 mln instrukcji). Taki build ma żółty panel „Przeciążenie przerwaniami” z czasem procedury i okresem źródła
-(np. przykład „Przerwania” na M0: `TIM2_IRQHandler` 469 cykli, przerwanie co 240 cykli przy 48 MHz i 200 kHz);
+(np. przykład „Przerwania” na M0: `TIM2_IRQHandler` trwa 469 cykli w buildzie demo z clangiem i 839 z GCC 14.3,
+a przerwanie przychodzi co 240 cykli przy 48 MHz i 200 kHz);
 w zakładce Przerwania lista przeciążonych buildów prowadzi do ich wyników. Limit instrukcji przy lekkich przerwaniach
 to zwykły komunikat o limicie, nie przeciążenie.
 
@@ -436,7 +454,7 @@ i konfigurację. Wymaga helpera i kompilatora.
 ## Zakładka CMSIS-DSP
 
 Przewodnik po najważniejszych grupach funkcji z przykładami „zwykłe C kontra CMSIS” (iloczyn skalarny, FIR, biquad,
-FFT, szybki sinus, q15, statystyka, macierze, PID z transformacjami Clarke i Park) oraz katalog ponad 600 funkcji
+FFT, szybki sinus, q15, statystyka, macierze, PID z transformacjami Clarke i Parka) oraz katalog ponad 600 funkcji
 z opisem parametrów. Kod z `#include "arm_math.h"` jest budowany razem z potrzebnymi plikami biblioteki. Spis treści
 u góry prowadzi do sekcji; przewodnik jest rozwinięty, katalog zwinięty (rozwija się sam przy wyszukiwaniu) i pokazuje
 wyniki po 40 („Pokaż kolejne”).
@@ -572,7 +590,11 @@ oznaczenia co zakładka ELF („rekurencja”, „zależne od danych”, „gór
 ## Zakładki Instrukcje i Nauka
 
 **Instrukcje**: opis instrukcji Thumb/Thumb-2, DSP, FPU i FPv5 prostym językiem, z odpowiednikiem w C, przykładem,
-flagami, dostępnością na rdzeniach i orientacyjnymi czasami (źródło przy każdej wartości dla M7, M33 i M55), także instrukcje Armv8.1-M i Helium.
+flagami, dostępnością na rdzeniach i orientacyjnymi czasami, także instrukcje Armv8.1-M i Helium. Czasy M0, M0+, M3
+i M4 pochodzą z TRM (M4 także z pomiarów na NUCLEO-G474RE; gdzie płytka i TRM się różnią, opis podaje oba), M55
+z Software Optimization Guide Arm. Dla M7 ARM nie publikuje tabeli: czasy pochodzą z niezależnych pomiarów i modelu
+potoku GCC, a szacunki są oznaczone. Dla M33 ARM też nie publikuje czasów i model przyjmuje wartości M4, więc wiersz
+M33 jest tylko przy instrukcjach, których M4 nie ma.
 
 **Nauka**: część wspólna (potok, odczyty z pamięci, skoki, tryby potoku, opcje kompilatora, przerwania, liczby Q15,
 pomiar na płytce) i lekcje dla konkretnych rdzeni (M0/M0+, M3, M4, M7, M33, M55). Każdy widżet pokazuje asembler z kosztem
@@ -582,9 +604,9 @@ oznaczone jako niedostępne na M0/M0+.
 ## Zakładka Ustawienia
 
 Kompilatory, parametry modeli rdzeni (z oznaczeniem źródła każdej wartości domyślnej, w grupach: zegar, skoki,
-pamięć i magistrala, mnożenie/dzielenie/ALU, FPU, Helium, przerwania) i model pamięci:
-idealna, flash z wait-state'ami i akceleratorem ART, cache I/D (M7) albo TCM. Zmiana modelu przelicza wyniki
-bez ponownej kompilacji. Opis modeli: [timing-model.md](timing-model.md).
+pamięć i magistrala, mnożenie/dzielenie/ALU, FPU, Helium, przerwania) i model pamięci: idealna, flash
+z wait-state'ami i akceleratorem ART, cache I/D (M7, M55) albo TCM. Zmiana modelu przelicza wyniki bez ponownej
+kompilacji. Opis modeli: [timing-model.md](timing-model.md).
 
 Dla Cortex-M4 przycisk **STM32G4 (NUCLEO-G474RE)** ustawia model pamięci dopasowany do pomiarów na tej płytce:
 flash czytany po 64 bity, ART z I-cache 1 KB i D-cache 256 B, bufor pobrań rdzenia (3 słowa), kod w SRAM1 przez

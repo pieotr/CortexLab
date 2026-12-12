@@ -6,7 +6,7 @@
   const U = CL.U;
 
   /** Wersja aplikacji pokazywana w nagłówku i stopce (ta sama co cortexlab/__init__.py i package.json). */
-  CL.VERSION = '3.1.0';
+  CL.VERSION = '4.0.0';
 
   // Ikony 18×18, obrys 1.6 px (currentColor): rysowane tutaj, bez plików i bez sieci.
   const P = {
@@ -98,14 +98,17 @@
       b.classList.toggle('on', !!n);
     });
   }
-  function setMini(on) {
+  /** Panel nawigacji zwinięty do ikon. Wybór użytkownika (przycisk, Ctrl+B, paleta) zostaje zapamiętany;
+   *  bez wyboru panel zwija się sam, gdy okno ma mniej niż NAV_AUTO_MINI px (więcej miejsca na treść). */
+  const NAV_AUTO_MINI = 1280;
+  function setMini(on, auto) {
     document.body.classList.toggle('nav-mini', on);
     const b = U.$('#navToggle');
     if (b) {
       b.setAttribute('aria-expanded', on ? 'false' : 'true');
       b.setAttribute('aria-label', on ? 'Rozwiń panel nawigacji' : 'Zwiń panel nawigacji');
     }
-    U.store.set('ui.navMini', on);
+    if (!auto) U.store.set('ui.navMini', on);
   }
 
   // ------------------------------------------------------------------ motyw
@@ -323,6 +326,15 @@
     ['Alt+1 … Alt+9', 'pierwsze dziewięć zakładek panelu'],
     ['Ctrl+B', 'zwiń albo rozwiń panel nawigacji'],
     ['↑ ↓ / ← →', 'następna zakładka, gdy fokus jest w panelu'],
+    [
+      'Enter / Spacja',
+      'wybierz wiersz rankingu, tabeli albo punkt wykresu z fokusem; strzałki przechodzą do następnego',
+    ],
+    [
+      'Tab / Shift+Tab',
+      'edytor kodu: wcięcie i cofnięcie wcięcia, także całego zaznaczonego bloku; Enter zachowuje wcięcie',
+    ],
+    ['Esc potem Tab', 'edytor kodu: wyjście z edytora do następnego elementu strony'],
     ['?', 'ta lista'],
     ['Esc', 'zamknij okno albo paletę'],
   ];
@@ -332,7 +344,8 @@
       ([k, d]) =>
         `<tr><td>${k
           .split(' ')
-          .map((x) => (/^[A-Za-z↑↓←→?…/+0-9]/.test(x) && x !== '…' && x !== '/' ? `<kbd>${U.esc(x)}</kbd>` : U.esc(x)))
+          // klawisz zaczyna się wielką literą, cyfrą albo symbolem; słowa („potem”) i „…”, „/” zostają tekstem
+          .map((x) => (/^[A-Z↑↓←→?+0-9]/.test(x) ? `<kbd>${U.esc(x)}</kbd>` : U.esc(x)))
           .join(' ')}</td><td>${U.esc(d)}</td></tr>`,
     ).join('')}</tbody></table></div>`;
     m.classList.add('show');
@@ -345,7 +358,14 @@
     nav.innerHTML = navHtml();
     // ustawienia zapamiętane w przeglądarce
     setTheme(U.store.get('ui.theme', 'dark') === 'light' ? 'light' : 'dark');
-    setMini(!!U.store.get('ui.navMini', false));
+    const navPref = U.store.get('ui.navMini', null);
+    if (navPref === null && window.matchMedia) {
+      const mq = window.matchMedia(`(max-width: ${NAV_AUTO_MINI - 1}px)`);
+      setMini(mq.matches, true);
+      mq.addEventListener('change', (e) => {
+        if (U.store.get('ui.navMini', null) === null) setMini(e.matches, true);
+      });
+    } else setMini(!!navPref, true);
     U.$$('.ver-txt').forEach((e) => (e.textContent = CL.VERSION));
     const tb = U.$('#themeBtn');
     if (tb) tb.addEventListener('click', () => setTheme(theme() === 'light' ? 'dark' : 'light'));

@@ -154,8 +154,11 @@ class HostProgram(unittest.TestCase):
         self.assertGreaterEqual(res["info"]["mant"], 64)
         self.assertIn(res["info"]["type"], ("__float128", "long double"))
         bad = {"files": {"wzorzec.c": REF.replace("return a * b;", "return a * ;")}, "host": HOST}
-        with self.assertRaisesRegex(RuntimeError, "Wzorzec się nie kompiluje"):
+        with self.assertRaisesRegex(RuntimeError, "Wzorzec się nie kompiluje") as err:
             accuracy.check(jobs.Job("acc-check"), bad)
+        # the log names the file as the build logs do ("wzorzec.c:4:…"), without the job folder
+        self.assertRegex(str(err.exception), r"(?m)^wzorzec\.c:4:\d+: error")
+        self.assertNotIn(str(paths.WORK_DIR), str(err.exception))
         # prototyp inny niż w programie wzorca: błąd kompilatora, nie zły wynik
         other = {"files": {"wzorzec.c": REF.replace("cl_real b)", "double b)")}, "host": HOST, "proto": PROTO}
         with self.assertRaisesRegex(RuntimeError, "Wzorzec się nie kompiluje"):

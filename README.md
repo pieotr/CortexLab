@@ -66,8 +66,8 @@ instrukcji ARM, integrację z CMSIS-DSP i optymalizator.
    - **pobrać GCC** przyciskiem: xPack GNU Arm Embedded GCC jest pobierany z GitHub dopiero po kliknięciu,
      weryfikowany sumą SHA-256 i rozpakowywany do `toolchains/`. Z wiersza poleceń: `python -m cortexlab --get-gcc`.
 
-   Nic nie jest pobierane automatycznie. Przycisk **Autotest kompilatora** sprawdza wybrany kompilator na wszystkich
-   rdzeniach (z LTO, soft-float i `-Ofast`).
+   Nic nie jest pobierane automatycznie. **Autotest kompilatora** (przycisk „Uruchom autotest” w Ustawieniach)
+   sprawdza wybrany kompilator na wszystkich rdzeniach (z LTO, soft-float i `-Ofast`).
 
 Bez helpera (sam plik HTML, np. z GitHub Pages albo `dist/cortexlab.html`) działają lekcje, opis instrukcji,
 katalog CMSIS-DSP, analiza plików ELF (z kodem C, jeśli wskażesz źródła) i gotowe wyniki przykładów. Kompilacja własnego kodu wymaga uruchomionej
@@ -81,10 +81,10 @@ aplikacji, bo strona w przeglądarce nie może wywołać kompilatora.
 - **Cykle pochodzą z modeli.** Dla M0, M0+, M3 i M4 z tabel w dokumentacji technicznej ARM (TRM) i modeli potoku
   w GCC; model M4 jest dodatkowo sprawdzony na płytce NUCLEO-G474RE: 91 z 91 przypadków kalibracji, 294 z 349
   dłuższych ciągów i 171 ze 178 pomiarów przerwań zgodnych co do cykla, wyniki 2622 testów instrukcji (z flagami FPU)
-  bit w bit, funkcje w C z gcc w granicach 1–11 cykli, funkcje CMSIS-DSP na płytce o 1,3–2,7 % wolniejsze
-  (32-bitowe instrukcje pod adresem 4n+2, których model nie liczy; zakładka Analiza podaje górną granicę), szczegóły
-  w [tests/calib/measurements](tests/calib/measurements). Pamięć flash STM32G4 z ART przy 170 MHz ma własny preset
-  dopasowany do pomiarów (funkcje CMSIS-DSP o 2,5–4,1 % wolniejsze niż model). Tam, gdzie płytka i TRM się różnią
+  bit w bit, funkcje w C z gcc w granicach 1–11 cykli, zmiennoprzecinkowe funkcje CMSIS-DSP na płytce o 1,3–4,4 %
+  wolniejsze (32-bitowe instrukcje pod adresem 4n+2, których model nie liczy; zakładka Analiza podaje górną granicę),
+  szczegóły w [tests/calib/measurements](tests/calib/measurements). Pamięć flash STM32G4 z ART przy 170 MHz ma własny
+  preset dopasowany do pomiarów (te funkcje o 1,8–4,1 % wolniejsze niż model). Tam, gdzie płytka i TRM się różnią
   (np. VSTR i VMOV między rejestrami: 1 cykl zamiast 2), model idzie za płytką. Dla M55 z Software Optimization Guide Arm. ARM nie
   publikuje czasów instrukcji dla M33 (model używa wartości M4) ani pełnych tabel dla M7 (model oparty na
   niezależnych pomiarach i modelu GCC). Przy każdym parametrze modelu w Ustawieniach widać źródło jego wartości: TRM,

@@ -51,14 +51,20 @@
   function migrate(acc) {
     const d = newSettings();
     const a = Object.assign(d, acc && typeof acc === 'object' ? acc : {});
-    a.ref = Object.assign({ func: '', code: '' }, a.ref || {});
-    a.args = a.args && typeof a.args === 'object' ? a.args : {};
-    a.outs = a.outs && typeof a.outs === 'object' ? a.outs : {};
+    const r = a.ref && typeof a.ref === 'object' ? a.ref : {};
+    // zapis z pliku projektu: tylko tekst (edytor wzorca i parser zakładają łańcuchy)
+    a.ref = Object.assign({}, r, {
+      func: typeof r.func === 'string' ? r.func : '',
+      code: typeof r.code === 'string' ? r.code : '',
+    });
+    a.args = a.args && typeof a.args === 'object' && !Array.isArray(a.args) ? a.args : {};
+    a.outs = a.outs && typeof a.outs === 'object' && !Array.isArray(a.outs) ? a.outs : {};
     a.iters = clampIters(a.iters);
     if (a.refIn !== 'exact') a.refIn = 'quant';
     if (a.units !== 'val') a.units = 'lsb';
     a.call = Math.max(0, a.call | 0);
     if (a.impls !== null && !Array.isArray(a.impls)) a.impls = null;
+    if (a.impls) a.impls = a.impls.filter((k) => typeof k === 'string');
     return a;
   }
   function clampIters(v) {

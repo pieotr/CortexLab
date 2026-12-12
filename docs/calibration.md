@@ -105,9 +105,10 @@ F2, L1) albo M33 (L5, U5, H5).
    `calib_main.c` włącza FPU (CPACR), bo pusty projekt tego nie robi. W projekcie z CubeMX/HAL wywołaj `calib_run()`
    **przed** `SystemClock_Config()` (patrz punkt 2).
 2. **0 wait-state'ów.** Model domyślnie liczy pamięć bez wait-state'ów. Po resecie większość STM32 pracuje na
-   wewnętrznym oscylatorze z zerowym opóźnieniem flash (F4 i G4: HSI 16 MHz, L4: MSI 4 MHz, F1: HSI 8 MHz), więc nie
-   konfiguruj PLL. Wyjątki (H5, H7, G4) w tabeli [wait-state'ów](#wait-statey-i-zegar-po-resecie). Przy wyższym
-   taktowaniu flash ma wait-state'y (F4 przy 168 MHz: 5) i wyniki przypadków ze skokami wzrosną mimo akceleratora ART.
+   wewnętrznym oscylatorze z zerowym opóźnieniem flash (F4: HSI 16 MHz, L4: MSI 4 MHz, F1: HSI 8 MHz), więc nie
+   konfiguruj PLL. Wyjątki (G4, H5, H7, WBA, U3: LATENCY po resecie 1, 3 albo 7) w tabeli
+   [wait-state'ów](#wait-statey-i-zegar-po-resecie); na G4 ustaw FLASH_ACR.LATENCY = 0 (16 MHz w zakresie 1).
+   Przy wyższym taktowaniu flash ma wait-state'y (F4 przy 168 MHz: 5) i wyniki przypadków ze skokami wzrosną mimo akceleratora ART.
 3. **Kod we flashu, nie w SRAM.** Na M3/M4 instrukcje z SRAM pod 0x2000_0000 idą magistralą System: każdy wykonany
    skok kosztuje co najmniej cykl więcej (biblioteka modm mierzy pętlę SUBS + BPL: 3 cykle z flasha/CCM, 4 z SRAM na
    STM32F4/L4). Dane (`calib_buf`) zostają w SRAM, tak jak w emulatorze.
@@ -277,7 +278,7 @@ w RAM); raport bierze minimum, UART pokazuje medianę.
   samo bez uśpienia. Są dwie podstawy czasu: CYCCNT (`*_cyc`: od odczytu przed startem SysTick do pierwszej
   instrukcji procedury) i SYST_CVR (`*_val`: procedura czyta VAL zamiast CYCCNT, wynik to LOAD − VAL, czyli cykle od
   przeładowania licznika do odczytu w procedurze). VAL jest potrzebny, bo CYCCNT mógłby stać, gdy rdzeń śpi.
-  DBGMCU_CR.DBG_SLEEP (RM0440 47.6.2) program ustawia na czas pomiaru na 0 (`wfi_sl_*`, `wfe_sl_val`: zegar rdzenia
+  DBGMCU_CR.DBG_SLEEP (RM0440 47.16.3) program ustawia na czas pomiaru na 0 (`wfi_sl_*`, `wfe_sl_val`: zegar rdzenia
   we śnie staje) albo 1 (`wfi_dbg_*`: zegar biegnie dla debuggera), a potem przywraca. STM32_Programmer_CLI po
   połączeniu zostawia DBGMCU_CR = 0x6, czyli DBG_SLEEP = 0. Wynik 2026-12-11 przy 16 i 170 MHz: we wszystkich
   trybach VAL daje 12, tak samo jak wątek, który nie śpi. CYCCNT liczy też we śnie (215 jak `systick`; przy 170 MHz
@@ -412,7 +413,7 @@ LPUART1) w sześciu przebiegach z parametrami modelu faz (model idealny z `swPen
 | pamięć: SRAM1 80 KB + SRAM2 16 KB od 0x2000_0000, CCM SRAM 32 KB pod 0x1000_0000 | RM0440 2.4, 2.2.2 |
 | FLASH_ACR 0x4002_2000 (reset 0x0004_0601; LATENCY 3:0, PRFTEN 8, ICEN 9, DCEN 10, ICRST 11, DCRST 12) | RM0440 3.7.1 |
 | wait-state'y: 0 WS ≤ 30 MHz (zakres 1 normalny), 4 WS ≤ 170 MHz (boost); odczyt kontrolny LATENCY | RM0440 3.3.3, tabela 9 |
-| ART: 64-bitowy odczyt przy DBANK = 1, I-cache 32 × 4 × 64 bity, D-cache 8 linii, ICRST/DCRST | RM0440 3.3.4 |
+| ART: 64-bitowy odczyt przy DBANK = 1, I-cache 32 × 4 × 64 bity, D-cache 8 linii, ICRST/DCRST | RM0440 3.3.1, 3.3.4 |
 | FLASH_OPTR 0x4002_2020, DBANK bit 22, wartość fabryczna 0xFFEF_F8AA | RM0440 3.7.8, 3.4.1 |
 | RCC 0x4002_1000: CR (HSION 8, HSIRDY 10, PLLON 24, PLLRDY 25; reset 0x0000_0500), CFGR (SW, SWS, HPRE, PPRE1/2; reset 0x5), PLLCFGR (reset 0x0000_1000) | RM0440 7.4.1, 7.4.3, 7.4.4 |
 | AHB2ENR (GPIOAEN 0, GPIOCEN 2), APB1ENR1 (PWREN 28), APB1ENR2 (LPUART1EN 0), CCIPR (LPUART1SEL 11:10) | RM0440 7.4.15, 7.4.17, 7.4.18, 7.4.26 |
@@ -548,8 +549,9 @@ zostawia wait-state'y bez zmian. Opcja `--no-ws` mierzy w stanie po resecie (np.
   wyłącza). Każdy przypadek jest wywoływany dwa razy z rzędu, więc drugie wywołanie zastaje swój kod w I-cache (4 KB
   w F74x/75x, 16 KB w F76x/77x i H74x/75x). Ścieżka ITCM (0x0020_0000) z akceleratorem ART nie jest używana. D-cache
   zostaje wyłączony: dane (`calib_buf`) i stos są w DTCM pod 0x2000_0000.
-- **Predyktor skoków (BTAC)** jest zawsze włączony i po pierwszym wywołaniu zna skoki przypadku: przypadki `b_*`,
-  `bl_*` i pętle mogą wyjść krócej niż w modelu M7 (P = 2 dla każdego skoku).
+- **Predyktor skoków (BTAC)** jest zawsze włączony i po pierwszym wywołaniu zna skoki przypadku. Model M7 też
+  przewiduje skoki (licznik 2-bitowy i BTAC; kary to założenia modelu, [timing-model.md](timing-model.md)), więc
+  przypadki `b_*`, `bl_*` i pętle sprawdzają te kary.
 - **Zegar:** F7 pracuje po resecie na HSI 16 MHz z 0 WS; H7 ma 7 (H74x) albo 3 (H7A3) wait-state'y przy HSI 64 MHz,
   więc program dzieli HSI przez 4 i ustawia 0 WS.
 - Model M7 to najmniej pewny model w CortexLab (Arm nie publikuje czasów instrukcji M7) — ta płytka da najwięcej

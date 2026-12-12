@@ -166,6 +166,7 @@ class ProjectBench(unittest.TestCase):
             job = mock.Mock()
             job.id = "t" + Path(tmp).name
             job.done = 0
+            job.cancel = False
             with (
                 mock.patch.object(projects, "scan_project", return_value=info),
                 mock.patch.object(projects, "get_toolchain", return_value={"kind": "gcc"}),

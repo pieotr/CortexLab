@@ -15,12 +15,13 @@ import math
 import os
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 
 from . import paths
 from .jobs import Job
-from .procs import run, sanitize_names
+from .procs import STOPPED, run, sanitize_names
 
 HOST_DIR = paths.RUNTIME_DIR / "host"
 _SID_RE = re.compile(r"^[a-f0-9]{8,32}$")
@@ -64,7 +65,9 @@ def put_blob(sid: str, name: str, offset: int, data: bytes) -> dict:
     folder = session_dir(sid)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / name
-    with open(path, "r+b" if path.exists() else "w+b") as f:
+    # O_CREAT without O_TRUNC: two chunks of a new file arriving at once must not erase each other
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "r+b") as f:
         f.seek(offset)
         f.write(data)
     return {"ok": True, "size": path.stat().st_size}
@@ -83,7 +86,19 @@ def _parse(out: str) -> dict:
     raise RuntimeError("program wzorca nie zwrócił wyniku:\n" + out[-3000:])
 
 
-def _compile(folder: Path, req: dict) -> tuple[Path, dict, str]:
+def _stopped(job: Job | None, failed: threading.Event | None = None):
+    """``stop`` for ``run``: the user cancelled the job, or another chunk already failed."""
+    if job is None:
+        return None
+    return lambda: job.cancel or (failed is not None and failed.is_set())
+
+
+def _check_cancel(job: Job | None) -> None:
+    if job is not None and job.cancel:
+        raise RuntimeError("Przerwano.")
+
+
+def _compile(folder: Path, req: dict, job: Job | None = None) -> tuple[Path, dict, str]:
     """Compile the reference program in ``folder``; returns (program, info, log). Raises with the compiler log."""
     cc = host_cc()
     if not cc:
@@ -96,14 +111,20 @@ def _compile(folder: Path, req: dict) -> tuple[Path, dict, str]:
         raise RuntimeError("brak programu wzorca (cl_acc_host.c)")
     files["cl_acc_host.c"] = host
     names = sanitize_names(files, limit=120)
+    # The compiler gets only names relative to src (its working folder), with the runtime headers copied there:
+    # MinGW gcc reads its command line in the ANSI code page, which may not have every letter of the user name in
+    # %TEMP%, and the log then says "wzorzec.c:13:9" like the build logs.
+    for header in sorted(HOST_DIR.glob("*.h")):
+        shutil.copyfile(header, src / header.name)
     sources = []
     for fname, code in files.items():
         path = src / names[fname]
         path.write_text(str(code), encoding="utf-8")
         if path.suffix == ".c":
-            sources.append(str(path))
+            sources.append(path.name)  # relative to the compiler's working folder src: the log says "wzorzec.c:13:9"
     exe = folder / ("wzorzec" + paths.EXE)
-    base = [cc, "-O2", "-std=gnu11", "-ffp-contract=off", "-fno-fast-math", "-I", str(HOST_DIR), "-I", str(src)]
+    out_name = os.path.join("..", exe.name)
+    base = [cc, "-O2", "-std=gnu11", "-ffp-contract=off", "-fno-fast-math", "-I", "."]
     proto = req.get("proto")
     if isinstance(proto, str) and proto.strip():
         # wzorzec.c and cl_acc_host.c are separate translation units: without the expected prototype in front of
@@ -114,17 +135,19 @@ def _compile(folder: Path, req: dict) -> tuple[Path, dict, str]:
             '#include "cl_ref.h"\n#include <stdint.h>\n' + proto.strip().rstrip(";") + ";\n",
             encoding="utf-8",
         )
-        base += ["-include", str(hdr)]
-    cmd = [*base, *sources, "-o", str(exe), "-lquadmath", "-lm"]
-    code, out, _ = run(cmd, cwd=str(src), timeout=300)
+        base += ["-include", hdr.name]
+    cmd = [*base, *sources, "-o", out_name, "-lquadmath", "-lm"]
+    code, out, _ = run(cmd, cwd=str(src), timeout=300, stop=_stopped(job))
     if code != 0 and "quadmath" in out:
         # kompilator bez libquadmath (np. clang bez GCC, macOS): cl_real = long double
-        cmd = [*base, "-DCL_REF_NO_QUADMATH", *sources, "-o", str(exe), "-lm"]
-        code, out, _ = run(cmd, cwd=str(src), timeout=300)
-    log = out.strip()
+        cmd = [*base, "-DCL_REF_NO_QUADMATH", *sources, "-o", out_name, "-lm"]
+        code, out, _ = run(cmd, cwd=str(src), timeout=300, stop=_stopped(job))
+    _check_cancel(job)
+    log = out.replace(str(src) + os.sep, "").strip()  # e.g. "In file included from <src>/x.h"
     if code != 0:
         raise RuntimeError("Wzorzec się nie kompiluje:\n" + log)
-    code, out, _ = run([str(exe), "info"], cwd=str(folder), timeout=60)
+    code, out, _ = run([str(exe), "info"], cwd=str(folder), timeout=60, stop=_stopped(job))
+    _check_cancel(job)
     if code != 0:
         raise RuntimeError("Program wzorca nie działa na tym komputerze:\n" + out[-2000:])
     info = _parse(out)
@@ -137,18 +160,21 @@ def check(job: Job, req: dict) -> dict:
     folder = paths.WORK_DIR / "jobs" / job.id
     folder.mkdir(parents=True, exist_ok=True)
     try:
-        _exe, info, log = _compile(folder, req)
+        _exe, info, log = _compile(folder, req, job)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     return {"ok": True, "info": info, "log": log}
 
 
 def _desc(folder: Path, k: int, lo: int, hi: int, groups: list, impls: list, hist: list) -> Path:
+    """Description file of one chunk. Data files are named relative to ``folder`` (the program's working folder):
+    a C program on Windows opens paths in the ANSI code page, which may not have every letter of the user name in
+    ``%TEMP%``; the names themselves are ASCII (``_BLOB_RE``)."""
     lines = [f"{lo} {hi}", str(len(groups))]
-    lines += [str(folder / g) for g in groups]
+    lines += list(groups)
     lines.append(str(len(impls)))
     for im in impls:
-        lines.append(str(folder / im["file"]))
+        lines.append(str(im["file"]))
         lines.append(f"{int(im['group'])} {int(im['row'])}")
         lines.append(" ".join(str(int(v)) for v in im["fmt"]))
     lines.append(str(len(hist)))
@@ -158,9 +184,13 @@ def _desc(folder: Path, k: int, lo: int, hi: int, groups: list, impls: list, his
     return path
 
 
-def _chunk(exe: Path, folder: Path, k: int, lo: int, hi: int, groups, impls, hist) -> dict:
+def _chunk(
+    exe: Path, folder: Path, k: int, lo: int, hi: int, groups, impls, hist, job: Job | None = None, failed=None
+) -> dict:
     desc = _desc(folder, k, lo, hi, groups, impls, hist)
-    code, out, _ = run([str(exe), "run", str(desc)], cwd=str(folder), timeout=6 * 3600)
+    code, out, _ = run([str(exe), "run", desc.name], cwd=str(folder), timeout=6 * 3600, stop=_stopped(job, failed))
+    if code == STOPPED:
+        _check_cancel(job)
     if code != 0:
         raise RuntimeError(f"Program wzorca zakończył się błędem (kod {code}):\n" + out[-3000:])
     return _parse(out)
@@ -171,9 +201,15 @@ _F = ("n", "bad", "mean", "m2", "min", "imin", "max", "imax", "sabs", "se2", "sr
 
 
 def _acc(row: list) -> dict:
+    """Accumulator from one row of the reference program. ``null`` there means a value outside the range of its
+    ``long double`` (sums of squares of huge errors): sums become +inf, the mean and the extremes NaN, so the
+    statistics show "–" instead of a made-up 0 ("bez błędu")."""
     a = dict(zip(_F, row, strict=True))
     for key in ("mean", "m2", "min", "max", "sabs", "se2", "sr2"):
-        a[key] = float(a[key]) if a[key] is not None else 0.0
+        if a[key] is None:
+            a[key] = math.inf if key in ("m2", "sabs", "se2", "sr2") else math.nan
+        else:
+            a[key] = float(a[key])
     a["jmin"] = a["jmax"] = 0
     return a
 
@@ -203,18 +239,31 @@ def merge(a: dict | None, b: dict) -> dict:
     return out
 
 
+def _finite(x):
+    """``x`` when it is a finite number, else ``None`` (JSON has no NaN or infinity: the browser would reject the
+    whole answer)."""
+    return x if isinstance(x, int) or (isinstance(x, float) and math.isfinite(x)) else None
+
+
+def _snr(sr2: float, se2: float) -> float | None:
+    if not (se2 > 0 and sr2 > 0 and math.isfinite(se2) and math.isfinite(sr2)):
+        return None
+    return 10 * (math.log10(sr2) - math.log10(se2))  # a ratio of the two could overflow or reach 0
+
+
 def finish(s: dict) -> dict:
-    """Statistics shown in the UI from a merged accumulator."""
+    """Statistics shown in the UI from a merged accumulator (values that are not finite become ``None``)."""
     n = s["n"]
     if not n:
         return {"n": 0, "bad": s["bad"]}
     worst_min = abs(s["min"]) >= abs(s["max"])
-    return {
+    with_m2 = s["m2"] / (n - 1) if n > 1 else 0.0
+    out = {
         "n": n,
         "bad": s["bad"],
         "mean": s["mean"],
-        "std": math.sqrt(s["m2"] / (n - 1)) if n > 1 else 0.0,
-        "rms": math.sqrt(s["se2"] / n),
+        "std": math.sqrt(with_m2) if with_m2 >= 0 else math.nan,
+        "rms": math.sqrt(s["se2"] / n) if s["se2"] >= 0 else math.nan,
         "mae": s["sabs"] / n,
         "min": s["min"],
         "imin": s["imin"],
@@ -225,14 +274,17 @@ def finish(s: dict) -> dict:
         "maxabs": abs(s["min"]) if worst_min else abs(s["max"]),
         "iworst": s["imin"] if worst_min else s["imax"],
         "jworst": s["jmin"] if worst_min else s["jmax"],
-        "snr": (10 * math.log10(s["sr2"] / s["se2"]) if s["sr2"] > 0 else None) if s["se2"] > 0 else None,
-        "exact": s["se2"] == 0,
+        "snr": _snr(s["sr2"], s["se2"]),
+        "exact": s["se2"] == 0 and s["sabs"] == 0,
     }
+    return {k: v if isinstance(v, bool) else _finite(v) for k, v in out.items()}
 
 
 def _merge_parts(parts: list[dict], n_impls: int, n_out: int) -> list[list[dict]]:
+    """Merge the chunks in the order of their iterations (not in the order they finished): equal extremes then
+    always name the first iteration, and the sums are the same in every run."""
     acc: list[list[dict | None]] = [[None] * n_out for _ in range(n_impls)]
-    for p in parts:
+    for p in sorted(parts, key=lambda p: p.get("from", 0)):
         for k, im in enumerate(p["impls"]):
             for j, row in enumerate(im["el"]):
                 acc[k][j] = merge(acc[k][j], _acc(row))
@@ -263,9 +315,14 @@ def _span(stats: list, o: dict) -> tuple[float, float]:
         return -1.0, 1.0
     span = hi - lo
     if span <= 0:
-        unit = float(o["lsb"]) if o.get("lsb") else max(abs(lo) * 1e-6, 1e-30)
-        return lo - unit / 2, hi + unit / 2
-    return lo - 0.1 * span, hi + 0.1 * span
+        lsb = o.get("lsb")
+        unit = float(lsb) if isinstance(lsb, (int, float)) and lsb > 0 else max(abs(lo) * 1e-6, 1e-30)
+        lo2, hi2 = lo - unit / 2, hi + unit / 2
+    else:
+        lo2, hi2 = lo - 0.1 * span, hi + 0.1 * span
+    if not (math.isfinite(lo2) and math.isfinite(hi2) and hi2 > lo2):  # errors near the largest double
+        return (lo, hi) if hi > lo else (-1.0, 1.0)
+    return lo2, hi2
 
 
 def hist_ranges(acc: list[list[dict]], outs: list[dict]) -> list[dict]:
@@ -304,6 +361,7 @@ def run_job(job: Job, req: dict) -> dict:
     folder = session_dir(req.get("sid"))
     if not folder.is_dir():
         raise RuntimeError("brak danych sesji (wyślij dane jeszcze raz)")
+    job.folder = folder.name  # a run longer than an hour writes nothing there: prune must not take it
     try:
         iters = int(req["iters"])
         n_in = int(req["nin"])
@@ -323,23 +381,24 @@ def run_job(job: Job, req: dict) -> dict:
                 raise RuntimeError("niepoprawny opis implementacji")
         outs = _outs_of(req, n_out)
         job.add_log("Kompilacja wzorca…")
-        exe, info, log = _compile(folder, req)
+        exe, info, log = _compile(folder, req, job)
         if log:
             job.add_log(log)
         job.add_log(f"Wzorzec: {info.get('type')} ({info.get('mant')} bitów mantysy), {info.get('cc')}")
         threads = max(1, min(int(req.get("threads") or 0) or (os.cpu_count() or 2), 64))
         # przebieg próbny: zakres histogramów z części iteracji
         pilot_n = min(iters, max(1000, iters // 50))
-        pilot = _chunk(exe, folder, 0, 0, pilot_n, groups, impls, [])
+        pilot = _chunk(exe, folder, 0, 0, pilot_n, groups, impls, [], job)
         hist = hist_ranges(_merge_parts([pilot], len(impls), n_out), outs)
         n_chunks = min(iters, threads * 3)
         bounds = [round(i * iters / n_chunks) for i in range(n_chunks + 1)]
         job.total = n_chunks
         job.done = 0
         parts = []
+        failed = threading.Event()
         with cf.ThreadPoolExecutor(max_workers=threads) as pool:
             futs = [
-                pool.submit(_chunk, exe, folder, i + 1, bounds[i], bounds[i + 1], groups, impls, hist)
+                pool.submit(_chunk, exe, folder, i + 1, bounds[i], bounds[i + 1], groups, impls, hist, job, failed)
                 for i in range(n_chunks)
                 if bounds[i + 1] > bounds[i]
             ]
@@ -347,9 +406,9 @@ def run_job(job: Job, req: dict) -> dict:
                 for fut in cf.as_completed(futs):
                     parts.append(fut.result())
                     job.done += 1
-                    if job.cancel:
-                        raise RuntimeError("Przerwano")
+                    _check_cancel(job)
             except BaseException:
+                failed.set()  # the chunks still running stop at once (run(stop=…)), queued ones never start
                 for f in futs:
                     f.cancel()
                 raise

@@ -232,7 +232,8 @@ float dist(const pt_t *a, const pt_t *b) { return 0; }
   assert.deepEqual(lens('fill'), { out: 'N' });
   assert.deepEqual(lens('apply_cfg'), { c: '1' });
   assert.deepEqual(lens('move'), { pts: 'N' });
-  assert.deepEqual(lens('step'), { state: '1', p: '1' });
+  // p obok rozmiaru: tablica n struktur (bufor jednej dałby zapis poza nim, gdy funkcja czyta p[0..n-1])
+  assert.deepEqual(lens('step'), { state: '1', p: 'N' });
   assert.deepEqual(lens('dist'), { a: '1', b: '1' });
 });
 

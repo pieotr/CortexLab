@@ -11,6 +11,8 @@
     A = CL.App;
   const V = {};
   const esc = U.esc;
+  // flagi w nagłówku („M7 -O3 -flto”): bez łamania wiersza za myślnikiem flagi; wejście jest już escapowane
+  const nobr = (html) => String(html).replace(/(^|[\s(>])(-[\w.=+-]*\w)/g, '$1<span class="nw">$2</span>');
   const SER = Ch.SERIES;
   const vIndex = (id) =>
     Math.max(
@@ -59,6 +61,24 @@
       label: `${v.id} · ${c.label}`,
     };
   }
+  /** Kara P za wykonany skok w notce Potoku, z osobnymi wartościami dla BL, CBZ/CBNZ, BX Rm i POP {pc} rdzeni in-order
+   *  (Armv6-M nie ma CBZ, TBB ani LDR do PC). */
+  function branchPText(c) {
+    if (c.dual) return `P=${c.branchP}, M7: kara tylko przy błędnej predykcji`;
+    if (c.m55) return `P=${c.branchP}, M55: przewidziany skok wstecz i LE bez kary`;
+    const v6 = c.id === 'm0' || c.id === 'm0p';
+    const rows = [
+      ['B (też warunkowy)', c.branchP],
+      ['BL', c.blP != null ? c.blP : c.branchP],
+      ...(v6 ? [] : [['CBZ/CBNZ', c.cbP || c.branchP]]),
+      ['BX LR', c.branchP],
+      ['BX Rm', c.bxP != null ? c.bxP : c.branchP],
+      [v6 ? 'POP {pc}' : 'LDR PC, POP {pc}, TBB', c.popPcP != null ? c.popPcP : c.branchP],
+    ];
+    const byP = new Map();
+    for (const [what, pv] of rows) byP.set(pv, (byP.get(pv) || []).concat(what));
+    return [...byP].map(([pv, ws], i) => `${i ? '' : 'P='}${pv} dla ${ws.join(', ')}`).join('; ');
+  }
   /** Cykle przestojów pomiaru: suma przyczyn (bez nich: przestoje + kary za skoki). */
   function stallOf(bench) {
     const rs = bench.reasons ? Object.values(bench.reasons).filter((v) => v > 0) : null;
@@ -77,6 +97,10 @@
   /** Benchmarki do wyboru ze wszystkich wykonanych buildów (lista nie znika po wyborze, którego nie mają). */
   function benchNames() {
     return CL.Insights ? CL.Insights.benchNames() : [];
+  }
+  /** Długie objaśnienie pod jednym zdaniem wstępu: zwinięte „Jak to czytać”, żeby dane były od razu widoczne. */
+  function howTo(html, label) {
+    return `<details class="howto"><summary>${esc(label || 'Jak to czytać')}</summary><div class="howto-b">${html}</div></details>`;
   }
   /** Wspólny pusty stan zakładek z wynikami: tytuł, co się tu pojawi, główna akcja. */
   function emptyState(title, what) {
@@ -107,9 +131,17 @@
         ? `<span class="tag">przykład CortexLab</span>`
         : `<span class="tag">przykład: ${esc(ex.title)}</span>`
       : `<span class="tag">własny kod</span>`;
-    return `<p class="prov">${tags}${ex && !pristine ? ' <span class="tag warn" data-tip="Kod, testy albo „Co mierzymy” różnią się od przykładu. Projekt zapisuje się automatycznie.">zmieniony</span>' : ''}</p>`;
+    return `<span class="prov">${tags}${ex && !pristine ? ' <span class="tag warn" tabindex="0" data-tip="Kod, testy albo „Co mierzymy” różnią się od przykładu. Projekt zapisuje się automatycznie.">zmieniony</span>' : ''}</span>`;
   }
 
+  /** Początek opisu przykładu do nagłówka Kod: pierwsze zdania do ok. 200 znaków (reszta w „Więcej o przykładzie”). */
+  function blurbHead(t) {
+    t = String(t || '');
+    if (t.length <= 220) return t;
+    const ends = [...t.matchAll(/[.!?](?=\s+[A-ZĄĆĘŁŃÓŚŹŻ])/g)].map((m) => m.index + 1);
+    const cut = ends.filter((i) => i <= 200).pop() || ends[0];
+    return cut && cut < t.length ? t.slice(0, cut) : t;
+  }
   V.kod = (el) => {
     const vv = S.variants[S.av] || S.variants[0];
     const ex = EX.byId(S.exId);
@@ -119,16 +151,17 @@
   <section class="band ws">
     ${CL.Projects ? CL.Projects.barHtml() : ''}
     <div class="ws-head">
-      <div><h1>${esc(prjName)}</h1>${provenance(ex, pristine, prjName)}
-      <p class="lede">${ex && pristine ? esc(ex.blurb) : 'Wklej funkcję albo kilka, zaimportuj pliki .c/.h (przycisk „importuj” albo przeciągnij je na edytor), dodaj warianty i uruchom porównanie konfiguracji kompilatora.'}</p></div>
-      <label class="fld expick" data-tip="Niezmieniony przykład zastępuje się od razu. Zmieniony kod albo projekt z Twoją nazwą: zapytam, czy otworzyć przykład jako nowy projekt.">Otwórz przykład <select id="exSel">${EX.list.map((e) => `<option value="${e.id}"${e.id === S.exId ? ' selected' : ''}>${esc(e.title)}</option>`).join('')}<option value="__empty">Pusty — wklej własny kod</option></select></label>
+      <h1 class="vh">Kod projektu ${esc(prjName)}</h1>${provenance(ex, pristine, prjName)}
+      <p class="lede">${ex && pristine ? esc(blurbHead(ex.blurb)) : 'Wklej funkcję albo kilka, zaimportuj pliki .c/.h (przycisk „importuj” albo przeciągnij je na edytor), dodaj warianty i uruchom porównanie konfiguracji kompilatora.'}</p>
+      ${ex && pristine && blurbHead(ex.blurb) !== ex.blurb ? howTo(`<p>${esc(ex.blurb.slice(blurbHead(ex.blurb).length).trim())}</p>`, 'Więcej o przykładzie') : ''}
     </div>
+    <label class="fld inl expick" data-tip="Niezmieniony przykład zastępuje się od razu. Zmieniony kod albo projekt z Twoją nazwą: zapytam, czy otworzyć przykład jako nowy projekt."><span class="vh">Przykład</span><select id="exSel"><option value="" selected>Otwórz przykład…</option>${EX.list.map((e) => `<option value="${e.id}">${esc(e.title)}${e.id === S.exId ? ' (otwarty)' : ''}</option>`).join('')}<option value="__empty">Pusty projekt: wklej własny kod</option></select></label>
     <div class="ws-grid">
       <div class="pane edpane">
-        <div class="vtabs" role="tablist" aria-label="Warianty kodu">${S.variants.map((v, i) => `<button class="vt${i === S.av ? ' on' : ''}" role="tab" aria-selected="${i === S.av}" data-v="${i}" style="--c:${SER[i % 8]}"><i></i><b>${esc(v.id)}</b> <span class="vn" data-ren="${i}" title="Dwuklik: zmień nazwę">${esc(v.name)}</span>${v.core ? `<span class="tag core">${esc(CL.Timing.CORES[v.core].short)}</span>` : ''}${S.variants.length > 1 ? `<span class="x" data-del="${i}" title="Usuń wariant" aria-label="Usuń wariant">×</span>` : ''}</button>`).join('')}
+        <div class="vtabs" role="group" aria-label="Warianty kodu">${S.variants.map((v, i) => `<span class="tabw${i === S.av ? ' on' : ''}"><button class="vt${i === S.av ? ' on' : ''}" aria-pressed="${i === S.av}" data-v="${i}" style="--c:${SER[i % 8]}"><i></i><b>${esc(v.id)}</b> <span class="vn" data-ren="${i}" title="Dwuklik: zmień nazwę">${esc(v.name)}</span>${v.core ? `<span class="tag core">${esc(CL.Timing.CORES[v.core].short)}</span>` : ''}</button>${i === S.av ? `<button class="tx ren" data-renb="${i}" aria-label="Zmień nazwę wariantu ${esc(v.id)}" data-tip="Zmień nazwę wariantu">✎</button>` : ''}${S.variants.length > 1 ? `<button class="tx" data-del="${i}" aria-label="Usuń wariant ${esc(v.id)}" data-tip="Usuń wariant ${esc(v.id)}">×</button>` : ''}</span>`).join('')}
           <button class="vt add" id="addVar" title="Nowy wariant (kopia aktywnego)">+ wariant</button>
-          <label class="vcore" data-tip="Domyślnie wariant kompiluje się dla rdzeni z zaznaczonych konfiguracji. Możesz go przypiąć do jednego rdzenia, np. A na M4F, a B na M0 z tymi samymi flagami.">Rdzeń wariantu ${esc(vv.id)} <select id="vCore"><option value="">wg konfiguracji</option>${CL.Timing.CORE_ORDER.map((id) => `<option value="${id}"${vv.core === id ? ' selected' : ''}>${esc(CL.Timing.CORES[id].name)}</option>`).join('')}</select></label></div>
-        <div class="ftabs">${vv.files.map((f, i) => `<button class="ft${S.fileMode === 'code' && i === S.af ? ' on' : ''}" data-f="${i}">${esc(f.name)}${vv.files.length > 1 ? `<span class="x" data-fdel="${i}" aria-label="Usuń plik">×</span>` : ''}</button>`).join('')}
+          <label class="vcore" data-tip="Domyślnie wariant kompiluje się dla rdzeni z zaznaczonych konfiguracji. Możesz go przypiąć do jednego rdzenia, np. A na M4F, a B na M0 z tymi samymi flagami.">Rdzeń ${esc(vv.id)} <select id="vCore" aria-label="Rdzeń wariantu ${esc(vv.id)}"><option value="">wg konfiguracji</option>${CL.Timing.CORE_ORDER.map((id) => `<option value="${id}"${vv.core === id ? ' selected' : ''} title="${esc(CL.Timing.CORES[id].name)}">${esc(CL.Timing.CORES[id].short)}</option>`).join('')}</select></label></div>
+        <div class="ftabs">${vv.files.map((f, i) => `<span class="tabw${S.fileMode === 'code' && i === S.af ? ' on' : ''}"><button class="ft${S.fileMode === 'code' && i === S.af ? ' on' : ''}" data-f="${i}" aria-pressed="${S.fileMode === 'code' && i === S.af}">${esc(f.name)}</button>${vv.files.length > 1 ? `<button class="tx" data-fdel="${i}" aria-label="Usuń plik ${esc(f.name)}" data-tip="Usuń plik ${esc(esc(f.name))}">×</button>` : ''}</span>`).join('')}
           <button class="ft add" id="addFile">+ plik</button><button class="ft add" id="impFile" data-tip="Pliki .c/.h z dysku. Możesz je też przeciągnąć na edytor.">importuj</button><button class="ft add" id="impDirB" data-tip="Wszystkie pliki .c/.h z folderu (bez Debug/, Release/, build/)">folder</button><span class="sp"></span>
           <input type="file" id="impIn" multiple accept=".c,.h,.cpp,.cc,.hpp,.hh,.inc,.json" hidden><input type="file" id="impDir" webkitdirectory multiple hidden>
           <button class="ft${S.fileMode === 'tests' ? ' on' : ''}" data-mode="tests">testy.c</button>
@@ -151,9 +184,11 @@
           <h3 class="mt">Konfiguracje kompilacji</h3>
           <p class="addcfg-h">Gotowy zestaw zastępuje listę poniżej. Kliknięcie konfiguracji włącza ją albo wyłącza, × usuwa.</p>
           <div class="chips presets">${Object.entries(EX.CONFIG_PRESETS)
-            .map(([k, p]) => `<button class="chip ghost" data-preset="${k}">${esc(p.name)}</button>`)
+            .map(
+              ([k, p]) => `<button class="chip ghost" data-preset="${k}">${esc(EX.presetLabel(k, S.cores))}</button>`,
+            )
             .join('')}</div>
-          <div class="chips cfgs">${S.configs.map((c, i) => `<button class="chip${c.on ? ' on' : ''}" data-cfg="${i}" aria-pressed="${c.on}">${esc(c.label)}<span class="x" data-cdel="${i}" aria-label="Usuń">×</span></button>`).join('')}</div>
+          <div class="chips cfgs">${S.configs.map((c, i) => `<span class="chipw${c.on ? ' on' : ''}"><button class="chip${c.on ? ' on' : ''}" data-cfg="${i}" aria-pressed="${c.on}">${esc(c.label)}</button><button class="cx" data-cdel="${i}" aria-label="Usuń konfigurację ${esc(c.label)}" data-tip="Usuń konfigurację">×</button></span>`).join('')}</div>
           <p class="addcfg-h">Własna konfiguracja: optymalizacja, LTO, rdzeń, FPU i dodatkowe flagi</p>
           <div class="addcfg"><select id="cOpt" aria-label="Poziom optymalizacji">${['O0', 'O1', 'O2', 'O3', 'Os', 'Oz', 'Og', 'Ofast'].map((o) => `<option${o === 'O2' ? ' selected' : ''}>${o}</option>`).join('')}</select>
             <label class="ck"><input type="checkbox" id="cLto"> -flto</label>
@@ -189,13 +224,24 @@
     renderEdFoot(vv);
     A.renderRunbar();
     // events
+    // wybór przykładu w pasku projektu (za przyciskami projektu), nie w nagłówku
+    const pb = U.$('.projbar', el),
+      xp = U.$('.expick', el);
+    if (pb && xp) {
+      const sep = U.$('.sep', pb);
+      pb.insertBefore(xp, sep);
+      const s2 = document.createElement('span');
+      s2.className = 'sep';
+      pb.insertBefore(s2, xp);
+    }
     U.$('#exSel', el).onchange = async (e) => {
       const id = e.target.value;
+      if (!id) return;
       const title = id === '__empty' ? 'Pusty projekt' : EX.byId(id).title;
       const load = () => (id === '__empty' ? A.loadEmpty() : A.loadExample(id, true));
       // zmieniony kod nie znika: przykład otwiera się wtedy domyślnie w nowym projekcie
       if (!(await CL.Projects.replaceCode(title, load))) {
-        e.target.value = S.exId;
+        e.target.value = '';
         return;
       }
       A.render();
@@ -235,18 +281,17 @@
           A.render();
         }),
     );
-    U.$$('[data-ren]', el).forEach(
-      (s) =>
-        (s.ondblclick = async () => {
-          const i = +s.dataset.ren;
-          const n = await U.dialog('Nazwa wariantu', { input: S.variants[i].name });
-          if (n) {
-            S.variants[i].name = n;
-            save();
-            A.render();
-          }
-        }),
-    );
+    const renVar = async (i) => {
+      const n = await U.dialog('Nazwa wariantu', { input: S.variants[i].name });
+      if (n) {
+        S.variants[i].name = n;
+        save();
+        A.render();
+      }
+    };
+    // nazwa: przycisk ✎ przy aktywnym wariancie (też z klawiatury) albo dwuklik na nazwie
+    U.$$('[data-ren]', el).forEach((s) => (s.ondblclick = () => renVar(+s.dataset.ren)));
+    U.$$('[data-renb]', el).forEach((b) => (b.onclick = () => renVar(+b.dataset.renb)));
     U.$$('[data-del]', el).forEach(
       (s) =>
         (s.onclick = async (e) => {
@@ -786,7 +831,7 @@
   function tolCtl(ai, o, st) {
     const arg = ai === 'ret' ? null : S.bench.calls[0].args[ai];
     if (o.bytes && arg && arg._enum && !arg._rec)
-      return '<span class="muted cfg-tol" data-tip="Wartości enuma porównujemy dokładnie, element po elemencie. Każdy kompilator wysyła je w swoim rozmiarze: GCC dla arm-none-eabi skraca enum do 1 albo 2 bajtów, clang używa 4.">dokładnie</span>';
+      return '<span class="muted cfg-tol" data-tip="Wartości enuma porównujemy dokładnie, element po elemencie. Każdy kompilator wysyła je w swoim rozmiarze: GCC dla arm-none-eabi daje enumowi 1, 2 albo 4 bajty (najmniejszy rozmiar, który mieści wszystkie stałe), clang zawsze 4.">dokładnie</span>';
     if (o.bytes)
       return '<span class="muted cfg-tol" data-tip="Struktury i typy, których rozmiar zna tylko kompilator, porównujemy bajt po bajcie, bez wypełnienia między polami i bez wskaźników.">bajt po bajcie</span>';
     const kinds = H.TOL_KINDS.filter(([k]) => k !== 'ulp' || isF(o.type));
@@ -897,7 +942,7 @@
           ? `<div class="row">
         <label class="fld xs${fcls(st, null, 'N')}" data-tip="${esc(TIP.N)}">Rozmiar danych N <input id="nIn" type="number" min="1" max="65536" class="sm" value="${B.N}"></label>
         <label class="fld xs" data-tip="${esc(TIP.sets)}">Zestawy danych <input id="setsIn" type="number" min="1" max="${H.MAX_SETS}" class="xs" value="${sets}"></label>
-        <span class="muted cfg-sets">${sets === 1 ? 'tylko Twoje dane' : `1: Twoje dane · 2: losowe${sets > 2 ? ' · 3: skrajne' : ''}${sets > 3 ? ' · dalej losowe' : ''}`}</span>
+        <span class="muted cfg-sets">${sets === 1 ? 'Tylko Twoje dane.' : `Zestaw 1 to Twoje dane, 2 losowe${sets > 2 ? ', 3 skrajne' : ''}${sets > 3 ? ', kolejne znów losowe' : ''}.`}</span>
       </div>
       ${msgsHtml(issuesOf(st, null, 'N'), null)}
       <h4 class="cfg-sec">Wejścia <small>dane, które dostaje funkcja</small></h4>
@@ -1236,7 +1281,7 @@
         return `<div class="br" data-pick="${esc(k)}"><div class="bl">${esc(m.label)}</div><div class="bt"><i style="width:${((100 * val(m)) / max).toFixed(1)}%;background:${SER[vIndex(m.v.id) % 8]}"></i></div><div class="bv">${mixed ? U.fmtUs(m.cyc, m.mhz) : U.fmtCyc(m.cyc)}</div></div>`;
       })
       .join('')}</div>
-    <p class="mini-go"><button class="lnk" data-go="porownanie">Pełne porównanie: czas, rozmiar, przestoje →</button><br>Najszybszy build: <button class="lnk" data-opipe="${esc(best[0])}" data-tip="Diagram potoku i koszt każdej instrukcji mierzonej funkcji">Potok →</button> · <button class="lnk" data-oelf="${esc(best[0])}" data-tip="Kod C z kosztem linii, rozmiar funkcji i sugestie z kodu maszynowego">ELF →</button></p></div>`;
+    <p class="mini-go"><button class="lnk" data-go="porownanie">Pełne porównanie: czas, rozmiar, przestoje</button><br>Najszybszy build: <button class="lnk" data-opipe="${esc(best[0])}" data-tip="Diagram potoku i koszt każdej instrukcji mierzonej funkcji">Potok</button> · <button class="lnk" data-oelf="${esc(best[0])}" data-tip="Kod C z kosztem linii, rozmiar funkcji i sugestie z kodu maszynowego">ELF</button></p></div>`;
   }
   /** Potok dla wybranego buildu (z Kod, Porównania i Testów). */
   function openPipe(key) {
@@ -1251,7 +1296,9 @@
     if (!c) return '';
     const h = CL.Outputs.headline(c, keysOk().length);
     const ico = h.level === 2 ? '✗' : h.level === 1 ? '!' : '✓';
-    return `<p class="outline l${h.level}"><b aria-hidden="true">${ico}</b> Wyjścia: ${esc(h.text.charAt(0).toLowerCase() + h.text.slice(1))}. <button class="lnk" data-go="wyjscia">Wyjścia →</button></p>`;
+    // nagłówek zwykle zaczyna się od „Wyjścia …”: bez przedrostka, żeby nie było „Wyjścia: wyjścia zgodne”
+    const txt = /^wyjści/i.test(h.text) ? h.text : 'Wyjścia: ' + h.text.charAt(0).toLowerCase() + h.text.slice(1);
+    return `<p class="outline l${h.level}"><b aria-hidden="true">${ico}</b> ${esc(txt)}. <button class="lnk" data-go="wyjscia">Szczegóły w zakładce Wyjścia</button></p>`;
   }
 
   // tryby potoku: bez potoku / zimny / rozgrzany / ideał
@@ -1352,6 +1399,13 @@
   }
 
   // =================================================================== PORÓWNANIE
+  /** Kompilator w opisie wyników: krótko (GCC 14.3.1), pełna linia --version w podpowiedzi. */
+  function tcText(tc) {
+    if (!tc) return '';
+    if (!tc.version) return `, kompilator: ${esc(tc.banner || '?')}`;
+    const name = (tc.kind === 'clang' ? 'clang ' : 'GCC ') + tc.version;
+    return `, kompilator <span class="tcv" tabindex="0" data-tip="${esc(esc(tc.banner || name))}">${esc(name)}</span>`;
+  }
   V.porownanie = (el) => {
     if (!S.results)
       return noResults(
@@ -1369,7 +1423,7 @@
         w.kind === 'nowin' || w.kind === 'empty'
           ? I.findings().find((f) => f.id === (w.kind === 'nowin' ? 'nobench' : 'empty'))
           : null;
-      el.innerHTML = `<section class="band"><div class="head2"><div><h1>${esc(w.title)}</h1>${fx ? `<p class="lede">${fx.text}</p>` : ''}</div><div class="row">${benchPicker()}</div></div>${failPanel(w.panel)}</section>`;
+      el.innerHTML = `<section class="band"><div class="head2"><div><h1>${nobr(esc(w.title))}</h1>${fx ? `<p class="lede">${fx.text}</p>` : ''}</div><div class="row">${benchPicker()}</div></div>${failPanel(w.panel)}</section>`;
       bindBench(el);
       return;
     }
@@ -1415,7 +1469,7 @@
             : { b: fx(1 / sg) + '×', w: 'szybciej' };
     el.innerHTML = `
   <section class="band">
-    <div class="head2"><div><h1>${esc(finding)}</h1><p class="lede">${U.pl(ms.length, 'build', 'buildy', 'buildów')}, benchmark „${esc(best.bench.name)}”, modele: ${esc([...new Set(ms.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag" title="Przykłady skompilowane wcześniej clangiem z uproszczoną biblioteką C i soft-float CortexLab (bez newlib i libgcc). Czasy programowych funkcji float/double różnią się od buildów GCC.">dane demo (clang)</span>' : ''} · toolchain: ${esc(S.results.toolchain ? S.results.toolchain.banner : '?')}</p><p class="jump"><button class="lnk" id="toAllT" data-tip="Tabela pod wykresami: każdy build z przejściem do Potoku, ELF, różnic względem bazowego i logu kompilacji.">Wszystkie buildy: tabela z przejściem do Potoku i ELF ↓</button></p></div>
+    <div class="head2"><div><h1>${nobr(esc(finding))}</h1><p class="lede">${U.pl(ms.length, 'build', 'buildy', 'buildów')}, benchmark „${esc(best.bench.name)}”, modele: ${esc([...new Set(ms.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag" title="Przykłady skompilowane wcześniej clangiem z uproszczoną biblioteką C i soft-float CortexLab (bez newlib i libgcc). Czasy programowych funkcji float/double różnią się od buildów GCC.">dane demo (clang)</span>' : ''}${tcText(S.results.toolchain)}</p><p class="jump"><button class="lnk" id="toAllT" data-tip="Tabela pod wykresami: każdy build z przejściem do Potoku, ELF, różnic względem bazowego i logu kompilacji.">Wszystkie buildy: tabela z przejściem do Potoku i ELF ↓</button></p></div>
       <div class="row">${benchPicker()}<label class="fld">Bazowy build <select id="baseSel">${ks.map((k) => `<option value="${esc(k)}"${k === S.base ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div></div>
     ${failPanel()}
     <div class="kpis">
@@ -1424,7 +1478,7 @@
       <div class="kpi"><span>-flto względem bez LTO</span><b>${lto.b}</b><small>${pr.lto ? `<span class="kw">${lto.w}</span>, średnio (geom.) z ${U.pl(pr.lto.n, 'pary', 'par', 'par')} o tym samym rdzeniu i flagach` : 'brak par do porównania'}</small></div>
       <div class="kpi"><span>soft-float względem FPU</span><b>${soft.b}</b><small>${sg == null ? 'dodaj konfigurację soft-float' : Math.abs(sg - 1) < 0.01 ? 'mierzony kod nie liczy na liczbach zmiennoprzecinkowych' : `<span class="kw">${soft.w}</span>, ${S.results.toolchain && S.results.toolchain.kind === 'clang' ? 'clang: uproszczony soft-float CortexLab, nie libgcc' : 'ten sam kod bez sprzętowego FPU'}`}</small></div>
       ${CL.Outputs ? CL.Outputs.kpiHtml() : ''}
-      <div class="kpi${tp < tt ? ' bad' : ''}"><span>Testy</span><b>${tt ? tp + '/' + tt : '–'}</b><small>${!tt ? 'brak testów (wyjścia i tak są porównywane)' : tp < tt ? '<button class="lnk" data-go="testy">są błędy w niektórych buildach →</button>' : ms.length < nAll ? `przechodzą w ${ms.length} z ${U.pl(nAll, 'buildu', 'buildów', 'buildów')}, reszta bez wyniku` : 'wszystkie przechodzą'}</small></div>
+      <div class="kpi${tp < tt ? ' bad' : ''}"><span>Testy</span><b>${tt ? tp + '/' + tt : '–'}</b><small>${!tt ? 'brak testów (wyjścia i tak są porównywane)' : tp < tt ? '<button class="lnk" data-go="testy">są błędy w niektórych buildach</button>' : ms.length < nAll ? `przechodzą w ${ms.length} z ${U.pl(nAll, 'buildu', 'buildów', 'buildów')}, reszta bez wyniku` : 'wszystkie przechodzą'}</small></div>
     </div>
     ${CL.Outputs ? CL.Outputs.alertHtml() : ''}
     ${ltoNote(ms)}
@@ -1462,10 +1516,10 @@
         ])}</div>
       <div class="panel"><h2>Na co idą cykle</h2><p class="sub">Wykonanie kontra przestoje potoku według przyczyny (model czasowy rdzenia danego buildu).</p><div id="stalls"></div>
         ${Ch.legend(
-          [{ color: 'var(--dusk)', label: 'wykonanie' }].concat(
-            Object.entries(P.REASON_COL)
-              .filter(([k]) => ['load', 'agu', 'fpu', 'fpu-busy', 'div', 'branch', 'fetch'].includes(k))
-              .map(([k, c]) => ({ color: c, label: P.REASON_PL[k] })),
+          [{ color: P.EXEC_COL, label: 'wykonanie' }].concat(
+            P.STALL_GROUPS.filter((g) => ms.some((m) => P.stallGroups(m.bench.reasons).some((x) => x.id === g.id))).map(
+              (g) => ({ color: g.color, label: g.label }),
+            ),
           ),
         )}</div>
     </div>
@@ -1556,12 +1610,17 @@
       U.$('#stalls', el),
       ms.map((m) => {
         // jak w Analizie: wykonanie = cykle − suma przyczyn (przerwania są jedną z przyczyn, nie liczą się dwa razy)
+        // rodzeństwo (np. skok i błędna predykcja) jako jeden odcinek, w stałej kolejności; szczegóły w podpowiedzi
         const bn = I.bottlenecks(m.bench, m.core);
-        const segs = [{ v: bn.exec, color: 'var(--dusk)', tip: 'wykonanie ' + cykli(bn.exec) }].concat(
-          bn.list.map((r) => ({
-            v: r.cyc,
-            color: P.REASON_COL[r.key] || 'var(--s7)',
-            tip: esc(r.label) + ': ' + cykli(r.cyc),
+        const segs = [{ v: bn.exec, color: P.EXEC_COL, tip: 'wykonanie ' + cykli(bn.exec) }].concat(
+          P.stallGroups(m.bench.reasons).map((g) => ({
+            v: g.cyc,
+            color: g.color,
+            tip:
+              `<b>${esc(g.label)}</b>: ${cykli(g.cyc)}` +
+              (g.parts.length > 1
+                ? '<br>' + g.parts.map(([k, v]) => `${esc(P.REASON_PL[k] || k)}: ${cykli(v)}`).join('<br>')
+                : ''),
           })),
         );
         return { key: m.key, label: m.v.id + ' ' + m.c.label, sel: m.key === S.sel, segs, val: U.pct(bn.stall, m.cyc) };
@@ -1654,7 +1713,7 @@
       if (!groups.has(id)) groups.set(id, { m, ov, ms: [] });
       groups.get(id).ms.push(m);
     }
-    return `<div class="panel overp" role="status"><h3>Przeciążenie przerwaniami: ${list.length} z ${S.results.order.length} buildów</h3><p class="muted">Procedura obsługi trwa dłużej niż odstęp między przerwaniami: każdy powrót zastaje kolejne zgłoszenie (tail-chaining), część zgłoszeń przepada, a program główny nie dostaje ani jednego cyklu, więc nie ma pomiaru benchmarku. Zmniejsz częstotliwość przerwań albo skróć procedurę obsługi.</p>${[
+    return `<div class="panel overp" role="status"><h3>Przeciążenie przerwaniami: ${U.ofBuilds(list.length, S.results.order.length)}</h3><p class="muted">Procedura obsługi trwa dłużej niż odstęp między przerwaniami: każdy powrót zastaje kolejne zgłoszenie (tail-chaining), część zgłoszeń przepada, a program główny nie dostaje ani jednego cyklu, więc nie ma pomiaru benchmarku. Zmniejsz częstotliwość przerwań albo skróć procedurę obsługi.</p>${[
       ...groups.values(),
     ]
       .map(
@@ -1687,13 +1746,13 @@
           : g.labels.join(', ');
     // kompilacja (!ok) i emulacja (ok, ale błąd w czasie działania, np. HardFault) to różne problemy
     const nc = fails.filter((m) => !m.b.ok).length;
-    const of = `${fails.length} z ${S.results.order.length}`;
+    const of = U.ofBuilds(fails.length, S.results.order.length);
     const head =
       title ||
       (nc === fails.length
-        ? `Błąd kompilacji: ${of} buildów`
+        ? `Błąd kompilacji: ${of}`
         : !nc
-          ? `Błąd w emulatorze: ${of} buildów`
+          ? `Błąd w emulatorze: ${of}`
           : `Nieudane buildy: ${of} (kompilacja: ${nc}, emulacja: ${fails.length - nc})`);
     return `<div class="panel failp" role="alert"><h3>${esc(head)}</h3>${shown
       .map(
@@ -2034,8 +2093,9 @@
       }
       if (!srcTried.has(abs)) {
         srcTried.add(abs);
-        R.api('/api/fs/read', { path: abs })
+        R.api('/api/fs/read', { path: abs, probe: true })
           .then((r) => {
+            if (r.text == null) return; // pliku nie ma na tym komputerze
             S.elfSrc.set(abs, r.text);
             clearTimeout(potokSrcT);
             potokSrcT = setTimeout(() => S.tab === 'potok' && potokRedraw && potokRedraw(), 60);
@@ -2114,7 +2174,7 @@
     };
 
     el.innerHTML = `<section class="band potok">
-    <div class="head2"><div><h1>Potok: ${esc(m.label)}</h1><p class="lede">${m.core.dual ? 'Model Cortex-M7: 6 etapów, dual-issue (instrukcje w parze oznaczone ∥), predykcja skoków.' : m.core.m55 ? 'Model Cortex-M55: 4 etapy (FPU i Helium: 5), pary instrukcji 16-bitowych (∥), Helium w taktach po 64 bity (wektor 128-bit = 2 takty), nakładanie się instrukcji wektorowych z różnych potoków, pętle LE/LETP bez kary po pierwszej iteracji.' : 'Model in-order ' + esc(m.core.name) + ' (' + m.core.stages + ' etapy).'} Najedź na komórkę, żeby zobaczyć, czemu instrukcja czekała.</p></div>
+    <div class="head2"><div><h1>Potok: ${nobr(esc(m.label))}</h1><p class="lede">${m.core.dual ? 'Model Cortex-M7: 6 etapów, dual-issue (instrukcje w parze oznaczone ∥), predykcja skoków.' : m.core.m55 ? 'Model Cortex-M55: 4 etapy (FPU i Helium: 5), pary instrukcji 16-bitowych (∥), Helium w taktach po 64 bity (wektor 128-bit = 2 takty), nakładanie się instrukcji wektorowych z różnych potoków, pętle LE/LETP bez kary po pierwszej iteracji.' : 'Model in-order ' + esc(m.core.name) + ' (' + m.core.stages + ' etapy).'} Najedź na komórkę, żeby zobaczyć, czemu instrukcja czekała.</p></div>
     <div class="row"><label class="fld">Build <select id="pkSel">${ks.map((k) => `<option value="${esc(k)}"${k === ps.key ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label>
     ${benches.length > 1 ? `<label class="fld">Benchmark <select id="pbSel">${benches.map((x, i) => `<option value="${i}"${i === ps.bench ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>` : ''}</div></div>
     <div class="panel ptarget"><h2>Co analizuję</h2>
@@ -2128,7 +2188,7 @@
       <div class="row ptool"><button class="btn" id="pPrev" aria-label="Wcześniejsze wiersze">‹ wcześniej</button><button class="btn" id="pNext" aria-label="Późniejsze wiersze">później ›</button><span class="sep"></span><button class="btn" id="pLoopP">◂ pętla</button><button class="btn" id="pLoopN">pętla ▸</button><button class="btn" id="pCallN" data-tip="Następne wykonane wywołanie funkcji (BL/BLX) w śladzie">wywołanie ▸</button><button class="btn" id="pHot" data-tip="Instrukcja z największą sumą cykli przestojów i opróżnień w śladzie">najdroższe miejsce</button></div>
       <div class="pinfo" id="pInfo"></div>
       <div class="scroll pdiag" id="pdiag"></div>${P.reasonLegend()}
-      <p class="note">F: pobranie, D: dekodowanie, E: wykonanie (×n: n cykli). Kreskowanie to przestój, kolor oznacza przyczynę. Ciemne pole za skokiem to ponowne napełnianie potoku (rdzeń ${esc(m.core.short)}: P=${m.core.branchP}${!m.core.dual && !m.core.m55 && m.core.popPcP && m.core.popPcP !== m.core.branchP ? ` dla B, BL, BX LR; ${m.core.bxP} dla BX Rm; ${m.core.popPcP} dla LDR PC, POP {pc}, TBB` : ''}${m.core.dual ? ', M7: kara tylko przy błędnej predykcji' : m.core.m55 ? ', M55: przewidziany skok wstecz i LE bez kary' : ''}). F i D są rysowane w uproszczeniu. Oś czasu: cykle od początku śladu; po zwiniętym fragmencie zaczyna się od nowa. Kolumna „kod C”: linia z informacji DWARF, pokazana przy zmianie linii. Kliknij wiersz, żeby zobaczyć instrukcję w tabeli kosztu.</p></div>
+      <p class="note">F: pobranie, D: dekodowanie, E: wykonanie (×n: n cykli). Kreskowanie to przestój, kolor oznacza przyczynę. Ciemne pole za skokiem to ponowne napełnianie potoku (rdzeń ${esc(m.core.short)}: ${branchPText(m.core)}). F i D są rysowane w uproszczeniu. Oś czasu: cykle od początku śladu; po zwiniętym fragmencie zaczyna się od nowa. Kolumna „kod C”: linia z informacji DWARF, pokazana przy zmianie linii. Kliknij wiersz, żeby zobaczyć instrukcję w tabeli kosztu.</p></div>
     <div class="grid2">
       <div class="panel" id="pHeatP"><div class="row between"><h2>Deasemblacja i koszt</h2><div class="row"><label class="fld">Funkcja <select id="pfSel"></select></label>
         <label class="fld">Koszt z <select id="pcSel"><option value="bench"${ps.cost === 'bench' ? ' selected' : ''}>pomiaru (wszystkie wykonania)</option><option value="trace"${ps.cost === 'trace' ? ' selected' : ''}>tego śladu</option><option value="all"${ps.cost === 'all' ? ' selected' : ''}>całego programu</option></select></label></div></div>
@@ -2593,13 +2653,13 @@
     const outRows = outSum && !outSum.empty ? outSum.rows : [];
     const chk = outSum ? outSum.checks : { rows: [], cells: new Map() };
     const header = failing.length
-      ? `${failing.length} z ${okKeys.length} buildów nie przechodzi wszystkich testów`
+      ? `${U.ofBuilds(failing.length, okKeys.length)} ${U.plw(failing.length, 'nie przechodzi', 'nie przechodzą', 'nie przechodzi')} wszystkich testów`
       : outHead && outHead.level
         ? outHead.text
         : names.length
-          ? `Wszystkie testy przechodzą we wszystkich ${okKeys.length} buildach${outRows.length ? ', wyniki zgodne' : ''}`
+          ? `Wszystkie testy przechodzą ${U.inAllBuilds(okKeys.length)}${outRows.length ? ', wyniki zgodne' : ''}`
           : outRows.length
-            ? `Wyniki zgodne we wszystkich ${okKeys.length} buildach, bez pisania testów`
+            ? `Wyniki zgodne ${U.inAllBuilds(okKeys.length)}, bez pisania testów`
             : 'Brak testów i obserwowanych wyjść';
     const groups = S.results.variants.map((v) => ({ v, ks: keys.filter((k) => k.startsWith(v.id + '|')) }));
     const ncol = groups.reduce((n, g) => n + g.ks.length, 0);
@@ -2631,7 +2691,9 @@
       `<tr class="sec"><th class="tn" colspan="${ncol + 1}">${t}${sub ? ` <small>${sub}</small>` : ''}</th></tr>`;
     const chkRows = chk.rows.map((r, i) => ({ r, i })).sort((a, b) => a.r.order - b.r.order);
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>${esc(header)}</h1><p class="lede">Każdy build uruchamiany jest w emulatorze. Wyniki mierzonej funkcji w każdym zestawie danych są porównywane z buildem referencyjnym zawsze, bez pisania testów: liczby całkowite dokładnie, float z tolerancją ustawioną w „Co mierzymy” (pod nazwą wyjścia). Testy <code>TEST(…)</code> z pliku testy.c są dodatkiem. = identyczne bity · ≈ różnica w tolerancji · ≉ float poza tolerancją · ≠ inne wartości · ✗ brak wyjścia.${outHead && outHead.level ? ` <button class="lnk" data-go="wyjscia">Szczegóły i podgląd wartości →</button>` : ''}</p></div>
+    <div class="head2"><div><h1>${esc(header)}</h1><p class="lede">Wyniki każdego buildu porównuję z buildem referencyjnym, a testy z pliku testy.c sprawdzam w każdym buildzie osobno.${outHead && outHead.level ? ` <button class="lnk" data-go="wyjscia">Szczegóły i podgląd wartości</button>` : ''}</p>
+    ${howTo(`<p>Każdy build działa w emulatorze. Wyniki mierzonej funkcji w każdym zestawie danych są porównywane z buildem referencyjnym zawsze, bez pisania testów: liczby całkowite dokładnie, float z tolerancją ustawioną w „Co mierzymy” (pod nazwą wyjścia). Testy <code>TEST(…)</code> z pliku testy.c są dodatkiem.</p>
+      <ul class="symkey"><li><b>=</b> identyczne bity</li><li><b>≈</b> różnica w tolerancji</li><li><b>≉</b> float poza tolerancją</li><li><b>≠</b> inne wartości</li><li><b>✗</b> brak wyjścia</li><li><b>—</b> build się nie skompilował albo nie wykonał</li></ul>`)}</div>
     <label class="fld" data-tip="Build, z którym porównujemy wszystkie pozostałe.">Referencja <select id="refSel">${okKeys.map((k) => `<option value="${esc(k)}"${outSum && k === outSum.ref ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div>
     <div class="panel"><div class="scroll"><table class="tmx"><thead><tr><th rowspan="2">sprawdzenie</th>${groups.map((g, i) => `<th colspan="${g.ks.length}" class="vg" style="--c:${SER[i % 8]}">${esc(g.v.id)} · ${esc(g.v.name)}</th>`).join('')}</tr>
       <tr>${groups.map((g) => g.ks.map((k) => `<th class="cfg"><span>${esc(M(k).c.label)}</span></th>`).join('')).join('')}</tr></thead>
@@ -2703,6 +2765,9 @@
       ],
     };
     const many = kinds.has('repeat') || kinds.has('samples');
+    // jeden pomiar w każdym buildzie: tabela powtórzyłaby tylko kolumnę cykli z Porównania, wystarczy zdanie
+    if (!many)
+      return `<div class="panel"><h2>Pomiar czasu</h2><p class="sub mb0">Każdy build mierzy benchmark „${esc(ms[0].bench.name)}” raz: jedno wywołanie, wynik w cyklach trafia do Porównania i Potoku. Zimny i rozgrzany potok albo medianę z zestawów danych ustawisz w <button class="lnk" data-go="kod">Kod</button> → Co mierzymy → Zaawansowane.</p></div>`;
     // kolumna „pomiar” tylko, gdy buildy mierzą różnie (przy jednym rodzaju mówi to opis nad tabelą)
     const mixed = kinds.size > 1;
     return `<div class="panel"><h2>Pomiar czasu w każdym buildzie</h2><p class="sub">Benchmark „${esc(ms[0].bench.name)}”. ${[...kinds].map((k) => `<b>${KIND[k][0]}</b>: ${esc(KIND[k][1])}`).join(' ')}${many ? '' : ' Kilka pomiarów (zimny i rozgrzany potok, mediana z zestawów danych) ustawisz w Kod → Co mierzymy → Zaawansowane.'}</p>
@@ -2732,6 +2797,87 @@
     return esc(Number(v).toPrecision(8));
   }
 
+  // =================================================================== klawiatura: klikalne wiersze i punkty
+  /** Klikalne wiersze tabel (ranking, buildy, pliki ELF), wiersze wykresów słupkowych i punkty wykresu rozrzutu.
+   *  Jedna grupa (rodzeństwo w DOM) to jedno miejsce w kolejności Tab (wybrany wiersz albo pierwszy); strzałki,
+   *  Home i End przenoszą fokus w grupie, Enter i Spacja działają jak kliknięcie. */
+  const KB_ROWS =
+    'tr[data-row], tr[data-k], .br[data-key]:not([data-key=""]), .pt[data-key], td[data-cell], td[data-out]';
+  function kbPrep(root) {
+    const groups = new Map();
+    for (const r of root.querySelectorAll(KB_ROWS)) {
+      const g = groups.get(r.parentNode) || [];
+      g.push(r);
+      groups.set(r.parentNode, g);
+    }
+    for (const rows of groups.values()) {
+      if (rows.some((r) => r.hasAttribute('tabindex'))) continue;
+      const cur = rows.find((r) => r.classList.contains('sel')) || rows[0];
+      for (const r of rows) {
+        r.setAttribute('tabindex', r === cur ? '0' : '-1');
+        if (r.tagName === 'g' && !r.hasAttribute('role')) r.setAttribute('role', 'button');
+        if (r.tagName === 'g' && !r.hasAttribute('aria-label')) {
+          const t = (r.getAttribute('data-tip') || r.getAttribute('data-key') || '').replace(/<[^>]+>/g, ' ');
+          r.setAttribute('aria-label', t.replace(/\s+/g, ' ').trim());
+        }
+      }
+    }
+  }
+  const kbKeyOf = (x) =>
+    x.tagName +
+    ['data-k', 'data-row', 'data-key', 'data-cell', 'data-t', 'data-out'].map((a) => x.getAttribute(a)).join('|');
+  function kbKey(e) {
+    const r = e.target;
+    if (!r || !r.matches || !r.matches(KB_ROWS) || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      // kliknięcie zwykle rysuje zakładkę od nowa: fokus wraca na ten sam wiersz (te same klucze), jeśli zakładka
+      // się nie zmieniła
+      const key = kbKeyOf(r),
+        tab = S.tab;
+      if (typeof r.click === 'function') r.click();
+      else r.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); // punkt wykresu (SVG)
+      if (!r.isConnected)
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => {
+            const view = document.getElementById('view');
+            if (!view || S.tab !== tab) return;
+            const to = [...view.querySelectorAll(KB_ROWS)].find((x) => kbKeyOf(x) === key);
+            if (to) {
+              kbPrep(view);
+              to.focus();
+            }
+          }),
+        );
+      return;
+    }
+    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1, Home: -1e9, End: 1e9 }[e.key];
+    if (!step) return;
+    const rows = [...r.parentNode.children].filter((x) => x.matches(KB_ROWS));
+    const i = rows.indexOf(r);
+    const to = rows[Math.max(0, Math.min(rows.length - 1, i + step))];
+    if (!to || to === r) return;
+    e.preventDefault();
+    r.setAttribute('tabindex', '-1');
+    to.setAttribute('tabindex', '0');
+    to.focus();
+  }
+  if (typeof document !== 'undefined' && typeof MutationObserver !== 'undefined') {
+    const view = document.getElementById('view');
+    if (view) {
+      let pend = false;
+      new MutationObserver(() => {
+        if (pend) return;
+        pend = true;
+        requestAnimationFrame(() => {
+          pend = false;
+          kbPrep(view);
+        });
+      }).observe(view, { childList: true, subtree: true });
+      view.addEventListener('keydown', kbKey);
+    }
+  }
+
   CL.Views = V;
-  CL.ViewsHelpers = { M, keysOk, save, esc, vIndex, errExcerpt, emptyState };
+  CL.ViewsHelpers = { M, keysOk, save, esc, nobr, vIndex, errExcerpt, emptyState, howTo, kbPrep, KB_ROWS };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

@@ -76,12 +76,21 @@
     // contents that the headers place past the end of the file: a cut file (or not an ELF at all past the header)
     if (segments.some((p) => p.type === 1 && p.filesz && p.offset + p.filesz > u8.length))
       throw broken('segment programu wychodzi poza plik (plik ucięty?)');
+    // a loadable segment or an allocated section bigger than a whole 512 MB region of the Cortex-M memory map (or
+    // past 4 GB) cannot be real: without this check the emulator would try to allocate gigabytes for it
+    const MAX_REGION = 0x20000000;
+    if (
+      segments.some((p) => p.type === 1 && (p.memsz > MAX_REGION || p.vaddr + p.memsz > 2 ** 32 || p.filesz > p.memsz))
+    )
+      throw broken('segment programu ma niemożliwy rozmiar lub adres (p_memsz, p_vaddr)');
     if (shstrndx && shstrndx < sections.length && sections[shstrndx].offset < u8.length) {
       const ss = sections[shstrndx];
       for (const s of sections) s.name = s.nameOff < ss.size ? cstrAt(u8, ss.offset + s.nameOff) : '';
     } else if (sections.length) warnings.push('brak nazw sekcji (e_shstrndx): informacji debug nie da się odczytać');
     const outside = sections.find((s) => s.type && s.type !== SHT_NOBITS && s.offset + s.size > u8.length);
     if (outside) throw broken('sekcja ' + (outside.name || 'nr ' + outside.idx) + ' wychodzi poza plik (plik ucięty?)');
+    const huge = sections.find((s) => s.flags & SHF_ALLOC && (s.size > MAX_REGION || s.addr + s.size > 2 ** 32));
+    if (huge) throw broken('sekcja ' + (huge.name || 'nr ' + huge.idx) + ' ma niemożliwy rozmiar lub adres');
     const byName = {};
     for (const s of sections) byName[s.name] = s;
     // LMA for sections (from segments)

@@ -16,18 +16,45 @@ from pathlib import Path
 UI = Path(__file__).resolve().parent.parent / "ui"
 
 
+def escape(source: str) -> str:
+    """Script text safe inside an inline <script>: "</script" would end it early."""
+    return re.sub(r"</(script)", r"<\\/\1", source, flags=re.I)
+
+
+def worker_text() -> str:
+    """trace_worker.js as an inert script for a Blob worker: a page opened from disk (file://) or served as one file
+    cannot start a worker from js/app/trace_worker.js. Its importScripts list becomes data-imports (the marked
+    emulator scripts of the page); runner.js puts their text in front of the worker code."""
+    source = (UI / "js" / "app" / "trace_worker.js").read_text(encoding="utf-8")
+    m = re.search(r"self\.importScripts\(([^)]*)\);", source)
+    if not m:
+        raise RuntimeError("trace_worker.js: importScripts(...) not found")
+    imports = [p.removeprefix("../") for p in re.findall(r"'([^']+)'", m.group(1))]
+    for p in imports:
+        if not (UI / "js" / p).is_file():
+            raise RuntimeError(f"trace_worker.js imports a missing file: {p}")
+    body = escape(source[: m.start()] + source[m.end() :])
+    return f'<script type="text/plain" id="cl-trace-worker" data-imports="{",".join(imports)}">\n{body}\n</script>'
+
+
 def build(out: Path) -> Path:
     html = (UI / "index.html").read_text(encoding="utf-8")
     css = (UI / "css" / "app.css").read_text(encoding="utf-8")
     html = re.sub(r'<link rel="stylesheet" href="css/app.css"\s*/?>', lambda _: f"<style>\n{css}\n</style>", html)
 
     def inline(match: re.Match) -> str:
-        source = (UI / match.group(1)).read_text(encoding="utf-8").replace("</script", "<\\/script")
-        return f"<script>\n{source}\n</script>"
+        src = match.group(1)
+        source = escape((UI / src).read_text(encoding="utf-8"))
+        # emulator scripts are marked: runner.js builds the emulation worker from their text (no second copy)
+        name = src.removeprefix("js/")  # emu/thumb.js: 'src="js/' would look like a file left out (check below)
+        mark = f' data-cl-src="{name}"' if name.startswith("emu/") else ""
+        return f"<script{mark}>\n{source}\n</script>"
 
     html = re.sub(r'<script src="([^"]+)"></script>', inline, html)
     if 'src="js/' in html or 'href="css/' in html:
         raise RuntimeError("index.html references files that were not inlined")
+    end = html.rindex("</body>")  # the last one: script text may contain "</body>"
+    html = html[:end] + worker_text() + "\n" + html[end:]
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html, encoding="utf-8")
     return out

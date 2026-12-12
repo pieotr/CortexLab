@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .build import build_bench, cxx_link, is_cxx, make_stubs
 from .cores import CPU_TO_CORE
-from .flags import OPT_RE, cpu_flags, filter_project_flags, opt_flags
+from .flags import OPT_RE, cpu_flags, drop_unsafe_flags, filter_project_flags, opt_flags
 from .jobs import POOL, Job
 from .paths import WORK_DIR
 from .procs import run, sanitize_name, sanitize_names, split_cmd
@@ -65,6 +65,32 @@ def strip_launcher(args: list[str]) -> list[str]:
     while len(args) > 1 and re.sub(r"\.exe$", "", re.split(r"[\\/]", args[0])[-1].lower()) in _LAUNCHERS:
         args = args[1:]
     return args
+
+
+def expand_response_files(args: list[str], cwd: Path, missing: set[str], depth: int = 0) -> list[str]:
+    """``@file`` arguments replaced by the arguments in that file (relative to ``cwd``).
+
+    CMake with Ninja on Windows puts the include folders of a target into ``…/includes_C.rsp``. A file that does not
+    exist yet (written only by the first build) stays as it is and is named in ``missing``; ``filter_project_flags``
+    then drops it, like every ``@file`` left over.
+    """
+    out: list[str] = []
+    for arg in args:
+        if not arg.startswith("@") or depth > 4:
+            out.append(arg)
+            continue
+        path = Path(arg[1:].strip('"'))
+        path = path if path.is_absolute() else cwd / path
+        try:
+            if path.stat().st_size > 1_000_000:
+                raise OSError("too big")
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            missing.add(str(path))
+            out.append(arg)
+            continue
+        out += expand_response_files(split_cmd(text), cwd, missing, depth + 1)
+    return out
 
 
 def _ninja_unescape(text: str) -> str:
@@ -148,18 +174,28 @@ def _linker_script(flags: list[str], base: Path) -> str | None:
 
 def scan_cmake(root: Path, cc_file: Path) -> dict:
     build_dir = cc_file.parent
-    entries = json.loads(cc_file.read_text(encoding="utf-8"))
+    try:
+        entries = json.loads(cc_file.read_text(encoding="utf-8", errors="replace"))
+    except ValueError as exc:
+        entries = exc
+    if not isinstance(entries, list) or not all(isinstance(e, dict) and "file" in e for e in entries):
+        raise RuntimeError(
+            f"Plik {cc_file} jest uszkodzony albo niepełny (to nie jest lista poleceń kompilacji). "
+            "Zbuduj projekt jeszcze raz, np. cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON && cmake --build build."
+        )
     link = parse_ninja_link(build_dir) or parse_make_link(build_dir)
     sources, compiler = [], None
+    missing: set[str] = set()
     for entry in entries:
         args = strip_launcher(entry.get("arguments") or split_cmd(entry.get("command", "")))
         if not args:
             continue
         compiler = compiler or args[0]
         cwd = Path(entry.get("directory", build_dir))
+        args = [args[0], *expand_response_files(args[1:], cwd, missing)]
         file = Path(entry["file"])
         file = (file if file.is_absolute() else cwd / file).resolve()
-        out = entry.get("output") or (args[args.index("-o") + 1] if "-o" in args else None)
+        out = entry.get("output") or (args[args.index("-o") + 1] if "-o" in args[:-1] else None)
 
         def is_this_source(arg: str, cwd=cwd, file=file) -> bool:
             if arg.startswith("-"):
@@ -192,6 +228,11 @@ def scan_cmake(root: Path, cc_file: Path) -> dict:
         "sources": sources,
         "link": link,
         "ldscript": script,
+        "notes": [
+            f"Nie ma pliku {name} z flagami kompilacji (CMake tworzy go przy pierwszym budowaniu). Zbuduj projekt "
+            "raz (cmake --build), inaczej CortexLab nie zna jego ścieżek nagłówków."
+            for name in sorted(missing)[:3]
+        ],
     }
 
 
@@ -423,6 +464,7 @@ def _finish(root: Path, info: dict) -> dict:
         warnings.append("Nie znalazłem polecenia linkera: buduję tylko obiekty, rozmiar liczony z plików .o.")
     if not info["sources"]:
         warnings.append("Nie znalazłem plików źródłowych w opisie budowania.")
+    warnings += info.get("notes", [])
     return {
         "root": str(root),
         "compile_commands": info.get("compile_commands"),
@@ -480,7 +522,7 @@ def _link_project(
     link = info["link"]
     flags = [
         a
-        for a in link["flags"] + link["link_flags"]
+        for a in drop_unsafe_flags(link["flags"] + link["link_flags"])
         if not OPT_RE.match(a)
         and not a.startswith(("-flto", "-Wl,-Map"))
         and not (not keep_fpu and a.startswith(("-mfpu=", "-mfloat-abi=")))
@@ -531,12 +573,16 @@ def project_build(job: Job, req: dict) -> dict:
     job.add_log(f"Projekt: {info['root']} ({len(info['sources'])} plików)")
     results = []
     for cfg in req["configs"]:
+        if job.cancel:
+            raise RuntimeError("Przerwano.")
         keep_fpu = cfg.get("fpu", "project") == "project"
         out_dir = root / sanitize_name(cfg["id"])
         out_dir.mkdir(parents=True, exist_ok=True)
 
         def compile_one(i: int, src: dict, cfg=cfg, keep_fpu=keep_fpu, out_dir=out_dir):
             obj = out_dir / f"{i:03d}_{sanitize_name(Path(src['file']).name)}.o"
+            if job.cancel:  # cancelled in the UI: the remaining files are not compiled
+                return 1, "", str(obj), Path(src["file"]).name
             cmd = [
                 tc["path"],
                 *project_flags_for_config(src["args"], cfg, tc, keep_fpu),
@@ -546,7 +592,7 @@ def project_build(job: Job, req: dict) -> dict:
                 str(obj),
             ]
             code, out, _ = run(cmd, cwd=src["dir"])
-            job.done += 1
+            job.advance()
             return code, out, str(obj), Path(src["file"]).name
 
         logs, objs, ok = [], [], True
@@ -610,6 +656,8 @@ def project_bench(job: Job, req: dict) -> dict:
     job.total = len(req["configs"])
     results, stub_src = [], None
     for cfg in req["configs"]:
+        if job.cancel:
+            raise RuntimeError("Przerwano.")
         out_dir = root / sanitize_name(cfg["id"])
         res = build_bench(tc, cfg, sources, out_dir, stub_src=stub_src)
         if not res.get("ok") and res.get("stage") == "link" and res.get("undefined"):

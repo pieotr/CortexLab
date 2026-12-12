@@ -45,6 +45,10 @@
   };
   /** Liczba z odmienionym słowem: U.pl(1, 'build', 'buildy', 'buildów') → „1 build”, 5 → „5 buildów”, 22 → „22 buildy”. */
   U.pl = (n, one, few, many) => U.fmt(n) + ' ' + U.plw(n, one, few, many);
+  /** „2 z 5 buildów”; po „z 1” dopełniacz liczby pojedynczej: „1 z 1 buildu”. */
+  U.ofBuilds = (k, n) => `${U.fmt(k)} z ${U.fmt(n)} ${n === 1 ? 'buildu' : 'buildów'}`;
+  /** „we wszystkich 5 buildach”; przy jednym buildzie „w jedynym buildzie”. */
+  U.inAllBuilds = (n) => (n === 1 ? 'w jedynym buildzie' : `we wszystkich ${U.fmt(n)} buildach`);
   U.hash = (s) => {
     let h = 2166136261 >>> 0;
     for (let i = 0; i < s.length; i++) {
@@ -143,11 +147,18 @@
     window.addEventListener('scroll', toastPosSoon, { passive: true });
     window.addEventListener('resize', toastPosSoon);
   }
-  /** Zamyka powiadomienia o błędach i ostrzeżenia: nieaktualne po nowym uruchomieniu albo zmianie projektu. */
-  U.toastClear = () => {
+  /** Zamyka powiadomienia o błędach i ostrzeżenia: nieaktualne po nowym uruchomieniu albo zmianie projektu.
+   *  all: także zwykłe (np. „Gotowe…” poprzedniego przebiegu przed nowym). */
+  U.toastClear = (all) => {
     const box = typeof document !== 'undefined' && U.$('#toasts');
     if (!box) return;
-    for (const t of [...box.children]) if (!t._closing && /\b(err|warn)\b/.test(t.className)) toastClose(t);
+    for (const t of [...box.children]) if (!t._closing && (all || /\b(err|warn)\b/.test(t.className))) toastClose(t);
+  };
+  /** Zamyka powiadomienia, których tekst zaczyna się od prefix (np. nieaktualna prośba o poprawienie pola). */
+  U.toastDrop = (prefix) => {
+    const box = typeof document !== 'undefined' && U.$('#toasts');
+    if (!box) return;
+    for (const t of [...box.children]) if (!t._closing && String(t._msg).startsWith(prefix)) toastClose(t);
   };
   /** Powiadomienie; act: {label, run} dodaje przycisk akcji (np. przejście do zakładki), który też je zamyka. */
   U.toast = (msg, kind, act) => {
@@ -189,6 +200,58 @@
     toastArm(t);
     U.toastPos();
   };
+  // Podpowiedzi [data-tip] to HTML z formatowaniem (<b>, <br>, <code>…). Nazwy z kodu, flagi i nazwy wariantów
+  // trafiają do nich z kodu użytkownika albo z importowanego projektu, więc treść przechodzi przez listę dozwolonych
+  // znaczników: bez atrybutów innych niż class, bez skryptów, obrazków i odnośników (nic się nie wykona ani nie wczyta).
+  const TIP_TAGS = new Set(
+    'B,BR,I,EM,STRONG,CODE,SMALL,SPAN,SUB,SUP,KBD,HR,DIV,P,UL,OL,LI,TABLE,THEAD,TBODY,TR,TD,TH,U,S,MARK'.split(','),
+  );
+  const TIP_VOID = new Set(['BR', 'HR']);
+  const TIP_STYLE =
+    /^\s*(background|color|--[\w-]+)\s*:\s*(var\(--[\w-]+\)|#[0-9a-f]{3,8}|rgba?\([\d.,\s%]+\)|hsla?\([\d.,\s%deg]+\)|[a-z]+)\s*;?\s*$/i;
+  U.safeTip = (html) => {
+    if (typeof document === 'undefined') return U.esc(html);
+    const t = document.createElement('template'); // zawartość szablonu jest bezczynna: nie ładuje i nie uruchamia
+    t.innerHTML = String(html == null ? '' : html);
+    const walk = (n) => {
+      let out = '';
+      for (const c of n.childNodes) {
+        if (c.nodeType === 3) out += U.esc(c.nodeValue);
+        else if (c.nodeType === 1) {
+          const tag = c.tagName;
+          if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE') continue;
+          if (!TIP_TAGS.has(tag)) {
+            out += walk(c); // nieznany znacznik: sam tekst
+            continue;
+          }
+          const cls = c.getAttribute('class');
+          // kolor próbki serii (style="background:var(--s1)") tak, inne style nie
+          const st = c.getAttribute('style');
+          const okSt = st && TIP_STYLE.test(st) ? st : '';
+          const open =
+            '<' +
+            tag.toLowerCase() +
+            (cls ? ' class="' + U.esc(cls) + '"' : '') +
+            (okSt ? ' style="' + U.esc(okSt) + '"' : '') +
+            '>';
+          out += TIP_VOID.has(tag) ? open : open + walk(c) + '</' + tag.toLowerCase() + '>';
+        }
+      }
+      return out;
+    };
+    return walk(t.content);
+  };
+  let tipSrc = null,
+    tipVal = null;
+  const showTip = (tip, el) => {
+    const v = el.getAttribute('data-tip');
+    if (el !== tipSrc || v !== tipVal) {
+      tipSrc = el;
+      tipVal = v;
+      tip.innerHTML = U.safeTip(v);
+    }
+    tip.style.display = 'block';
+  };
   // shared tooltip for [data-tip] elements
   U.initTips = () => {
     const tip = U.$('#tip');
@@ -198,8 +261,7 @@
         tip.style.display = 'none';
         return;
       }
-      tip.innerHTML = el.getAttribute('data-tip');
-      tip.style.display = 'block';
+      showTip(tip, el);
       const w = tip.offsetWidth,
         h = tip.offsetHeight;
       let x = e.clientX + 14,
@@ -216,8 +278,7 @@
     document.addEventListener('focusin', (e) => {
       const el = e.target.closest && e.target.closest('[data-tip]');
       if (!el || !el.matches(':focus-visible')) return;
-      tip.innerHTML = el.getAttribute('data-tip');
-      tip.style.display = 'block';
+      showTip(tip, el);
       const r = el.getBoundingClientRect(),
         w = tip.offsetWidth,
         h = tip.offsetHeight;

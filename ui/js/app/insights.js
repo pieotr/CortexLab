@@ -16,7 +16,7 @@
     'fpu-busy':
       'FPU zajęte długą operacją (VDIV albo VSQRT). Dzielenie przez tę samą wartość zastąp mnożeniem przez odwrotność policzoną raz.',
     mul: 'Wynik mnożenia (MUL/MLA/SMLAL) potrzebny od razu. Przeplataj niezależne mnożenia.',
-    div: 'UDIV/SDIV trwa 2–12 cykli zależnie od danych. Dziel przez stałą (kompilator zamieni to na mnożenie) albo mnóż przez odwrotność.',
+    div: 'UDIV/SDIV trwa zależnie od danych 2–12 cykli na M3/M4 (na M7 do 19). Dziel przez stałą (kompilator zamieni to na mnożenie) albo mnóż przez odwrotność.',
     branch:
       'Każdy wzięty skok opróżnia potok. Rozwiń krótkie pętle (<code>#pragma GCC unroll 4</code>), zamień proste warunki na arytmetykę albo instrukcje warunkowe (IT).',
     fetch:
@@ -53,6 +53,12 @@
           : `VDIV zajmuje FPU przez ${cyk(d)}, VSQRT przez ${cyk(q)}`;
       return `FPU zajęte długą operacją (${U.esc(c.short || c.id)}: ${what}${c.hasDP ? ', double dłużej' : ''}). Dzielenie przez tę samą wartość zastąp mnożeniem przez odwrotność policzoną raz.`;
     }
+    // M0…M33 (bez ldLat): LDR nie wstrzymuje następnej instrukcji, przestój „odczyt” to tylko odczyt z PPB
+    if (k === 'load' && c.id && !(c.ldLat > 0))
+      return 'Odczyt rejestru rdzenia z przestrzeni PPB (DWT, SysTick, NVIC, SCB) trwa dłużej i wstrzymuje następną instrukcję. Wynieś takie odczyty i zapisy poza gorącą pętlę.';
+    // M4F, M33: VFMA/VMLA zajmują FPU 3 cykle także bez zależności, więc kilka akumulatorów nie skraca ich łańcucha
+    if (k === 'fpu' && (c.id === 'm4' || c.id === 'm33'))
+      return 'Wynik VFMA/VMLA/VADD potrzebny od razu w następnej instrukcji. Łańcucha VFMA/VMLA to nie przyspieszy: na M4F i M33 zajmują FPU 3 cykle także bez zależności. Kilka akumulatorów pomaga przy VADD i VMUL.';
     if (k === 'fetch' && c.id) {
       const mm = c.mem || {};
       if (mm.model === 'flash') {
@@ -62,7 +68,8 @@
           'przenieś gorącą pętlę do RAM' +
             (c.id === 'm4' || g4Mem(c) ? ' (na STM32G4: CCM SRAM, sekcja <code>.ccmram</code>)' : ''),
         );
-        if (sweepFor({ core: c })) opts.push('sprawdź, ile kosztuje wyższe taktowanie (Analiza → Co jeśli)');
+        if (sweepFor({ core: c }))
+          opts.push('sprawdź, ile kosztuje wyższe taktowanie (zakładka Analiza, panel „Co jeśli”)');
         const s = opts.length > 1 ? opts.slice(0, -1).join(', ') + ' albo ' + opts[opts.length - 1] : opts[0];
         return `Kod czeka na pamięć flash (wait-states). ${s.charAt(0).toUpperCase() + s.slice(1)}.`;
       }
@@ -113,22 +120,22 @@
     m4: {
       level: 'pomiary',
       cls: 'good',
-      text: 'Parametry sprawdzone na NUCLEO-G474RE (Cortex-M4F r0p1): 91 z 91 przypadków pojedynczych instrukcji, 294 z 349 sekwencji, 171 ze 178 pomiarów przerwań, 2622 z 2622 testów wyników instrukcji. Kernele w C z gcc co do 1–11 cykli; funkcje CMSIS-DSP model zaniża o 1,3–2,7 % przy 16 MHz i 2,5–4,1 % przy 170 MHz (preset pamięci STM32G4), kernele FPU z clangiem o 2,7–7,4 % (32-bitowe instrukcje pod 4n+2).',
+      text: 'Parametry sprawdzone na NUCLEO-G474RE (Cortex-M4F r0p1): 91 z 91 przypadków pojedynczych instrukcji, 294 z 349 sekwencji, 171 ze 178 pomiarów przerwań, 2622 z 2622 testów wyników instrukcji. Kernele w C z gcc co do 1–11 cykli (170 MHz: 1–13); funkcje CMSIS-DSP model zaniża o 1,3–4,4 % przy 16 MHz i 1,8–4,1 % przy 170 MHz (preset pamięci STM32G4), kernele FPU z clangiem o 2,7–7,4 % (32-bitowe instrukcje pod 4n+2).',
     },
     m33: {
       level: 'jak M4',
       cls: 'warn',
-      text: 'Model M33 przejmuje parametry zmierzone na M4 tam, gdzie Arm opisuje ten sam potok. Nie sprawdzono go na płytce z M33.',
+      text: 'Arm nie publikuje czasów instrukcji Cortex-M33, więc model używa parametrów M4 (także tych zmierzonych na płytce). Nie sprawdzono go na płytce z M33.',
     },
     m7: {
       level: 'dokumentacja',
       cls: 'warn',
-      text: 'Parametry z dokumentacji Arm i publikacji o dual-issue M7. Nie sprawdzono ich na płytce; cache i TCM to model uproszczony.',
+      text: 'Reguły dual-issue i latencje z niezależnych pomiarów na STM32H730, uzupełnione modelem potoku GCC (cortex-m7.md). Nie sprawdzono ich na płytce CortexLab; cache i TCM to model uproszczony.',
     },
     m55: {
       level: 'dokumentacja',
       cls: 'warn',
-      text: 'Parametry z TRM Cortex-M55 i opisu Helium (MVE). Nie sprawdzono ich na płytce.',
+      text: 'Wszystkie parametry (także Helium, MVE) z Arm Cortex-M55 Software Optimization Guide. Nie sprawdzono ich na płytce.',
     },
     m3: { level: 'dokumentacja', cls: 'warn', text: 'Parametry z TRM Cortex-M3. Nie sprawdzono ich na płytce.' },
     m0: { level: 'dokumentacja', cls: 'warn', text: 'Parametry z TRM Cortex-M0. Nie sprawdzono ich na płytce.' },
@@ -175,6 +182,8 @@
     return h ? h.keysOk().map(h.M) : [];
   }
   /** Buildy z błędem kompilacji albo emulacji. Przeciążenie przerwaniami to wynik eksperymentu, nie błąd buildu. */
+  /** Build zatrzymany przez przerwanie bez procedury obsługi (źródło z zakładki Przerwania bez funkcji w kodzie). */
+  const noHandler = (b) => !!b && b.ok !== false && /bez procedury obsługi/.test(String(b.error || ''));
   function failed() {
     const r = S().results;
     if (!r) return [];
@@ -233,6 +242,8 @@
     const panel = nc === fail.length ? 'Błędy kompilatora' : !nc ? 'Błędy w emulatorze' : 'Błędy kompilacji i emulacji';
     if (over.length) return { kind: 'mixed', title: 'Żaden build nie dał wyniku', panel };
     if (nc === fail.length) return { kind: 'compile', title: 'Żaden build się nie skompilował', panel };
+    if (!nc && fail.every(noHandler))
+      return { kind: 'emu', title: 'Przerwanie bez procedury obsługi: popraw źródła przerwań', panel };
     if (!nc) return { kind: 'emu', title: 'Wszystkie buildy przerwały pracę w emulatorze', panel };
     return { kind: 'mixed', title: 'Żaden build nie dał wyniku', panel };
   }
@@ -520,7 +531,8 @@
   }
   /**
    * Cele skoków, które kosztują przez wyrównanie: 32-bitowe instrukcje pod adresem 4n+2, do których skok trwa
-   * dłużej (TRM M4: „Pipeline reload is longer when branching to unaligned 32-bit instructions”; na NUCLEO-G474RE
+   * dłużej (TRM M4 tab. 3-1: P „ranges from 1 to 3 depending on the alignment and width of the target instruction”,
+   * TRM M3 r2p0 tab. 18-1: „Pipeline reload is longer when branching to unaligned 32-bit instructions”; na NUCLEO-G474RE
    * zmierzone +1 cykl także dla POP {pc}). Koszt to przestój „skok” policzony przy tej instrukcji; jego suma równa się
    * zyskowi z eksperymentu alignCost (ten sam program z alignP = 0). Rodzaj: początek pętli, wejście do funkcji,
    * powrót z wywołania albo inny cel skoku.
@@ -621,8 +633,8 @@
     return out;
   }
   const MIS_KIND = {
-    loop: ['początek pętli', 'GCC: -falign-loops=4'],
-    entry: ['wejście do funkcji', 'GCC: -falign-functions=4 (albo __attribute__((aligned(4))))'],
+    loop: ['początek pętli', 'GCC: -falign-loops=4 (z -Os działa tylko -falign-labels=4)'],
+    entry: ['wejście do funkcji', 'GCC: -falign-functions=4 (z -Os działa tylko __attribute__((aligned(4))))'],
     return: ['powrót z wywołania', 'instrukcja po BL: zmień kolejność kodu albo wstaw funkcję (inline)'],
     jump: ['cel skoku', 'GCC: -falign-jumps=4 / -falign-labels=4'],
   };
@@ -803,7 +815,7 @@
     if (sf.fns.every((f) => CONV64.test(f.name)))
       return 'To konwersje między liczbami 64-bitowymi (<code>long long</code>, <code>int64_t</code>) a float/double: FPU ich nie wykonuje, zawsze liczy je biblioteka. Unikaj takich konwersji w gorącej pętli.';
     if (sf.double && !core.hasDP)
-      return 'FPU tego rdzenia liczy tylko float: stałe bez sufiksu <code>f</code> (0.5 zamiast 0.5f), funkcje <code>sqrt</code>/<code>sin</code> zamiast <code>sqrtf</code>/<code>sinf</code> i zmienne double przenoszą obliczenia do biblioteki. Pomaga też <code>-fsingle-precision-constant</code>.';
+      return 'FPU tego rdzenia liczy tylko float: stałe bez sufiksu <code>f</code> (0.5 zamiast 0.5f), funkcje <code>sqrt</code>/<code>sin</code> zamiast <code>sqrtf</code>/<code>sinf</code> i zmienne double przenoszą obliczenia do biblioteki. W GCC pomaga też <code>-fsingle-precision-constant</code> (clang tej opcji nie zna).';
     return 'Rdzeń ma FPU, a build woła programowe funkcje zmiennoprzecinkowe: sprawdź opcje <code>-mfloat-abi</code> i <code>-mfpu</code>.';
   }
   function nSugg() {
@@ -834,26 +846,37 @@
       // pierwszy komunikat kompilatora wprost we wniosku (pełne logi: panel błędów w zakładce Kod)
       const fc = fail.find((b) => !b.ok);
       const line = fc && h && h.errExcerpt ? h.errExcerpt(fc, 1) : '';
-      out.push({
-        id: 'fail',
-        level: 2,
-        title: !ne
-          ? pl(nc, 'build się nie skompilował', 'buildy się nie skompilowały', 'buildów się nie skompilowało')
-          : !nc
-            ? pl(
-                ne,
-                'build przerwał pracę w emulatorze',
-                'buildy przerwały pracę w emulatorze',
-                'buildów przerwało pracę w emulatorze',
-              )
-            : pl(fail.length, 'build się nie udał', 'buildy się nie udały', 'buildów się nie udało'),
-        text: !ne
-          ? `Błąd kompilacji albo linkowania${line ? ` (${U.esc(lab(fc.key))}): <code>${U.esc(line)}</code>` : ''}. Wszystkie komunikaty są w zakładce Kod, na górze prawej kolumny.`
-          : !nc
-            ? `Kod się skompilował, ale program zakończył się błędem w emulatorze${fail[0].error ? ` (np. ${U.esc(lab(fail[0].key))}: ${U.esc(fail[0].error)})` : ''}. Szczegóły w zakładce Porównanie.`
-            : `Błąd kompilacji: ${nc}, błąd w emulatorze: ${ne}. Szczegóły i logi w zakładce Porównanie.`,
-        tab: !ne ? 'kod' : 'porownanie',
-      });
+      const nh = fail.filter(noHandler);
+      if (!nc && nh.length === ne)
+        // konfiguracja przerwań, nie błąd programu: źródło wskazuje procedurę, której nie ma w kodzie
+        out.push({
+          id: 'fail',
+          level: 2,
+          title: `Przerwanie bez procedury obsługi (${pl(ne, 'build', 'buildy', 'buildów')})`,
+          text: `Źródło przerwań z zakładki Przerwania wskazuje procedurę, której nie ma w kodzie, więc przerwanie trafiło do Default_Handler i program się zatrzymał (np. ${U.esc(lab(nh[0].key))}: ${U.esc(nh[0].error)}). Dodaj tę procedurę w kodzie albo wybierz w zakładce Przerwania procedurę, która jest w kodzie.`,
+          tab: 'przerwania',
+        });
+      else
+        out.push({
+          id: 'fail',
+          level: 2,
+          title: !ne
+            ? pl(nc, 'build się nie skompilował', 'buildy się nie skompilowały', 'buildów się nie skompilowało')
+            : !nc
+              ? pl(
+                  ne,
+                  'build przerwał pracę w emulatorze',
+                  'buildy przerwały pracę w emulatorze',
+                  'buildów przerwało pracę w emulatorze',
+                )
+              : pl(fail.length, 'build się nie udał', 'buildy się nie udały', 'buildów się nie udało'),
+          text: !ne
+            ? `Błąd kompilacji albo linkowania${line ? ` (${U.esc(lab(fc.key))}): <code>${U.esc(line)}</code>` : ''}. Wszystkie komunikaty są w zakładce Kod, na górze prawej kolumny.`
+            : !nc
+              ? `Kod się skompilował, ale program zakończył się błędem w emulatorze${fail[0].error ? ` (np. ${U.esc(lab(fail[0].key))}: ${U.esc(fail[0].error)})` : ''}. Szczegóły w zakładce Porównanie.`
+              : `Błąd kompilacji: ${nc}, błąd w emulatorze: ${ne}. Szczegóły i logi w zakładce Porównanie.`,
+          tab: !ne ? 'kod' : 'porownanie',
+        });
     }
     // przerwania: przeciążenie to wynik eksperymentu (ostrzeżenie), a takie buildy nie mają pomiaru benchmarku
     const ovf = CL.App && CL.App.irqOverload;
@@ -903,14 +926,19 @@
         id: 'tests',
         level: 2,
         title: `Testy nie przechodzą w ${pl(tBad.length, 'buildzie', 'buildach', 'buildach')}`,
-        text: `Np. ${U.esc(tBad[0].label)}: ${tBad[0].tPass} z ${tBad[0].tTot}. Wynik szybszego buildu nic nie znaczy, jeśli liczy źle.`,
+        text: `Np. ${U.esc(tBad[0].label)}: przechodzi ${tBad[0].tPass} z ${tBad[0].tTot} ${U.plw(tBad[0].tTot, 'testu', 'testów', 'testów')}. Wynik szybszego buildu nic nie znaczy, jeśli liczy źle.`,
         tab: 'testy',
         key: tBad[0].key,
       });
+    // buildy, które liczą źle (testy albo wyjścia inne niż w referencji): ich czas nic nie znaczy
+    const wrong = new Map(tBad.map((m) => [m.key, `testy nie przechodzą (${m.tPass} z ${m.tTot})`]));
     // wyjścia
     try {
       const c = CL.Outputs.summary();
       if (c) {
+        for (const [k, x] of c.cells)
+          if (k !== c.ref && CL.Outputs.OC[x.cls].level === 2 && !wrong.has(k))
+            wrong.set(k, 'wyjścia różnią się od referencji');
         const ho = CL.Outputs.headline(c, CL.Outputs.okKeys ? CL.Outputs.okKeys().length : list.length);
         if (ho.level)
           out.push({
@@ -935,9 +963,10 @@
       const xb = time(b) / time(f);
       const at = `${pl(f.cyc, 'cykl', 'cykle', 'cykli')} = ${U.fmtUs(f.cyc, f.mhz)} przy ${f.mhz} MHz`;
       const sm =
-        rk.smallest && rk.smallest !== f
+        (rk.smallest && rk.smallest !== f
           ? ` Najmniejszy: ${U.esc(rk.smallest.label)}, ${U.fmtB(rk.smallest.flash)} flash.`
-          : '';
+          : '') +
+        (wrong.has(f.key) ? ` Uwaga: w najszybszym buildzie ${wrong.get(f.key)}, więc jego czas nic nie znaczy.` : '');
       // różnica do 5 % to remis: nie ma „najszybszego” (przy równym czasie ranking bierze mniejszy flash)
       out.push(
         x > 1.05
@@ -969,11 +998,14 @@
         const faster = v.geo >= 1;
         const g = faster ? v.geo : 1 / v.geo;
         if (Math.abs(v.geo - 1) < 0.01) continue;
+        // zakres w tym samym kierunku co tytuł: dla wolniejszego wariantu czas B / czas A (1,2×–33×), nie 0,03×–0,8×
+        const [slow, fast] = faster ? [v.a, v.b] : [v.b, v.a];
+        const [lo, hi] = faster ? [v.min, v.max] : [1 / v.max, 1 / v.min];
         out.push({
           id: 'var-' + v.b,
           level: -1,
           title: `Wariant ${v.b} ${faster ? 'szybszy' : 'wolniejszy'} od ${v.a}: średnio ${fmtX(g)}×`,
-          text: `Ta sama konfiguracja, inny kod: ${v.wins} z ${v.ratios.length} par na korzyść ${v.b}, od ${fmtX(v.min)}× do ${fmtX(v.max)}× (średnia geometryczna czasu).`,
+          text: `Ta sama konfiguracja, inny kod: ${v.wins} z ${v.ratios.length} ${U.plw(v.ratios.length, 'pary', 'par', 'par')} na korzyść ${v.b}. Czas ${slow} / czas ${fast} w parach od ${fmtX(lo)}× do ${fmtX(hi)}×, średnia geometryczna ${fmtX(g)}×.`,
           tab: 'porownanie',
         });
       }
@@ -1060,7 +1092,7 @@
           id: 'align',
           level: pct >= 3 ? 1 : 0,
           title: `${U.fmt(pct, 1)} % cykli kosztują skoki do niewyrównanych instrukcji`,
-          text: `${U.esc(sel.label)}: ${pl(mis.length, 'cel skoku', 'cele skoków', 'celów skoków')} to 32-bitowa instrukcja pod adresem 4n+2${nl ? ` (w tym ${pl(nl, 'początek pętli', 'początki pętli', 'początków pętli')})` : ''}; każdy skok tam trwa o cykl dłużej (zmierzone na M4), razem ${pl(cost, 'cykl', 'cykle', 'cykli')}. ${nl ? 'GCC: <code>-falign-loops=4</code>.' : ''}`,
+          text: `${U.esc(sel.label)}: ${pl(mis.length, 'cel skoku', 'cele skoków', 'celów skoków')} to 32-bitowa instrukcja pod adresem 4n+2${nl ? ` (w tym ${pl(nl, 'początek pętli', 'początki pętli', 'początków pętli')})` : ''}; każdy skok tam trwa o cykl dłużej (zmierzone na M4), razem ${pl(cost, 'cykl', 'cykle', 'cykli')}. ${nl ? (/^O[sz]$/.test((sel.c && sel.c.opt) || '') ? 'GCC z -Os pomija <code>-falign-loops</code>, działa <code>-falign-labels=4</code>.' : 'GCC: <code>-falign-loops=4</code>.') : ''}`,
           tab: 'analiza',
           key: sel.key,
         });
@@ -1080,7 +1112,8 @@
       out.push({
         id: 'var',
         level: 0,
-        title: `Czas zależy od danych: ${U.fmt(vr.min)}…${U.fmt(vr.max)} cykli`,
+        // przy zakresie liczebnik odmienia się jak ostatnia liczba: 100…122 cykle, 100…125 cykli
+        title: `Czas zależy od danych: ${U.fmt(vr.min)}…${U.fmt(vr.max)} ${U.plw(vr.max, 'cykl', 'cykle', 'cykli')}`,
         text: `${U.esc(sel.label)}: rozrzut ${U.fmt(vr.spread, 0)} % między zestawami danych. Do budżetu czasu bierz maksimum, nie medianę.`,
         tab: 'analiza',
         key: sel.key,
@@ -1104,16 +1137,19 @@
       const docs = unv.filter((c) => !like4.includes(c));
       const parts = [];
       if (like4.length)
-        parts.push(`${nm(like4)}: parametry zmierzone na M4, przejęte tam, gdzie Arm opisuje ten sam potok`);
+        parts.push(`${nm(like4)}: parametry zmierzone na M4, bo Arm nie publikuje czasów instrukcji tego rdzenia`);
       if (docs.length)
         parts.push(
-          `${nm(docs)}: parametry z dokumentacji Arm${docs.includes('m7') ? ' i publikacji z pomiarami' : ''}`,
+          `${nm(docs)}: parametry z dokumentacji Arm${docs.includes('m7') ? ' (M7: z niezależnych pomiarów na STM32H730)' : ''}`,
         );
       out.push({
         id: 'conf',
         level: 0,
-        title: `Model ${nm(unv)} nie był sprawdzany na płytce`,
-        text: `${parts.join('; ')}. Model M4 sprawdzono na NUCLEO-G474RE (Analiza → Pewność modelu).`,
+        title:
+          unv.length > 1
+            ? `Modele ${nm(unv)} nie były sprawdzane na płytce`
+            : `Model ${nm(unv)} nie był sprawdzany na płytce`,
+        text: `${parts.join('; ')}. Model M4 sprawdzono na NUCLEO-G474RE (zakładka Analiza, panel „Pewność modelu”).`,
         tab: 'analiza',
       });
     }

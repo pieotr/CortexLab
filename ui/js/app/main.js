@@ -63,8 +63,12 @@
     accRes: null, // jego ostatnie wyniki (tylko w tej sesji)
     accCheck: null,
   });
+  /** Numer kodu w S: rośnie przy każdym wczytaniu innego kodu (przykład, pusty projekt, inny projekt). Kompilacja
+   *  rozpoczęta dla starego kodu nie wpisuje swoich wyników do nowego projektu. */
+  let codeGen = 0;
   /** Tryb dokładności od zera (inny projekt): ustawienia, wyniki i przerwanie trwającego przebiegu. */
   function resetAcc(acc) {
+    codeGen++;
     if (CL.AccView) CL.AccView.cancel();
     S.acc = CL.Acc ? CL.Acc.migrate(acc) : null;
     S.accRes = null;
@@ -92,7 +96,8 @@
     if (ex.irq) S.irq = JSON.parse(JSON.stringify(ex.irq));
     else if (S.irq && S.irq.fromExample) S.irq.on = false;
     if (S.irq) S.irq.fromExample = !!ex.irq;
-    resetAcc(null);
+    // przykład może mieć gotowe ustawienia zakładki Dokładność (wzorzec, implementacje, zakresy)
+    resetAcc(ex.acc ? JSON.parse(JSON.stringify(ex.acc)) : null);
   }
   const EMPTY_CODE =
     '#include <stdint.h>\n\n/* Wklej tutaj swoją funkcję */\nfloat suma(const float *x, int n)\n{\n    float s = 0.0f;\n    for (int i = 0; i < n; i++) s += x[i];\n    return s;\n}\n';
@@ -138,6 +143,10 @@
   /** Kod, testy i harness są dokładnie takie jak w wybranym przykładzie (nic do stracenia przy zmianie). */
   function isPristine() {
     if (S.manualMain) return false;
+    // własny wzorzec w zakładce Dokładność to też praca użytkownika
+    const ex0 = EX.byId(S.exId);
+    const accRef = (ex0 && ex0.acc && ex0.acc.ref && ex0.acc.ref.code) || '';
+    if (S.acc && S.acc.ref && (S.acc.ref.code || '') !== accRef) return false;
     const strip = (vs) =>
       JSON.stringify(vs.map((v) => ({ id: v.id, name: v.name, core: v.core || '', files: v.files })));
     if (S.exId === '__empty')
@@ -179,13 +188,57 @@
     const id = CL.Projects && CL.Projects.init();
     return applyState(id ? CL.Projects.load(id) : U.store.get('state', null));
   }
+  /** Zapisany albo importowany stan z plikiem w rozsądnym kształcie: tylko pola projektu (nie stan sesji),
+   *  warianty z plikami {name, code} jako tekst. null = nie da się z niego zrobić projektu. */
+  function cleanState(st) {
+    if (!st || typeof st !== 'object' || !Array.isArray(st.variants)) return null;
+    const str = (x, d) => (typeof x === 'string' ? x : d);
+    const variants = st.variants
+      .filter((v) => v && typeof v === 'object' && Array.isArray(v.files))
+      .map((v, i) => {
+        const o = {
+          id: str(v.id, String.fromCharCode(65 + (i % 26))).slice(0, 8) || String.fromCharCode(65 + (i % 26)),
+          name: str(v.name, '').slice(0, 120),
+          files: v.files
+            .filter((f) => f && typeof f.name === 'string' && f.name && typeof f.code === 'string')
+            .map((f) => ({ name: f.name.slice(0, 120), code: f.code })),
+        };
+        if (typeof v.core === 'string' && TM.CORES[v.core]) o.core = v.core;
+        return o;
+      })
+      .filter((v) => v.files.length);
+    if (!variants.length) return null;
+    const out = { variants, exId: str(st.exId, '__import'), tests: str(st.tests, '') };
+    out.bench = st.bench && typeof st.bench === 'object' ? st.bench : null;
+    out.configs = (Array.isArray(st.configs) ? st.configs : [])
+      .filter((c) => c && typeof c === 'object' && typeof c.opt === 'string' && /^O[0-3sgz]$|^Ofast$/.test(c.opt))
+      .map((c) => {
+        const core = TM.CORES[c.core] ? c.core : 'm4';
+        // id i etykieta liczone od nowa z pól, dodatkowe pola (np. z Optymalizatora) zostają
+        const k = EX.mkCfg(c.opt, !!c.lto, str(c.fpu, ''), str(c.flags, '').slice(0, 400), core);
+        return Object.assign({}, c, k, { on: c.on !== false });
+      })
+      .filter((c, i, all) => all.findIndex((x) => x.id === c.id) === i);
+    out.cores = (Array.isArray(st.cores) ? st.cores : []).filter((c) => typeof c === 'string' && TM.CORES[c]);
+    if (typeof st.coreId === 'string') out.coreId = st.coreId;
+    if (st.coreModels && typeof st.coreModels === 'object') out.coreModels = st.coreModels;
+    if (st.irq && typeof st.irq === 'object') out.irq = st.irq;
+    if (typeof st.toolchain === 'string') out.toolchain = st.toolchain;
+    if (typeof st.manualMain === 'string') out.manualMain = st.manualMain;
+    if (st.acc && typeof st.acc === 'object') out.acc = st.acc;
+    if ('v' in st) out.v = st.v;
+    if ('outTol' in st) out.outTol = st.outTol;
+    return out;
+  }
   /** Wczytanie zapisanego stanu do S; false, gdy stan jest pusty albo uszkodzony. */
   function applyState(st) {
     U.toastClear();
-    if (st && st.variants && st.variants.length) {
-      const { core, coreModels, v, ...rest } = st;
+    st = cleanState(st);
+    if (st) {
+      const { core, coreModels, v, outTol, ...rest } = st;
       S.manualMain = null;
       S.outTol = null;
+      S.toolchain = null;
       Object.assign(S, rest);
       S.av = 0;
       S.af = 0;
@@ -234,6 +287,7 @@
     autoBench,
     isPristine,
     snapshot,
+    cleanState,
     applyState,
     persist,
     coreFor,
@@ -328,10 +382,23 @@
     return { vs, problems: [...new Set(problems)] };
   }
 
+  let runGen = null, // codeGen kodu, który kompiluje bieżący przebieg
+    queuedRun = null; // opcje przebiegu dla kodu wczytanego w trakcie (ruszy po bieżącym)
+  function runQueued() {
+    if (!queuedRun) return;
+    const o = queuedRun;
+    queuedRun = null;
+    setTimeout(() => runAll(o), 0);
+  }
   async function runAll(opts) {
     opts = opts || {};
-    if (S.running) return;
-    U.toastClear();
+    if (S.running) {
+      // w trakcie wczytano inny kod (przykład, projekt): bieżący przebieg zostanie odrzucony, ten ruszy zaraz po nim
+      if (runGen !== codeGen) queuedRun = opts;
+      return;
+    }
+    U.toastClear(true); // także „Gotowe…” poprzedniego przebiegu: obok nowego wyniku tylko myli
+    const gen = codeGen;
     const cfgs = S.configs.filter((c) => c.on);
     if (!cfgs.length) {
       U.toast('Zaznacz przynajmniej jedną konfigurację', 'err');
@@ -394,7 +461,20 @@
       U.toast(problems[0], 'err');
     }
     const hash = U.hash(JSON.stringify(vs));
+    // kod z chwili uruchomienia: edycje w trakcie kompilacji nie trafiają do opisu wyników (są „nieaktualne”)
+    const made = {
+      variants: S.variants.map((v) => ({
+        id: v.id,
+        name: v.name,
+        core: v.core || '',
+        files: v.files.map((f) => Object.assign({}, f)),
+      })),
+      exId: S.exId,
+      tests: S.tests,
+      opaque: !!S.bench.opaque,
+    };
     S.running = true;
+    runGen = gen;
     S.runError = null;
     S.progress = { phase: 'build', done: 0, total: vs.length * cfgs.length, log: [] };
     renderRunbar();
@@ -412,16 +492,20 @@
           S.progress = null;
           renderRunbar();
           showOffline();
+          runQueued();
           return;
         }
       }
-      await analyzeBuilds(res, vs, cfgs, hash, !R.helper.online || !!opts.demo);
-      runToast();
+      const kept = await analyzeBuilds(res, vs, cfgs, hash, !R.helper.online || !!opts.demo, made, gen);
+      if (kept === false)
+        U.toast('Wyniki kompilacji odrzucone: w trakcie wczytano inny kod (projekt albo przykład).', 'warn');
+      else runToast();
       // GNU as 2.39–2.42 mis-encodes some Helium instructions: the results are wrong on the hardware too
       const mveBad = res.toolchain && res.toolchain.mve_problem;
       const coreOf = (b) =>
         (vs.find((v) => v.id === b.variant) || {}).core || (cfgs.find((c) => c.id === b.config) || {}).core;
-      if (mveBad && (res.builds || []).some((b) => coreOf(b) === 'm55')) U.toast('Cortex-M55: ' + mveBad, 'warn');
+      if (kept !== false && mveBad && (res.builds || []).some((b) => coreOf(b) === 'm55'))
+        U.toast('Cortex-M55: ' + mveBad, 'warn');
     } catch (e) {
       console.error(e);
       S.runError = e.message;
@@ -431,6 +515,7 @@
     S.progress = null;
     renderRunbar();
     render();
+    runQueued();
   }
   CL.App.runAll = runAll;
   CL.App.runLabel = runLabel;
@@ -457,7 +542,7 @@
     }).length;
     const measMsg = noMeas ? ` Bez pomiaru benchmarku: ${noMeas} (szczegóły w zakładce Przegląd).` : '';
     const builds = (n) => U.pl(n, 'build', 'buildy', 'buildów');
-    const toOverview = S.tab !== 'przeglad' ? { label: 'Wnioski →', run: () => setTab('przeglad') } : null;
+    const toOverview = S.tab !== 'przeglad' ? { label: 'Wnioski', run: () => setTab('przeglad') } : null;
     // pierwszy błąd kompilatora w powiadomieniu i przycisk, który przewija do panelu błędów (zakładka Kod)
     const firstComp = bad.find((k) => !r.builds.get(k).ok);
     const errLine =
@@ -480,9 +565,9 @@
     else if (failed === total)
       U.toast(
         !nEmu
-          ? `Żaden z ${total} buildów się nie skompilował.${where}`
+          ? `${total === 1 ? 'Build' : `Żaden z ${total} buildów`} się nie skompilował.${where}`
           : !nComp
-            ? `Żaden z ${total} buildów nie dał wyniku: program przerwał pracę w emulatorze (${emuErr}). Szczegóły w zakładce Porównanie.`
+            ? `${total === 1 ? 'Build' : `Żaden z ${total} buildów`} nie dał wyniku: program przerwał pracę w emulatorze (${emuErr}). Szczegóły w zakładce Porównanie.`
             : `Żaden z ${total} buildów się nie udał: błąd kompilacji ${nComp}, błąd w emulatorze ${nEmu} (zakładka Porównanie).${where}`,
         'err',
         showErr,
@@ -530,15 +615,19 @@
   CL.App.irqOverloadText = irqOverloadText;
   CL.App.buildLabel = buildLabel;
 
-  async function analyzeBuilds(res, vs, cfgs, hash, demo, extra) {
+  /** Wyniki buildów do S.results. gen: numer kodu z chwili uruchomienia; false = w międzyczasie wczytano inny kod,
+   *  wyniki odrzucone. */
+  async function analyzeBuilds(res, vs, cfgs, hash, demo, extra, gen) {
     const builds = new Map();
     const order = [];
     S.progress = { phase: 'sim', done: 0, total: res.builds.length, log: [] };
     renderRunbar();
-    for (const b of res.builds) {
-      const key = b.variant + '|' + b.config;
+    const gone = () => gen != null && gen !== codeGen;
+    // emulacja buildów równolegle w puli wątków (R.analyzeAsync; bez wątków: po kolei, ten sam wynik); wpisy
+    // w kolejności buildów z helpera, niezależnie od tego, który skończy się pierwszy
+    const entries = res.builds.map((b) => {
       const entry = {
-        key,
+        key: b.variant + '|' + b.config,
         variant: b.variant,
         config: b.config,
         ok: b.ok,
@@ -550,15 +639,28 @@
       };
       const v = vs.find((x) => x.id === b.variant) || {};
       if (v.core) entry.core = v.core;
-      if (b.ok && b.bytes) {
-        const cfg = Object.assign({}, cfgs.find((c) => c.id === b.config) || {}, v.core ? { core: v.core } : {});
-        Object.assign(entry, analyzeOne(b.bytes, cfg));
-      } else entry.error = b.stage === 'link' ? 'Błąd linkowania' : 'Błąd kompilacji';
-      builds.set(key, entry);
-      order.push(key);
-      S.progress.done++;
-      renderRunbar();
-      await U.sleep(0);
+      return { b, entry, v };
+    });
+    try {
+      await Promise.all(
+        entries.map(async ({ b, entry, v }) => {
+          if (b.ok && b.bytes) {
+            const cfg = Object.assign({}, cfgs.find((c) => c.id === b.config) || {}, v.core ? { core: v.core } : {});
+            Object.assign(entry, await analyzeOneAsync(b.bytes, cfg));
+          } else entry.error = b.stage === 'link' ? 'Błąd linkowania' : 'Błąd kompilacji';
+          S.progress.done++;
+          renderRunbar();
+          if (gone()) R.analyzeStop(); // inny kod w S: reszta przebiegów nie jest już potrzebna
+        }),
+      );
+    } catch (e) {
+      if (e && e.cancelled) return false;
+      throw e;
+    }
+    if (gone()) return false;
+    for (const { entry } of entries) {
+      builds.set(entry.key, entry);
+      order.push(entry.key);
     }
     // nazwa benchmarku wybranego w poprzednich wynikach (do odnalezienia go w nowych)
     let prevBench = null;
@@ -618,6 +720,7 @@
     S.base = okKeys.find((k) => k.startsWith(vs[0].id + '|O2')) || S.ref;
     S.pipe = { key: S.sel, bench: S.benchIdx, start: 0, trace: null, func: null };
     S.suggestions = null;
+    return true;
   }
   CL.App.analyzeBuilds = analyzeBuilds;
 
@@ -663,28 +766,70 @@
     }
     return r;
   }
+  /** analyzeOne w puli wątków (R.analyzeAsync): ten sam wynik, bez blokowania strony na czas emulacji. */
+  async function analyzeOneAsync(bytes, cfg) {
+    if (!R.analyzeAsync) return analyzeOne(bytes, cfg);
+    const core = coreFor(cfg.core || 'm4');
+    const io = irqOpts();
+    if (io)
+      io.sources.forEach((x) => {
+        if (x.hz) x.period = Math.max(1, Math.round((core.clockMHz * 1e6) / x.hz));
+      });
+    const r = await R.analyzeAsync(bytes, core, io ? { irq: io } : null);
+    r.core = core.id;
+    r.irqOpts = io;
+    if (io && S.irq.compare && r.run) {
+      try {
+        const base = await R.withoutIrqAsync(r.elf, core, bytes);
+        r.noIrq = {
+          benches: base.benches.map((b) => ({ id: b.id, name: b.name, cycles: b.cycles })),
+          cycles: base.cycles,
+        };
+      } catch (e) {
+        if (e && e.cancelled) throw e; // przerwane: cały przebieg się kończy
+        /* bez porównania */
+      }
+    }
+    return r;
+  }
   CL.App.analyzeOne = analyzeOne;
+  CL.App.analyzeOneAsync = analyzeOneAsync;
   CL.App.irqOpts = irqOpts;
 
+  /** Ponowna emulacja wszystkich buildów (zmiana modelu rdzenia, pamięci, przerwań). false = przerwana, bo w trakcie
+   *  wczytano inne wyniki albo inny kod (przykład, projekt): stare wyniki nie są wtedy już nic warte. */
   async function reanalyze() {
-    // after model params change
-    if (!S.results) return;
-    for (const k of S.results.order) {
-      const b = S.results.builds.get(k);
-      if (b.bytes)
-        Object.assign(
-          b,
-          analyzeOne(
-            b.bytes,
-            Object.assign({}, S.results.configs.find((c) => c.id === b.config) || {}, b.core ? { core: b.core } : {}),
-          ),
-        );
-      await U.sleep(0);
+    const res = S.results;
+    if (!res) return false;
+    const gen = codeGen;
+    const gone = () => S.results !== res || gen !== codeGen;
+    const fresh = new Map();
+    try {
+      await Promise.all(
+        res.order.map(async (k) => {
+          const b = res.builds.get(k);
+          if (!b.bytes) return;
+          const cfg = Object.assign(
+            {},
+            res.configs.find((c) => c.id === b.config) || {},
+            b.core ? { core: b.core } : {},
+          );
+          fresh.set(k, await analyzeOneAsync(b.bytes, cfg));
+          if (gone()) R.analyzeStop();
+        }),
+      );
+    } catch (e) {
+      if (e && e.cancelled) return false;
+      throw e;
     }
+    if (gone()) return false;
+    // wszystkie buildy naraz: widok nie pokazuje mieszanki starych i nowych wyników
+    for (const [k, r] of fresh) Object.assign(res.builds.get(k), r);
     // nowy przebieg emulatora: pamięci wniosków, wyjść i wpisów zakładki ELF są związane ze stamp
-    S.results.stamp = Math.max(Date.now(), S.results.stamp + 1);
+    res.stamp = Math.max(Date.now(), res.stamp + 1);
     S.pipe.trace = null;
     U.toast('Przeliczono z nowym modelem rdzenia', 'ok');
+    return true;
   }
   CL.App.reanalyze = reanalyze;
 
@@ -815,11 +960,17 @@
       if (e.target.closest('[data-close]')) U.$('#modal').classList.remove('show');
     });
     document.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      // Ctrl+Enter pod otwartym dialogiem nie uruchamia kompilacji w tle (dialog czeka na odpowiedź)
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !U.$('#modal').classList.contains('show')) {
         e.preventDefault();
         runAll();
       }
       if (e.key === 'Escape') U.$('#modal').classList.remove('show');
+    });
+    // adres z #zakładką wpisany ręcznie albo z zakładki przeglądarki: przejście do tej zakładki
+    window.addEventListener('hashchange', () => {
+      const t = (location.hash || '').slice(1);
+      if (t !== S.tab && TABS.some((x) => x[0] === t)) setTab(t);
     });
     if (!restore()) {
       loadExample('dot');

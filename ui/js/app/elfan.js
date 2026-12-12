@@ -117,7 +117,7 @@
       '|malloc|free|calloc|realloc|memalign|exit|_?_?exit|abort|atexit|signal|raise|setlocale|localeconv|time|clock|__errno|_?_?libc_\\w+|_init|_fini|__call_exitprocs' +
       '|_printf_(i|float|common)|_scanf_\\w+|_dtoa_r|quorem|_B(alloc|free)|_[a-z0-9_]+_r|__[a-z0-9_]+_r|cleanup_glue|std|stdio_exit_handler|global_stdio_init\\w*' +
       '|__(multiply|lshift|b2d|d2b|ratio|hi0bits|lo0bits|i2b|pow5mult|mcmp|mdiff|ulp|s2b|copybits|any_on|gethex|hexnan|mprec\\w*|match|sccl|sread|swrite|sseek|sclose|sinit|sfp\\w*|sfmoreglue|fp_(un)?lock\\w*|retarget_lock_\\w+|malloc_(un)?lock|locale_\\w+|global_locale|ascii_\\w+|env_(un)?lock|tz_(un)?lock|ctype_ptr__)' +
-      '|__assert(_func)?|_fwalk\\w*|__cvt|__exponent|__multadd|sbrk_aligned|cleanup_stdio|_?mbtowc|_?wctomb|_(sbrk|write|read|close|lseek|fstat|getpid|kill|open|times|unlink|gettimeofday|isatty|link|stat|wait|fork|execve)|isatty|sbrk)$',
+      '|__assert(_func)?|_fwalk\\w*|__cvt|__exponent|__multadd|sbrk_aligned|cleanup_stdio|_?mbtowc|_?wctomb|_(sbrk|write|read|close|lseek|fstat|getpid|kill|open|times|unlink|gettimeofday|isatty|link|stat|wait|fork|execve)|isatty|sbrk|_mprec_log10|_init_signal\\w*|__sigtramp\\w*|_?sysconf|__register_exitproc)$',
   );
   const NAME_RULES = [
     { re: /^_?arm_\w+/, cat: 'dsp', why: 'nazwa funkcji CMSIS-DSP (arm_…)' },
@@ -4374,7 +4374,7 @@
           kind: 'cykle',
           impact: impactOf(sh, 'duży'),
           title: 'Float liczony programowo w pętli',
-          why: `${loopTxt}${pct} wywołuje <code>${esc(uniq(sf.map((c) => c.name)).join(', '))}</code>. ${fpu || /m(4|7|33|35p|52|55|85)$/.test(detectCore(elf).name.toLowerCase()) ? 'Rdzeń ma FPU, ale build używa <code>-mfloat-abi=soft</code>: zbuduj z <code>-mfloat-abi=hard -mfpu=…</code> (cały projekt i biblioteki).' : 'Rdzeń nie ma FPU: rozważ arytmetykę stałoprzecinkową (q15/q31, funkcje CMSIS-DSP <code>arm_*_q15</code>).'}`,
+          why: `${loopTxt}${pct} wywołuje <code>${esc(uniq(sf.map((c) => c.name)).join(', '))}</code>. ${fpu || /m(4|7|33|35p|52|55|85)$/.test(detectCore(elf).name.toLowerCase()) ? `Rdzeń ${fpu ? 'ma FPU' : 'zwykle ma FPU (w M4, M7, M33 i M55 jest opcjonalne: sprawdź w dokumentacji układu)'}, ale build używa <code>-mfloat-abi=soft</code>: zbuduj z <code>-mfloat-abi=hard -mfpu=…</code> (cały projekt i biblioteki).` : 'Rdzeń nie ma FPU: rozważ arytmetykę stałoprzecinkową (q15/q31, funkcje CMSIS-DSP <code>arm_*_q15</code>).'}`,
           ...at,
           asm: callRows(sf),
           cost: loopCost(L),
@@ -4530,7 +4530,7 @@
         kind: 'cykle i rozmiar',
         impact: 'duży',
         title: `${files.length} ${files.length === 1 ? 'plik skompilowany' : files.length < 5 ? 'pliki skompilowane' : 'plików skompilowanych'} bez optymalizacji (-O0)`,
-        why: `Kompilator zapisał w informacjach debug opcję <code>-O0</code> dla ${esc(files.slice(0, 6).join(', '))}${files.length > 6 ? ' i innych' : ''} (${KB(sz)} kodu). Kod z <code>-O0</code> jest zwykle 2–5× wolniejszy i o 30–60% większy. To typowe dla konfiguracji Debug w CubeIDE: do pomiarów używaj Release (<code>-O2</code>/<code>-Os</code>), a do debugowania <code>-Og</code>.`,
+        why: `Kompilator zapisał w informacjach debug opcję <code>-O0</code> dla ${esc(files.slice(0, 6).join(', '))}${files.length > 6 ? ' i innych' : ''} (${KB(sz)} kodu). Kod z <code>-O0</code> jest zwykle 2–5× wolniejszy i 1,5–2,5× większy niż z <code>-Os</code>. To typowe dla konfiguracji Debug w CubeIDE: do pomiarów używaj Release (<code>-O2</code>/<code>-Os</code>), a do debugowania <code>-Og</code>.`,
         fn: o0[0].name,
         addr: o0[0].addr,
         path: o0[0].path,
@@ -4654,12 +4654,14 @@
         const nCalls = callSites(f).reduce((a, x) => a + execN(x.c), 0);
         const tip = /^mem(cpy|set|move)$/.test(f.base)
           ? nCalls && incl / nCalls < 200
-            ? `Wywołań jest dużo i każde kopiuje kilka bajtów (średnio ${Math.round(incl / nCalls)} cykli na wywołanie), np. odczyt spod niewyrównanego adresu${v6m ? ' (Cortex-M0/M0+ nie ma dostępu niewyrównanego, więc kompilator woła memcpy)' : ''}: wyrównaj dane do 4 bajtów i czytaj je wprost.`
-            : 'Duże kopiowanie albo zerowanie: rozważ DMA, wyrównanie buforów do 4 bajtów albo uniknięcie kopii (wskaźnik zamiast kopii).'
+            ? `Wywołań jest dużo i każde kopiuje kilka bajtów (średnio ${Math.round(incl / nCalls)} ${plural(Math.round(incl / nCalls), 'cykl', 'cykle', 'cykli')} na wywołanie), np. odczyt spod niewyrównanego adresu${v6m ? ' (Cortex-M0/M0+ nie ma dostępu niewyrównanego, więc kompilator woła memcpy)' : ''}: wyrównaj dane do 4 bajtów i czytaj je wprost.`
+            : nCalls >= 16
+              ? `Wywołań jest ${nCalls.toLocaleString('pl-PL')}, średnio ${Math.round(incl / nCalls)} ${plural(Math.round(incl / nCalls), 'cykl', 'cykle', 'cykli')} na wywołanie. Kompilator sam zamienia pętle kopiujące i zerujące na <code>${esc(f.base)}</code>, np. przesuwanie linii opóźniającej filtra w każdej próbce: bufor kołowy (indeks zamiast przesuwania) usuwa to kopiowanie.`
+              : 'Duże kopiowanie albo zerowanie: rozważ DMA, wyrównanie buforów do 4 bajtów albo uniknięcie kopii (wskaźnik zamiast kopii).'
           : /printf|_dtoa_r|_svfprintf/.test(f.name)
             ? 'Formatowanie tekstu w mierzonym kodzie: przenieś printf poza gorącą ścieżkę.'
             : DOUBLE_LIBM.test(f.base || f.name)
-              ? `To wersja double: <code>${esc((f.base || f.name) + 'f')}()</code> liczy we float${fpu && !dpFpu ? ', na FPU tego rdzenia' : ''}${(f.base || f.name) === 'sqrt' && fpu ? ' (sqrtf to jedna instrukcja VSQRT.F32)' : ''}.`
+              ? `To wersja double: <code>${esc((f.base || f.name) + 'f')}()</code> liczy we float${fpu && !dpFpu ? ', na FPU tego rdzenia' : ''}${(f.base || f.name) === 'sqrt' && fpu ? ' (sqrtf to VSQRT.F32; bez <code>-fno-math-errno</code> dochodzą VCMP, VMRS i skok do wersji ustawiającej errno)' : ''}.`
               : /^(sin|cos)f$/.test(f.base || f.name)
                 ? `Funkcje libm liczą z pełną dokładnością float. Jeśli wystarczy mniejsza, CMSIS-DSP ma szybsze <code>arm_sin_f32</code>/<code>arm_cos_f32</code> (tablica i interpolacja)${fpu ? '' : ', a bez FPU <code>arm_sin_q15</code>/<code>arm_cos_q15</code>'}.`
                 : f.cat === 'hal'
@@ -4695,7 +4697,7 @@
         kind: 'rozmiar',
         impact: pfSize > 0.1 * A.text ? 'duży' : 'średni',
         title: `printf z obsługą float: ${KB(pfSize)} flash`,
-        why: `Do programu trafiło formatowanie liczb zmiennoprzecinkowych (<code>_printf_float</code>, <code>_dtoa_r</code> i funkcje dużych liczb, ${KB(pfSize)}, ${pctS(pfSize / A.text)} kodu). Jeśli nie potrzebujesz <code>%f</code>, usuń <code>-u _printf_float</code> z flag linkera. Jeśli potrzebujesz, wypisuj liczby jako stałoprzecinkowe (np. <code>printf("%d.%03d", x / 1000, x % 1000)</code>): wtedy cała ta część znika.`,
+        why: `Do programu trafiło formatowanie liczb zmiennoprzecinkowych (<code>_printf_float</code>, <code>_dtoa_r</code> i funkcje dużych liczb, ${KB(pfSize)}, ${pctS(pfSize / A.text)} kodu). Jeśli nie potrzebujesz <code>%f</code>, usuń <code>-u _printf_float</code> z flag linkera i linkuj z <code>--specs=nano.specs</code> (pełny newlib dołącza <code>_dtoa_r</code> także bez <code>%f</code>). Jeśli potrzebujesz, wypisuj liczby jako stałoprzecinkowe (np. <code>printf("%d.%03d", x / 1000, x % 1000)</code> dla x ≥ 0; dla ujemnych osobno znak i <code>abs(x)</code>): wtedy cała ta część znika.`,
         fn: pf[0].name,
         addr: pf[0].addr,
         path: pf[0].path,
@@ -4713,6 +4715,17 @@
     const sdCallers = A.fns.filter((f) => !sd.includes(f) && f.calls.some((c) => sd.some((d) => d.addr === c.target)));
     const users = sdCallers.filter(userish),
       libCallers = sdCallers.filter((f) => !userish(f) && f.cat !== 'harness');
+    // FPU with double: nobody calls them, they came with the int64 → double conversion (__aeabi_l2d), which libgcc
+    // keeps in one object file with the double addition (GCC for Cortex-M55: sinf/cosf of newlib call it)
+    const cvt =
+      dpFpu && !sdCallers.length
+        ? A.fns.filter(
+            (f) => f.cat === 'lib' && [f.name, ...f.aliases].some((a) => /^__aeabi_u?l2d$|^__float(un)?didf$/.test(a)),
+          )
+        : [];
+    const cvtCallers = A.fns.filter(
+      (f) => !cvt.includes(f) && f.calls.some((c) => cvt.some((d) => d.addr === c.target)),
+    );
     // pulled in only by the harness (tests, start-up): not part of the user's firmware
     if (sdSize >= 1024 && (users.length || libCallers.length || !sdCallers.length)) {
       const names = (L) =>
@@ -4726,7 +4739,7 @@
         kind: 'rozmiar',
         impact: users.length ? 'średni' : 'mały',
         title: `Biblioteka double: ${KB(sdSize)} flash`,
-        why: `Program zawiera ${sd.length} funkcji arytmetyki double liczonej programowo (${esc(
+        why: `Program zawiera ${sd.length} ${plural(sd.length, 'funkcję', 'funkcje', 'funkcji')} arytmetyki double liczonej programowo (${esc(
           sd
             .slice(0, 4)
             .map((f) => f.name)
@@ -4736,7 +4749,15 @@
             ? ` Wywołuje je Twój kod: <code>${names(users)}</code>. Stałe z <code>f</code> i funkcje <code>…f()</code> zwykle usuwają ją w całości.`
             : libCallers.length
               ? ` Twój kod ich nie wywołuje: dołączyły je funkcje biblioteczne <code>${names(libCallers)}</code>, więc zmiana stałych w Twoim kodzie ich nie usunie.`
-              : ' Nie widać, kto je wywołuje (wywołania przez wskaźnik albo kod bez symboli). Typowe źródła: printf z <code>%f</code>, funkcje matematyczne bez sufiksu <code>f</code>, stałe bez <code>f</code>.'
+              : cvtCallers.length
+                ? ` FPU tego rdzenia liczy double sprzętowo i nikt ich nie wywołuje: trafiły do programu razem z konwersją liczby 64-bitowej na double (<code>${esc(
+                    uniq(
+                      cvt
+                        .filter((d) => cvtCallers.some((f) => f.calls.some((c) => c.target === d.addr)))
+                        .map((d) => [d.name, ...d.aliases].find((a) => /^__aeabi_/.test(a)) || d.name),
+                    ).join(', '),
+                  )}</code>), którą wywołuje <code>${names(cvtCallers)}</code>, bo biblioteka libgcc trzyma je w jednym pliku obiektowym. Stałe z <code>f</code> ich nie usuną.`
+                : ' Nie widać, kto je wywołuje (wywołania przez wskaźnik albo kod bez symboli). Typowe źródła: printf z <code>%f</code>, funkcje matematyczne bez sufiksu <code>f</code>, stałe bez <code>f</code>.'
         }`,
         // point at the first call from user code, not at the function's opening brace
         ...(users.length

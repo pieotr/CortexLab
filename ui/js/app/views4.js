@@ -8,7 +8,7 @@
     I = CL.Insights;
   const V = CL.Views;
   const esc = U.esc;
-  const { M, keysOk } = CL.ViewsHelpers;
+  const { M, keysOk, nobr } = CL.ViewsHelpers;
 
   const LEVEL = {
     2: ['bad', 'Błąd', '✕'],
@@ -65,9 +65,17 @@
       .filter((s) => s.v > 0)
       .map(
         (s) =>
-          `<span><i style="background:${s.color}"></i>${esc(s.label)} <b>${U.fmt((100 * s.v) / tot, s.v / tot < 0.1 ? 1 : 0)} %</b></span>`,
+          `<span><i style="background:${s.color}"></i>${esc(s.label)} <b>${(100 * s.v) / tot < 0.05 ? '&lt;' + U.fmt(0.1, 1) : U.fmt((100 * s.v) / tot, s.v / tot < 0.1 ? 1 : 0)} %</b></span>`,
       )
       .join('')}</div>`;
+  }
+  /** Odcinki paska „Gdzie idą cykle”: wykonanie (zawsze var(--line2)) i grupy przestojów w stałej kolejności
+   *  (rodzeństwo, np. skok i błędna predykcja, to jeden odcinek; tabela pod paskiem ma przyczyny osobno). */
+  function stallSegs(bn, bench, pre) {
+    const P = CL.Pipeline;
+    return [{ v: bn.exec, color: P.EXEC_COL, label: 'wykonanie bez przestojów' }].concat(
+      P.stallGroups(bench.reasons).map((g) => ({ v: g.cyc, color: g.color, label: pre + g.label })),
+    );
   }
   /** Pasek wartości w komórce tabeli. */
   const cellBar = (v, max, color) =>
@@ -105,7 +113,7 @@
 
   function findingHtml(f) {
     const [cls, word, ico] = LEVEL[f.level];
-    return `<li class="fnd ${cls}"><span class="fi" aria-hidden="true">${ico}</span><div><b><span class="vh">${word}: </span>${esc(f.title)}</b><p>${f.text}</p>${f.tab ? `<button class="lnk" data-fgo="${esc(f.tab)}"${f.key ? ` data-fkey="${esc(f.key)}"` : ''}>${esc(tabName(f.tab))} →</button>` : ''}</div></li>`;
+    return `<li class="fnd ${cls}"><span class="fi" aria-hidden="true">${ico}</span><div><b><span class="vh">${word}: </span>${esc(f.title)}</b><p>${f.text}</p>${f.tab ? `<button class="lnk" data-fgo="${esc(f.tab)}"${f.key ? ` data-fkey="${esc(f.key)}"` : ''}>${esc(tabName(f.tab))}</button>` : ''}</div></li>`;
   }
   const tabName = (t) => (A.TABS.find((x) => x[0] === t) || [t, t])[1];
 
@@ -117,7 +125,7 @@
       // błędy, przeciążenie przerwaniami albo program bez okna pomiaru: wyjaśnienie we wnioskach, wybór benchmarku
       // zostaje (bez niego po złym wyborze nie byłoby jak wrócić)
       const w = I.whyEmpty();
-      el.innerHTML = `<section class="band"><div class="head2"><div><p class="eyebrow">Przegląd</p><h1>${esc(w ? w.title : 'Żaden build nie dał wyniku')}</h1></div><div class="row">${benchSel()}</div></div><ul class="fnds">${fnd.map(findingHtml).join('')}</ul></section>`;
+      el.innerHTML = `<section class="band"><div class="head2"><div><p class="eyebrow">Przegląd</p><h1>${nobr(esc(w ? w.title : 'Żaden build nie dał wyniku'))}</h1></div><div class="row">${benchSel()}</div></div><ul class="fnds">${fnd.map(findingHtml).join('')}</ul></section>`;
       bindCommon(el);
       return;
     }
@@ -161,19 +169,15 @@
       .join('');
     const bn = I.bottlenecks(sel.bench, sel.core);
     const mx = I.mix(sel.bench);
-    const bnSegs = bn
-      ? [{ v: bn.exec, color: 'var(--line2)', label: 'wykonanie bez przestojów' }].concat(
-          bn.list.map((r) => ({ v: r.cyc, color: r.color, label: 'przestój: ' + r.label })),
-        )
-      : [];
+    const bnSegs = bn ? stallSegs(bn, sel.bench, 'przestój: ') : [];
     const mxSegs = mx.map((r) => ({ v: r.cyc, color: r.color, label: r.label }));
     el.innerHTML = `<section class="band">
-      <div class="head2"><div><p class="eyebrow">Przegląd</p><h1>${h1}</h1><p class="lede">${U.pl(list.length, 'build', 'buildy', 'buildów')}${spread > 1.05 ? ` (czasy od ${useUs ? U.fmtUs(f.cyc, f.mhz) : cyc(f.cyc)} do ${useUs ? U.fmtUs(rk.slowest.cyc, rk.slowest.mhz) : cyc(rk.slowest.cyc)})` : ''}, benchmark „${esc(f.bench.name)}”, ${esc([...new Set(list.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag">dane demo</span>' : ''}</p></div>
+      <div class="head2"><div><p class="eyebrow">Przegląd</p><h1>${nobr(h1)}</h1><p class="lede">${U.pl(list.length, 'build', 'buildy', 'buildów')}${spread > 1.05 ? ` (czasy od ${useUs ? U.fmtUs(f.cyc, f.mhz) : cyc(f.cyc)} do ${useUs ? U.fmtUs(rk.slowest.cyc, rk.slowest.mhz) : cyc(rk.slowest.cyc)})` : ''}, benchmark „${esc(f.bench.name)}”, ${esc([...new Set(list.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag">dane demo</span>' : ''}</p></div>
       <div class="row">${benchSel()}</div></div>
       <div class="kpis">
         <div class="kpi"><span>Najszybciej</span><b>${U.fmt(f.cyc)}</b><small>${U.plw(f.cyc, 'cykl', 'cykle', 'cykli')} · ${U.fmtUs(f.cyc, f.mhz)} przy ${f.mhz} MHz</small></div>
         <div class="kpi"><span>Najmniejszy flash</span><b>${rk.smallest ? U.fmtB(rk.smallest.flash) : '–'}</b><small>${rk.smallest ? esc(rk.smallest.label) : ''}</small></div>
-        <div class="kpi${tp < tt ? ' bad' : ''}"><span>Testy</span><b>${tt ? tp + '/' + tt : '–'}</b><small>${tt ? (tp < tt ? 'są błędy' : 'wszystkie przechodzą') : 'brak testów'}</small></div>
+        <div class="kpi${tp < tt ? ' bad' : ''}"><span>Testy</span><b>${tt ? tp + '/' + tt : '–'}</b><small>${tt ? (tp < tt ? 'są błędy' : 'wszystkie przechodzą') : 'brak testów'}${tt && list.length < S.results.order.length ? ` w ${list.length} z ${U.pl(S.results.order.length, 'buildu', 'buildów', 'buildów')}` : ''}</small></div>
         ${CL.Outputs ? CL.Outputs.kpiHtml() : ''}
         <div class="kpi${nBad ? ' warnk' : ''}"><span>Do sprawdzenia</span><b>${nBad}</b><small>${nBad ? 'błędy i ostrzeżenia poniżej' : 'nic pilnego'}</small></div>
       </div>
@@ -181,13 +185,13 @@
         <div>
           <div class="panel"><h2>Wnioski</h2><p class="sub">Od najważniejszych. Analizy pojedynczego buildu dotyczą: <b>${esc(sel.label)}</b> (zmienisz w Analizie albo klikając wiersz rankingu).</p>
             <ul class="fnds">${fnd.map(findingHtml).join('') || '<li class="fnd good"><span class="fi">✓</span><div><b>Bez uwag</b><p>Testy przechodzą, wyjścia się zgadzają, brak dużych przestojów.</p></div></li>'}</ul></div>
-          <div class="panel"><div class="row between"><h2>${esc(sel.label)} w skrócie</h2><button class="lnk" data-fgo="analiza" data-fkey="${esc(sel.key)}">pełna analiza →</button></div>
+          <div class="panel"><div class="row between"><h2>${esc(sel.label)} w skrócie</h2><button class="lnk" data-fgo="analiza" data-fkey="${esc(sel.key)}">pełna analiza</button></div>
             <h3 class="mt0">Gdzie idą cykle</h3>${stack(bnSegs, sel.bench.cycles, { aria: 'Podział cykli' })}${legend(bnSegs, sel.bench.cycles)}
             <h3 class="mt">Rodzaje instrukcji</h3>${stack(mxSegs, null, { aria: 'Rodzaje instrukcji' })}${legend(mxSegs)}</div>
         </div>
         <div class="panel"><h2>Ranking${useUs ? ' (czas, różne rdzenie)' : ''}</h2><p class="sub">${useUs ? 'Buildy mają różne rdzenie i zegary, więc porównuję czas, nie cykle.' : 'Cykle benchmarku; × to krotność najszybszego.'} Kliknij wiersz, żeby go przeanalizować. <span class="tag pareto">Pareto</span>: żaden inny build nie jest jednocześnie szybszy i mniejszy.</p>
           <div class="scroll"><table class="tbl tight rank"><thead><tr><th>build</th><th class="n">${useUs ? 'czas' : 'cykle'}</th><th${logBar ? ' class="muted" data-tip="Skala logarytmiczna: czasy różnią się ponad ×20."' : ''}>${logBar ? 'log' : ''}</th><th class="n">×</th><th class="n">flash</th><th class="n">testy</th></tr></thead><tbody>${rows}</tbody></table></div>
-          ${list.length > 16 ? `<p class="note">Pokazano 16 z ${list.length}. Wszystkie: <button class="lnk" data-go="porownanie">Porównanie →</button></p>` : ''}</div>
+          ${list.length > 16 ? `<p class="note">Pokazano 16 z ${list.length}. Wszystkie: <button class="lnk" data-go="porownanie">Porównanie</button></p>` : ''}</div>
       </div>
     </section>`;
     bindCommon(el);
@@ -235,9 +239,7 @@
     const sf = I.softFloat(m);
     const conf = I.confidence(m.core.id);
     const ks = keysOk();
-    const bnSegs = [{ v: bn.exec, color: 'var(--line2)', label: 'wykonanie bez przestojów' }].concat(
-      bn.list.map((r) => ({ v: r.cyc, color: r.color, label: r.label })),
-    );
+    const bnSegs = stallSegs(bn, b, '');
     const misCost = mis.reduce((a, x) => a + x.cost, 0);
     const ac = exp.get(expKey(m, 'align'));
     const sw = exp.get(expKey(m, 'sweep'));
@@ -247,20 +249,20 @@
     const provTot = Object.values(prov).reduce((a, x) => a + x, 0) || 1;
 
     el.innerHTML = `<section class="band">
-      <div class="head2"><div><p class="eyebrow">Analiza</p><h1>${esc(m.label)}</h1><p class="lede">${esc(m.core.name)} @ ${m.mhz} MHz · benchmark „${esc(b.name)}” · ${esc(m.v.name || m.v.id)}</p></div>
+      <div class="head2"><div><p class="eyebrow">Analiza</p><h1>${nobr(esc(m.label))}</h1><p class="lede">${esc(m.core.name)} przy ${m.mhz} MHz, benchmark „${esc(b.name)}”, wariant ${esc(m.v.id)}${m.v.name && m.v.name !== m.v.id ? `: ${esc(m.v.name)}` : ''}.</p></div>
         <div class="row"><label class="fld">Build <select id="v4Key">${ks.map((k) => `<option value="${esc(k)}"${k === m.key ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label>${benchSel()}</div></div>
       <div class="kpis">
         <div class="kpi"><span>Cykle</span><b>${U.fmt(b.cycles)}</b><small>${U.fmtUs(b.cycles, m.mhz)} przy ${m.mhz} MHz</small></div>
         <div class="kpi"><span>Instrukcje</span><b>${U.fmt(b.ins)}</b><small>${U.fmt(bn.ipc, 2)} instrukcji na cykl</small></div>
         <div class="kpi"><span>Przestoje</span><b>${U.fmt((100 * bn.stall) / (b.cycles || 1), 1)} %</b><small>${cyc(bn.stall)}</small></div>
         <div class="kpi"><span>Flash / RAM</span><b>${U.fmtB(m.flash)}</b><small>RAM ${U.fmtB(m.ram)}</small></div>
-        <div class="kpi conf-${conf.cls}"><span>Model rdzenia</span><b>${esc(conf.level)}</b><small><button class="lnk" data-jump="v4Conf">skąd te liczby? ↓</button></small></div>
+        <div class="kpi wd conf-${conf.cls}"><span>Model rdzenia</span><b>${esc(conf.level)}</b><small><button class="lnk" data-jump="v4Conf">skąd te liczby? ↓</button></small></div>
       </div>
 
       <div class="grid2 even">
         <div class="panel"><h2>Gdzie idą cykle</h2><p class="sub">Wykonanie instrukcji i przestoje potoku wg przyczyny. Przestój to cykl, w którym instrukcja czeka (na dane, wynik, pobranie kodu).</p>
           ${stack(bnSegs, b.cycles, { tall: true, aria: 'Podział cykli' })}${legend(bnSegs, b.cycles)}
-          ${bn.list.length ? `<table class="tbl tight mt"><thead><tr><th>przestój</th><th class="n">cykle</th><th class="n">%</th><th>co zrobić</th></tr></thead><tbody>${bn.list.map((r) => `<tr><td><i class="sw" style="background:${r.color}"></i>${esc(r.label)}</td><td class="n">${U.fmt(r.cyc)}</td><td class="n">${U.fmt(r.pct, 1)}</td><td class="adv">${r.advice}</td></tr>`).join('')}</tbody></table>` : '<p class="note">Brak przestojów: każda instrukcja zaczyna się zaraz po poprzedniej.</p>'}</div>
+          ${bn.list.length ? `<div class="scroll"><table class="tbl tight mt"><thead><tr><th>przestój</th><th class="n">cykle</th><th class="n">%</th><th>co zrobić</th></tr></thead><tbody>${bn.list.map((r) => `<tr><td><i class="sw" style="background:${r.color}"></i>${esc(r.label)}</td><td class="n">${U.fmt(r.cyc)}</td><td class="n">${U.fmt(r.pct, 1)}</td><td class="adv">${r.advice}</td></tr>`).join('')}</tbody></table></div>` : '<p class="note">Brak przestojów: każda instrukcja zaczyna się zaraz po poprzedniej.</p>'}</div>
         <div class="panel"><h2>Rodzaje instrukcji</h2><p class="sub">Cykle wykonania (bez przestojów) wg rodzaju instrukcji${m.core.dual ? '; rdzeń wykonuje do dwóch instrukcji w cyklu, więc suma bywa większa niż czas' : ''}.</p>
           ${stack(
             mx.map((r) => ({ v: r.cyc, color: r.color, label: r.label })),
@@ -293,7 +295,7 @@
               : ''
           }
           ${hot.list.length && hot.list[0].cat === 'harness' && hot.list[0].pct > 50 ? `<p class="note">Kod benchmarku jest wstawiony do <code>${esc(hot.list[0].name)}</code> z harnessu (LTO albo inline), więc nie ma osobnego symbolu i jego czas liczy się tutaj jako harness. Potok pokazuje te instrukcje z liniami Twojego pliku.</p>` : ''}
-          <p class="mini-go"><button class="lnk" data-pipe="1">Deasemblacja z kosztem każdej instrukcji: Potok →</button></p></div>
+          <p class="mini-go"><button class="lnk" data-pipe="1">Deasemblacja z kosztem każdej instrukcji: Potok</button></p></div>
         <div class="panel"><h2>Pętle</h2><p class="sub">Skoki wstecz w najdroższych funkcjach. Iteracje to wykonania skoku zamykającego pętlę.</p>
           ${lp.length ? `<div class="scroll"><table class="tbl tight"><thead><tr><th>funkcja</th><th>początek</th><th class="n">instr.</th><th class="n">iteracje</th><th class="n">cykli / iter.</th><th class="n">% czasu</th><th></th></tr></thead><tbody>${lp.map((l) => `<tr><td><code>${esc(l.fn)}</code></td><td><code>${hex(l.head)}</code>${l.misaligned ? ` <span class="tag warnt" data-tip="Pierwsza instrukcja pętli jest 32-bitowa i leży pod adresem 4n+2: każdy skok na początek pętli trwa o cykl dłużej${l.cost ? ` (tu ${cyc(l.cost)})` : ''}.">4n+2</span>` : ''}</td><td class="n">${l.nIns}</td><td class="n">${U.fmt(l.iters)}</td><td class="n">${l.iters ? U.fmt(l.perIter, 1) : '–'}</td><td class="n">${U.fmt(l.pct, 1)}</td><td class="wbar">${cellBar(l.cyc, lpMax)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="note">Brak pętli w najdroższych funkcjach (kod liniowy albo w pełni rozwinięty).</p>'}</div>
       </div>
@@ -303,7 +305,7 @@
           ${
             !(m.core.alignP > 0)
               ? `<p class="sub">${esc(m.core.short)}: model nie dolicza kary za skok do instrukcji pod adresem 4n+2.</p>`
-              : `<p class="sub">Skok do 32-bitowej instrukcji pod adresem 4n+2 trwa o cykl dłużej: potok musi pobrać drugie słowo, zanim zdekoduje instrukcję (TRM M4: „Pipeline reload is longer when branching to unaligned 32-bit instructions”; na NUCLEO-G474RE zmierzone także dla POP {pc}).</p>
+              : `<p class="sub">Skok do 32-bitowej instrukcji pod adresem 4n+2 trwa o cykl dłużej: potok musi pobrać drugie słowo, zanim zdekoduje instrukcję (TRM Cortex-M4, tab. 3-1: kara za skok wynosi od 1 do 3 cykli zależnie od wyrównania i szerokości instrukcji docelowej; na NUCLEO-G474RE zmierzone także dla POP {pc}).</p>
           ${
             mis.length
               ? `<p><b>${cyc(misCost)}</b> (${U.fmt((100 * misCost) / (b.cycles || 1), 2)} %) w ${mis.length} ${mis.length === 1 ? 'miejscu' : 'miejscach'}:</p><div class="scroll"><table class="tbl tight"><thead><tr><th>adres</th><th>instrukcja</th><th>funkcja</th><th>rodzaj</th><th class="n">wykonań</th><th class="n">cykli</th></tr></thead><tbody>${mis
@@ -313,7 +315,7 @@
                       `<tr><td><code>${hex(x.addr)}</code></td><td><code>${esc(x.text)}</code></td><td><code>${esc(x.fn)}</code></td><td data-tip="${esc(I.MIS_KIND[x.kind][1])}">${esc(I.MIS_KIND[x.kind][0])}</td><td class="n">${U.fmt(x.n)}</td><td class="n">${U.fmt(x.cost)}</td></tr>`,
                   )
                   .join('')}</tbody></table></div>
-              <p class="note">Jak poprawić: GCC <code>-falign-loops=4</code> wyrównuje początki pętli (przy <code>-O2</code>/<code>-O3</code>; przy <code>-Os</code> GCC ignoruje wyrównanie). Clang wyrównuje pętle domyślnie. Powroty z wywołań poprawia tylko inna kolejność kodu albo wstawienie funkcji (inline).</p>`
+              <p class="note">Jak poprawić: GCC <code>-falign-loops=4</code> wyrównuje początki pętli przy <code>-O1</code>…<code>-O3</code> (przy <code>-O0</code>, <code>-Os</code> i <code>-Oz</code> pomija tę opcję; przy <code>-Os</code> działa <code>-falign-labels=4</code> albo <code>__attribute__((aligned(4)))</code>). Clang wyrównuje pętle sam, poza <code>-Oz</code>. Powroty z wywołań poprawia tylko inna kolejność kodu albo wstawienie funkcji (inline).</p>`
               : '<p class="note">Żaden skok w tym pomiarze nie trafia na 32-bitową instrukcję pod adresem 4n+2.</p>'
           }
           ${
@@ -335,7 +337,7 @@
                                 )
                                 .join(
                                   '',
-                                )}</tbody></table><p class="note">Przesunięcie całej pętli o 2 bajty zamienia wyrównanie każdej jej instrukcji. Jeśli pętla zaczyna się pod 4n+2, zrobi to GCC <code>-falign-loops=4</code>; w innym wypadku pomoże inna kolejność kodu przed pętlą. Zysk sprawdź na płytce.</p>`
+                                )}</tbody></table><p class="note">Przesunięcie całej pętli o 2 bajty zamienia wyrównanie każdej jej instrukcji. Jeśli pętla zaczyna się pod 4n+2, zrobi to GCC <code>-falign-loops=4</code> (przy <code>-Os</code> tylko <code>-falign-labels=4</code> albo <code>__attribute__((aligned(4)))</code>); w innym wypadku pomoże inna kolejność kodu przed pętlą. Zysk sprawdź na płytce.</p>`
                             : '<p class="note">Żadna z najdroższych pętli nie zyska wyraźnie na przesunięciu o 2 bajty.</p>'
                         }`
                       : '<p class="note">W tym pomiarze żadna 32-bitowa instrukcja pamięci ani FPU nie leży pod adresem 4n+2.</p>'
@@ -346,10 +348,10 @@
           }</div>
         <div class="panel" id="v4Sweep"><h2>Co jeśli: zegar i pamięć flash</h2>${
           I.sweepFor(m)
-            ? `<p class="sub">Ten sam program przy kilku częstotliwościach z wait-states flash jak w STM32G4 (RM0440, zakres 1 boost: 0 WS do 34 MHz, potem +1 co 34 MHz), z akceleratorem ART, bez niego i z kodem w RAM. Pokazuje, kiedy wyższe taktowanie przestaje się opłacać.</p>
+            ? `<p class="sub">Ten sam program przy kilku częstotliwościach z wait-states flash jak w STM32G4 (RM0440, zakres 1 boost: 0 WS do 34 MHz, potem +1 co 34 MHz), z akceleratorem ART, bez niego i z kodem w CCM SRAM. Pokazuje, kiedy wyższe taktowanie przestaje się opłacać.</p>
           ${sw ? sweepHtml(sw, m) : '<div class="row"><button class="btn pri" id="v4SweepRun">Przelicz 8 ustawień zegara i pamięci</button><span class="muted">Kilka przebiegów emulacji; dla dużych programów może to potrwać.</span></div>'}
-          <p class="note">Pamięć flash liczy model STM32G4 (odczyt 64 bity, ART z I-cache 1 KB, bufor pobrań rdzenia), dopasowany do pomiarów na NUCLEO-G474RE. Na płytce przy 170 MHz z ART funkcje CMSIS-DSP były o 2,5–4,1 % wolniejsze niż ten model (fir +2,5 %, biquad +2,7 %, cfft +4,1 %), kernele w C o 1–13 cykli.</p>`
-            : `<p class="sub">Eksperyment liczy zegar do 170 MHz i wait-states flash STM32G4, więc pasuje tylko do rdzeni z tej rodziny (M4, M33). ${esc(m.core.short)} (${esc(m.core.family || m.core.name)}) ma inną pamięć i inne zegary: ten build liczy ${esc(memText(m.core))} przy ${m.mhz} MHz. Zegar i model pamięci zmienisz w <button class="lnk" data-go="ustawienia">Ustawieniach</button>; wybór modelu pamięci STM32G4 włączy też ten eksperyment.</p>`
+          <p class="note">Pamięć flash liczy model STM32G4 (odczyt 64 bity, ART z I-cache 1 KB, bufor pobrań rdzenia), dopasowany do pomiarów na NUCLEO-G474RE. Na płytce przy 170 MHz z ART zmiennoprzecinkowe funkcje CMSIS-DSP były o 1,8–4,1 % wolniejsze niż ten model (fir od +1,8 do +4,1 % zależnie od liczby współczynników, biquad +2,7 %, cfft +4,1 %), kernele w C o 1–13 cykli.</p>`
+            : `<p class="sub">Eksperyment liczy zegar do 170 MHz i wait-states flash STM32G4, więc pasuje do rdzeni z potokiem M4 (M4 i M33, którego model przyjmuje wartości M4). ${esc(m.core.short)} (${esc(m.core.family || m.core.name)}) ma inną pamięć i inne zegary: ten build liczy ${esc(memText(m.core))} przy ${m.mhz} MHz. Zegar i model pamięci zmienisz w <button class="lnk" data-go="ustawienia">Ustawieniach</button>; wybór modelu pamięci STM32G4 włączy też ten eksperyment.</p>`
         }</div>
       </div>
 
@@ -429,7 +431,7 @@
     const best = ok.reduce((a, p) => (p.us < a.us ? p : a));
     const maxUs = Math.max(...ok.map((p) => p.us));
     const desc = (p) =>
-      p.model === 'ideal' ? 'kod w RAM (bez wait-states)' : `flash ${p.ws} WS${p.art ? ', ART' : ', bez ART'}`;
+      p.model === 'ideal' ? 'kod w CCM SRAM (bez wait-states)' : `flash ${p.ws} WS${p.art ? ', ART' : ', bez ART'}`;
     return `<div class="scroll"><table class="tbl tight"><thead><tr><th class="n">zegar</th><th>pamięć kodu</th><th class="n">cykle</th><th class="n">czas</th><th></th><th class="n">przestoje pobrania</th></tr></thead><tbody>${pts
       .map((p) =>
         p.error

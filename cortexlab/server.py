@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import http.server
 import json
+import math
 import os
 import socketserver
+import stat
 import string
 import sys
 import traceback
@@ -21,7 +23,7 @@ from pathlib import Path
 from . import __version__, accuracy, cmsis, projects, provision, settings
 from .build import fragment_build
 from .cores import CORES
-from .jobs import JOBS, start
+from .jobs import JOBS, error_text, start
 from .paths import IS_WIN, RUNTIME_DIR, UI_DIR, WORK_DIR
 from .selftest import run_selftest
 from .toolchains import check_custom_path, detect, same_custom_path
@@ -47,6 +49,27 @@ MAX_BODY_BYTES = 64 << 20
 
 def _inside(base: Path, path: Path) -> bool:
     return path == base or base in path.parents
+
+
+def _served(base: Path, rel: str) -> Path | None:
+    """File ``rel`` under ``base`` (links resolved), or ``None`` for a path outside it, a folder or a bad name."""
+    try:
+        file = (base / rel).resolve()
+        return file if _inside(base, file) and file.is_file() else None
+    except (OSError, ValueError):  # e.g. a NUL byte in the name
+        return None
+
+
+def json_safe(obj):
+    """``obj`` with NaN and infinities replaced by ``None``: JSON has no such numbers and the browser would
+    reject the whole answer."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    return obj
 
 
 def status(refresh: bool = False) -> dict:
@@ -84,16 +107,32 @@ def windows_drives(exists=os.path.isdir) -> list[str]:
     return found
 
 
+def _is_dir(entry: Path) -> bool:
+    try:
+        return entry.is_dir()
+    except OSError:  # e.g. no permission to look at the entry
+        return False
+
+
 def list_dir(body: dict) -> dict:
     """Folder browser for the project/toolchain pickers (hidden entries are skipped)."""
     if IS_WIN and not body.get("path"):
         return {"path": "", "dirs": windows_drives(), "files": []}
-    path = Path(body.get("path") or Path.home()).expanduser().resolve()
+    path = Path(str(body.get("path") or "") or Path.home()).expanduser().resolve()
+    if not path.is_dir():
+        raise RuntimeError(f"Folder {path} nie istnieje albo nie jest folderem. Wybierz inny.")
+    try:
+        names = sorted(path.iterdir(), key=lambda e: e.name.lower())
+    except PermissionError as exc:
+        raise RuntimeError(f"Brak uprawnień do odczytu folderu {path}. Wybierz inny folder.") from exc
     dirs, files = [], []
-    for entry in sorted(path.iterdir(), key=lambda e: e.name.lower()):
+    for entry in names:
         if not entry.name.startswith("."):
-            (dirs if entry.is_dir() else files).append(entry.name)
-    is_project = (path / "CMakeLists.txt").exists() and bool(projects.find_compile_commands(path))
+            (dirs if _is_dir(entry) else files).append(entry.name)
+    try:
+        is_project = (path / "CMakeLists.txt").exists() and bool(projects.find_compile_commands(path))
+    except OSError:
+        is_project = False
     return {
         "path": str(path),
         "parent": str(path.parent),
@@ -104,10 +143,31 @@ def list_dir(body: dict) -> dict:
 
 
 def read_file(body: dict) -> dict:
-    path = Path(body["path"]).expanduser().resolve()
-    if path.stat().st_size > MAX_READ_BYTES:
-        raise RuntimeError("Plik za duży")
-    return {"path": str(path), "text": path.read_text(encoding="utf-8", errors="replace")}
+    """Text of a source file for the UI (regular files only: a FIFO or /dev/zero would block or never end).
+
+    ``probe``: the UI only tries a path from the debug info of an ELF (the file may be gone or on another computer);
+    a missing or non-regular file then gives ``{"text": None}`` instead of an error, so no failed request is logged.
+    """
+    path = Path(str(body.get("path") or "")).expanduser().resolve()
+    probe = bool(body.get("probe"))
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+        if probe:
+            return {"path": str(path), "text": None}
+        raise RuntimeError(f"Nie ma pliku {path}.") from exc
+    if not stat.S_ISREG(st.st_mode):
+        if probe:
+            return {"path": str(path), "text": None}
+        raise RuntimeError(f"{path} nie jest zwykłym plikiem.")
+    if st.st_size > MAX_READ_BYTES:
+        raise RuntimeError(f"Plik {path} jest za duży (ponad {MAX_READ_BYTES // 1_000_000} MB).")
+    with open(path, "rb") as f:
+        data = f.read(MAX_READ_BYTES + 1)
+    if len(data) > MAX_READ_BYTES:  # grew after stat()
+        raise RuntimeError(f"Plik {path} jest za duży (ponad {MAX_READ_BYTES // 1_000_000} MB).")
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")  # as read_text()
+    return {"path": str(path), "text": text}
 
 
 def add_toolchain(body: dict) -> dict:
@@ -176,6 +236,8 @@ POST_ROUTES = {
 
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "CortexLab/" + __version__
+    #: Seconds a connection may stay silent (a client that never sends its body must not hold a thread forever).
+    timeout = 300
 
     def log_message(self, fmt, *args):
         if os.environ.get("CORTEXLAB_VERBOSE"):
@@ -192,7 +254,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, obj, code: int = 200) -> None:
-        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+        try:
+            text = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+        except ValueError:  # NaN or infinity somewhere
+            text = json.dumps(json_safe(obj), ensure_ascii=False, allow_nan=False)
+        self._send(code, text.encode("utf-8"))
 
     def _text(self, code: int, text: str) -> None:
         self._send(code, text.encode(), "text/plain; charset=utf-8")
@@ -234,7 +300,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return length
 
     def _body(self, length: int) -> dict:
-        body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        except ValueError as exc:  # also UnicodeDecodeError
+            raise RuntimeError(f"treść żądania nie jest poprawnym JSON-em ({exc})") from exc
         if not isinstance(body, dict):
             raise RuntimeError("treść żądania musi być obiektem JSON")
         return body
@@ -257,17 +326,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 file = job.files.get(urllib.parse.unquote(parts[4])) if job else None
                 return self._file(Path(file)) if file else self._text(404, "not found")
             if path.startswith("/runtime/"):
-                file = (RUNTIME_DIR / urllib.parse.unquote(path[len("/runtime/") :])).resolve()
-                if RUNTIME_DIR in file.parents and file.is_file():
-                    return self._file(file, "text/plain; charset=utf-8")
-                return self._text(404, "not found")
+                file = _served(RUNTIME_DIR, urllib.parse.unquote(path[len("/runtime/") :]))
+                return self._file(file, "text/plain; charset=utf-8") if file else self._text(404, "not found")
             rel = "index.html" if path in ("/", "") else urllib.parse.unquote(path.lstrip("/"))
-            file = (UI_DIR / rel).resolve()
-            if _inside(UI_DIR, file) and file.is_file():
-                return self._file(file)
-            return self._text(404, "not found")
+            file = _served(UI_DIR, rel)
+            return self._file(file) if file else self._text(404, "not found")
         except Exception as exc:  # report, keep serving
-            return self._json({"error": str(exc)}, 500)
+            return self._json({"error": error_text(exc)}, 500)
 
     # ---- POST: API calls from the UI
     def do_POST(self):
@@ -283,7 +348,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/api/acc/blob":  # dane trybu dokładności: surowe bajty, nie JSON
                 q = urllib.parse.parse_qs(url.query)
                 data = self.rfile.read(length) if length else b""
-                offset = int((q.get("offset") or ["0"])[0])
+                try:
+                    offset = int((q.get("offset") or ["0"])[0])
+                except ValueError as exc:
+                    raise RuntimeError("niepoprawny parametr offset") from exc
                 sid = (q.get("sid") or [""])[0]
                 return self._json(accuracy.put_blob(sid, (q.get("name") or [""])[0], offset, data))
             body = self._body(length)
@@ -297,7 +365,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json({"ok": bool(job)})
             return self._json({"error": "nieznany endpoint"}, 404)
         except Exception as exc:  # errors go back to the UI as JSON
-            return self._json({"error": str(exc), "trace": traceback.format_exc()[-1500:]}, 400)
+            return self._json({"error": error_text(exc), "trace": traceback.format_exc()[-1500:]}, 400)
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -309,9 +377,14 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def bind(port: int, attempts: int = 20) -> Server:
     """Bind to the first free port in ``port … port + attempts - 1`` on 127.0.0.1."""
+    if not 1 <= port <= 65535 - attempts + 1:
+        raise OSError(f"Niepoprawny port {port}: podaj liczbę od 1 do {65535 - attempts + 1} (np. --port 8765).")
     for candidate in range(port, port + attempts):
         try:
             return Server(("127.0.0.1", candidate), Handler)
         except OSError:
             continue
-    raise OSError(f"Nie mogę otworzyć portu {port}–{port + attempts - 1}")
+    raise OSError(
+        f"Nie mogę otworzyć żadnego portu {port}–{port + attempts - 1}: są zajęte albo zablokowane. Zamknij inne "
+        "kopie CortexLab albo podaj inny port, np. python -m cortexlab --port 9100."
+    )

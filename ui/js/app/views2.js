@@ -16,14 +16,25 @@
     const vi = Math.min(S.sgVar || 0, S.variants.length - 1),
       vv = S.variants[vi];
     const profKeys = S.results ? keysOk().filter((k) => k.startsWith(vv.id + '|')) : [];
-    const profKey = profKeys.includes(S.sgProf) ? S.sgProf : profKeys.find((k) => /\|O2$/.test(k)) || profKeys[0];
+    const profKey =
+      S.sgProf === ''
+        ? ''
+        : profKeys.includes(S.sgProf)
+          ? S.sgProf
+          : profKeys.find((k) => /\|O2$/.test(k)) || profKeys[0];
+    // są wyniki: analiza rusza sama (także po nowym porównaniu albo zmianie wariantu), bez klikania „Analizuj”
+    if (S.results && (!S.suggestions || sgResFor !== S.results || S.sgFor !== vv.id)) {
+      analyzeNow(vv, profKey);
+      sgResFor = S.results;
+    }
     const list = S.suggestions;
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>Sugestie optymalizacji</h1><p class="lede">Reguły działają offline: szukają wzorców w kodzie (łańcuchy akumulacji, double zamiast float, dzielenie w pętli, aliasing, q15 MAC, zmienne „bez zapisu” przy LTO) i biorą pod uwagę profil z emulatora. Każda sugestia tworzy <b>nowy wariant</b>, więc oryginał zostaje do porównania.</p></div>
+    <div class="head2"><div><h1>Sugestie optymalizacji</h1><p class="lede">Każda sugestia tworzy <b>nowy wariant</b> kodu, więc oryginał zostaje do porównania.</p>
+    ${CL.ViewsHelpers.howTo('<p>Reguły działają offline: szukają w kodzie wzorców, które spowalniają program (łańcuchy akumulacji, double zamiast float, dzielenie w pętli, aliasing, q15 MAC, zmienne „bez zapisu” przy LTO), i biorą pod uwagę profil z emulatora: przestoje i gorące pętle wybranego buildu. Bez profilu porady i liczby cykli dotyczą rdzenia z Ustawień.</p>')}</div>
     <div class="row"><label class="fld">Wariant <select id="sgV">${S.variants.map((v, i) => `<option value="${i}"${i === vi ? ' selected' : ''}>${esc(v.id + ' · ' + v.name)}</option>`).join('')}</select></label>
     <label class="fld">Profil z buildu <select id="sgP"><option value="">bez profilu</option>${profKeys.map((k) => `<option value="${esc(k)}"${k === profKey ? ' selected' : ''}>${esc(M(k).c.label)}</option>`).join('')}</select></label>
-    <button class="btn pri" id="sgRun">Analizuj kod</button></div></div>
-    <div id="sgList">${list && S.sgCore ? `<p class="note">Porady i liczby cykli dla rdzenia ${esc(S.sgCore)}.</p>` : ''}${list ? (list.length ? list.map((s, i) => card(s, i, vv)).join('') : '<div class="emptybig"><h2>Nie znalazłem wzorców do poprawy</h2><p>Kod wygląda czysto dla tych reguł. Sprawdź jeszcze zakładkę Potok: tam widać przestoje w gorących pętlach.</p></div>') : '<div class="emptybig"><h2>Kliknij „Analizuj kod”</h2><p>Analiza bierze aktywny wariant i, jeśli jest, profil z ostatniego uruchomienia.</p></div>'}</div>
+    <button class="btn${list || S.results ? '' : ' pri'}" id="sgRun">${list || S.results ? 'Analizuj ponownie' : 'Analizuj kod'}</button></div></div>
+    <div id="sgList">${list && S.sgCore ? `<p class="note">Porady i liczby cykli dla rdzenia ${esc(S.sgCore)}.</p>` : ''}${list ? (list.length ? list.map((s, i) => card(s, i, vv)).join('') : '<div class="emptybig"><h2>Nie znalazłem wzorców do poprawy</h2><p>Kod wygląda czysto dla tych reguł. Sprawdź jeszcze zakładkę Potok: tam widać przestoje w gorących pętlach.</p></div>') : '<div class="emptybig"><h2>Kliknij „Analizuj kod”</h2><p>Analiza bierze wybrany wariant. Po porównaniu ruszy sama i weźmie pod uwagę profil z emulatora.</p></div>'}</div>
   </section>`;
     U.$('#sgV', el).onchange = (e) => {
       S.sgVar = +e.target.value;
@@ -32,19 +43,11 @@
     };
     U.$('#sgP', el).onchange = (e) => {
       S.sgProf = e.target.value;
+      analyzeNow(vv, S.sgProf);
+      A.render();
     };
     U.$('#sgRun', el).onclick = () => {
-      const pk = U.$('#sgP').value;
-      const pm = pk ? M(pk) : null;
-      // porady i liczby dla rdzenia buildu z profilem, bez profilu dla rdzenia z Ustawień; profil z wybranego benchmarku
-      const core = pm ? pm.core : A.coreFor(S.coreId);
-      S.suggestions = CL.Suggest.analyze(vv, {
-        tests: S.tests,
-        core,
-        prof: pm ? { run: pm.run, label: pm.label, bench: S.benchIdx } : null,
-      });
-      S.sgFor = vv.id;
-      S.sgCore = core.name;
+      analyzeNow(vv, U.$('#sgP').value);
       A.render();
     };
     U.$$('[data-mk]', el).forEach(
@@ -97,6 +100,20 @@
         }),
     );
   };
+  /** Wyniki, dla których sugestie policzono ostatnio sam (nowe porównanie liczy je od nowa). */
+  let sgResFor = null;
+  function analyzeNow(vv, pk) {
+    const pm = pk ? M(pk) : null;
+    // porady i liczby dla rdzenia buildu z profilem, bez profilu dla rdzenia z Ustawień; profil z wybranego benchmarku
+    const core = pm ? pm.core : A.coreFor(S.coreId);
+    S.suggestions = CL.Suggest.analyze(vv, {
+      tests: S.tests,
+      core,
+      prof: pm ? { run: pm.run, label: pm.label, bench: S.benchIdx } : null,
+    });
+    S.sgFor = vv.id;
+    S.sgCore = core.name;
+  }
   function card(s, i, vv) {
     const src = (vv.files.find((f) => f.name === s.file) || {}).code || '';
     const cls = { błąd: 'sg-bad', duży: 'sg-hi', ostrzeżenie: 'sg-warn', średni: 'sg-mid' }[s.impact] || '';
@@ -107,13 +124,15 @@
   }
 
   // =================================================================== PROJEKT
+  let scanErr = null; // komunikat ostatniego nieudanego skanowania projektu (toast do zamknięcia przy następnym)
   V.projekt = (el) => {
     const pj = S.project;
     const online = R.helper.online;
     const info = pj.info;
     el.innerHTML = `<section class="band">
-    <div class="head2"><div><h1>Firmware z płytki: rozmiar i czas</h1><p class="lede">Wskaż folder projektu: CMake (CubeMX → CMake, VS Code, CLion; <code>compile_commands.json</code> + <code>build.ninja</code>/<code>link.txt</code>), STM32CubeIDE (folder <code>Debug</code>/<code>Release</code> z <code>makefile</code>, <code>subdir.mk</code> i <code>objects.list</code>) albo Makefile z CubeMX. Flagi, include'y, linker script i rdzeń (<code>-mcpu</code>) biorę z opisu budowania. Cały firmware zbuduję w każdej konfiguracji i porównam <b>rozmiary</b>. Do pomiaru <b>czasu</b> wybierasz pliki z algorytmami: powstaje z nich osobny build benchmarkowy bez HAL.</p></div></div>
-    ${online ? '' : `<div class="callout">Ta zakładka wymaga lokalnego helpera (<code>python -m cortexlab</code>), bo korzysta z plików na dysku i z kompilatora. <button class="lnk" data-go="ustawienia">Jak uruchomić →</button></div>`}
+    <div class="head2"><div><h1>Firmware z płytki: rozmiar i czas</h1><p class="lede">Wskaż zbudowany projekt STM32: porównam <b>rozmiar</b> całego firmware'u w każdej konfiguracji i <b>czas</b> wybranych plików z algorytmami.</p>
+    ${CL.ViewsHelpers.howTo(`<p>Obsługiwane projekty: CMake (CubeMX → CMake, VS Code, CLion; <code>compile_commands.json</code> + <code>build.ninja</code>/<code>link.txt</code>), STM32CubeIDE (folder <code>Debug</code>/<code>Release</code> z <code>makefile</code>, <code>subdir.mk</code> i <code>objects.list</code>) albo Makefile z CubeMX.</p><p>Flagi, include'y, linker script i rdzeń (<code>-mcpu</code>) biorę z opisu budowania. Cały firmware buduję w każdej konfiguracji z zakładki Kod. Do pomiaru czasu wybierasz pliki z algorytmami: powstaje z nich osobny build benchmarkowy bez HAL, a brakujące symbole dostają puste stuby.</p>`, 'Jakie projekty i jak to działa')}</div></div>
+    ${online ? '' : `<div class="callout">Ta zakładka wymaga lokalnego helpera (<code>python -m cortexlab</code>), bo korzysta z plików na dysku i z kompilatora. <button class="lnk" data-go="ustawienia">Jak uruchomić helpera</button></div>`}
     <div class="panel"><div class="row"><label class="fld grow">Folder projektu <input id="pjPath" value="${esc(pj.path)}" placeholder="${navigator.platform.startsWith('Win') ? 'C:\\\\STM32\\\\moj_projekt' : '/home/ja/stm32/moj_projekt'}"></label>
       <button class="btn" id="pjBrowse"${online ? '' : ' disabled'}>Przeglądaj…</button><button class="btn pri" id="pjScan"${online ? '' : ' disabled'}>Skanuj</button></div>
       <div id="pjInfo">${info ? infoHtml(info) : '<p class="note">Projekt trzeba raz zbudować w swoim środowisku (CubeIDE: Project → Build; CMake: konfiguracja z <code>CMAKE_EXPORT_COMPILE_COMMANDS</code>, którą szablon CubeMX włącza sam). Przykłady do wypróbowania są w folderze <code>examples/</code> paczki.</p>'}</div></div>
@@ -133,6 +152,8 @@
     const scan = async () => {
       pj.path = U.$('#pjPath').value.trim();
       save();
+      if (scanErr) U.toastDrop(scanErr); // błąd poprzedniego skanowania nie zostaje obok nowego wyniku
+      scanErr = null;
       try {
         pj.info = await R.api('/api/project/scan', { path: pj.path });
         pj.files = [];
@@ -145,6 +166,7 @@
         }
         A.render();
       } catch (e) {
+        scanErr = e.message;
         U.toast(e.message, 'err');
       }
     };
@@ -199,7 +221,7 @@
         pj.bench = funcs.length ? H.newSpec(funcs[0], out) : null;
       const call = pj.bench && pj.bench.calls[0];
       U.$('#pjFn').innerHTML = funcs.length
-        ? `<label class="fld">Funkcja do pomiaru <select id="pjFnSel">${funcs.map((f) => `<option${call && f.name === call.func ? ' selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label><div class="note">${call ? call.args.map((a) => `<code>${esc(a.name)}</code>: ${a.kind === 'buf' ? esc((H.CTYPE[a.type] || '?') + '[' + a.len + '] ' + a.dir + ', ' + (a.fill || '')) : esc(a.value)}`).join(' · ') : ''}<br>Parametry zmienisz po przeniesieniu do zakładki Kod (przycisk niżej).</div><button class="lnk" id="pjToCode">Edytuj parametry i testy w zakładce Kod →</button>`
+        ? `<label class="fld">Funkcja do pomiaru <select id="pjFnSel">${funcs.map((f) => `<option${call && f.name === call.func ? ' selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label><div class="note">${call ? call.args.map((a) => `<code>${esc(a.name)}</code>: ${a.kind === 'buf' ? esc((H.CTYPE[a.type] || '?') + '[' + a.len + '] ' + a.dir + ', ' + (a.fill || '')) : esc(a.value)}`).join(' · ') : ''}<br>Parametry zmienisz po przeniesieniu do zakładki Kod (przycisk niżej).</div><button class="lnk" id="pjToCode">Edytuj parametry i testy w zakładce Kod</button>`
         : pj.files.length
           ? '<p class="muted">W wybranych plikach nie ma funkcji publicznych.</p>'
           : '';
@@ -405,18 +427,22 @@
       'divMin',
       'divMax',
     ]);
+    // górne granice pól modelu: zegar w MHz, fpOoo to przełącznik 0/1, reszta to cykle
+    const cpMax = (k) => (k === 'clockMHz' ? 2000 : k === 'fpOoo' ? 1 : 200);
     const P2 = core.m55
       ? m55Params()
       : [
           ['clockMHz', 'Zegar [MHz]', 'do przeliczenia cykli na µs'],
-          ['branchP', 'P: koszt wykonanego skoku', '1+P cykli (B, B<war>, CBZ, BL, BX LR)'],
+          ['branchP', 'P: koszt wykonanego skoku', '1+P cykli (B, B<war>, BX LR)'],
+          ['blP', 'P: BL', '1+P cykli'],
+          ['cbP', 'P: CBZ/CBNZ wykonany', '1+P cykli; 0 = jak skok B'],
           ['ldCycles', 'LDR', 'cykle pojedynczego odczytu'],
           ['ldPipelined', 'LDR po LDR', 'kolejny niezależny odczyt'],
           ['stImmCycles', 'STR', 'zapis z przesunięciem stałym'],
           ['aguPenalty', 'kara AGU', 'adres z wyniku ALU tuż przed'],
           ['mlaCycles', 'MLA', 'mnożenie z akumulacją'],
-          ['divMin', 'SDIV min', ''],
-          ['divMax', 'SDIV max', ''],
+          ['divMin', 'UDIV/SDIV min', ''],
+          ['divMax', 'UDIV/SDIV max', ''],
           ['irqEntry', 'wejście w przerwanie', 'cykle'],
           ['irqExit', 'wyjście z przerwania', 'cykle'],
           ['irqTail', 'tail-chaining', 'cykle'],
@@ -462,7 +488,7 @@
     el.innerHTML = `<section class="band">
     <div class="head2"><div><h1>Ustawienia</h1><p class="lede">Kompilator, modele rdzeni i pamięci. Zmiana modelu przelicza wyniki bez ponownej kompilacji.</p></div></div>
     <div class="grid2">
-      <div class="panel"><h2>Kompilator GCC</h2>
+      <div class="panel"><h2>Kompilator</h2>
       ${
         h.online
           ? `
@@ -472,7 +498,7 @@
         <h3 class="mt">Wskaż GCC</h3>
         <div class="row"><label class="fld grow">Ścieżka do arm-none-eabi-gcc albo folderu bin <input id="tcPath" placeholder="${st.platform === 'win32' ? 'C:\\ST\\STM32CubeIDE_1.16.0\\…\\tools\\bin' : '/opt/st/stm32cubeide/…/tools/bin'}"></label><button class="btn" id="tcBrowse">Przeglądaj…</button><button class="btn" id="tcAdd">Dodaj</button></div>
         <h3 class="mt">Pobierz GCC</h3>
-        <p class="sub">xPack GNU Arm Embedded GCC 15.2.1 (GitHub, ${esc(st.xpack || 'brak paczki dla tego systemu')}), ok. 150–300 MB, do folderu <code>toolchains/</code> obok aplikacji. Suma SHA-256 jest sprawdzana przed rozpakowaniem. Gdy GitHub jest niedostępny, aplikacja próbuje oficjalnych paczek Arm.</p>
+        <p class="sub">xPack GNU Arm Embedded GCC 15.2.1 (GitHub, ${esc(st.xpack || 'brak paczki dla tego systemu')}), ok. 150–300 MB, do folderu <code>toolchains/</code> obok aplikacji. Suma SHA-256 jest sprawdzana przed rozpakowaniem. Gdy GitHub jest niedostępny, aplikacja próbuje oficjalnych paczek Arm; ich sumę sprawdza, jeśli Arm ją publikuje (plik <code>.sha256asc</code>), a w przeciwnym razie tylko zapisuje to w logu.</p>
         <div class="row"><button class="btn pri" id="tcDl"${prov ? ' disabled' : ''}>${prov ? 'Pobieranie trwa…' : 'Pobierz GCC'}</button>${prov ? '<button class="btn" id="tcCancel">Przerwij</button>' : ''}<button class="btn" id="tcRef">Wykryj ponownie</button></div><div id="tcProg"></div>
         <h3 class="mt">Autotest kompilatora</h3>
         <p class="sub">Kompiluje program testowy dla każdego rdzenia (M0…M55, LTO, soft-float, -Ofast), uruchamia go w emulatorze i sprawdza wyniki. Pokazuje, czy kompilator, newlib-nano i libgcc działają z CortexLab.</p>
@@ -486,13 +512,13 @@
           (id) => `<option value="${id}"${id === S.coreId ? ' selected' : ''}>${esc(TMd().CORES[id].name)}</option>`,
         )
         .join('')}</select></label></div>
-        <p class="sub">${esc(core.family)} · ${core.stages} etap${core.stages > 4 ? 'ów' : 'y'} potoku${core.dual ? ', dual-issue' : core.m55 ? ', pary 16-bit, Helium (MVE)' : ''} · ${core.hasFPU ? (core.hasDP ? (core.m55 ? 'FPU SP+DP+FP16' : 'FPU SP+DP') : 'FPU SP') : 'bez FPU'} · ${core.hasDSP ? 'DSP' : 'bez DSP'} · <code>-mcpu=${esc(core.gcc.cpu)}${core.gcc.fpu ? ' -mfpu=' + esc(core.gcc.fpu) : ''}</code></p>
+        <p class="sub">${esc(core.family)} · ${core.stages} etap${core.stages > 4 ? 'ów' : 'y'} potoku${core.dual ? ', dual-issue' : core.m55 ? ', pary 16-bit, Helium (MVE)' : ''} · ${core.hasFPU ? (core.hasDP ? (core.m55 ? 'FPU SP+DP+FP16' : 'FPU SP+DP') : 'FPU SP') : 'bez FPU'} · ${core.hasDSP ? 'DSP' : 'bez DSP'} · <code class="nw">-mcpu=${esc(core.gcc.cpu)}</code>${core.gcc.fpu ? ` <code class="nw">-mfpu=${esc(core.gcc.fpu)}</code>` : ''}</p>
         <h3 class="mt">Pamięć programu</h3>
-        <div class="row memrow"><label class="fld">Model <select id="memM"><option value="ideal"${mem.model === 'ideal' ? ' selected' : ''}>idealna (RAM, trafienia ART)</option><option value="flash"${mem.model === 'flash' ? ' selected' : ''}>flash + wait-state'y + ART</option><option value="cache"${mem.model === 'cache' ? ' selected' : ''}>cache I/D (M7)</option><option value="tcm"${mem.model === 'tcm' ? ' selected' : ''}>TCM (bez oczekiwania)</option></select></label>
-        <label class="fld sm" data-tip="Model „flash”: cykle oczekiwania na odczyt z flash przy danym zegarze (np. STM32F4 przy 168 MHz: 5).">wait-states <input id="memWs" type="number" min="0" max="15" value="${mem.ws}"></label><label class="ck" data-tip="Model „flash”: akcelerator ART (bufor prefetch i cache instrukcji STM32) ukrywa większość wait-state'ów."><input type="checkbox" id="memArt"${mem.art ? ' checked' : ''}> ART</label>
-        <label class="fld sm" data-tip="Model „cache I/D” (M7): koszt chybienia w cyklach.">chybienie cache [cykle] <input id="memMiss" type="number" min="0" max="100" value="${mem.miss}"></label>${
+        <div class="row memrow"><label class="fld">Model <select id="memM"><option value="ideal"${mem.model === 'ideal' ? ' selected' : ''}>idealna (RAM, trafienia ART)</option><option value="flash"${mem.model === 'flash' ? ' selected' : ''}>flash + wait-state'y + ART</option><option value="cache"${mem.model === 'cache' ? ' selected' : ''}>cache I/D (M7, M55)</option><option value="tcm"${mem.model === 'tcm' ? ' selected' : ''}>TCM (bez oczekiwania)</option></select></label>
+        <label class="fld sm" data-tip="Model „flash”: cykle oczekiwania na odczyt z flash przy danym zegarze (np. STM32F4 przy 168 MHz: 5).">wait-states <input id="memWs" type="number" min="0" max="15" step="1" value="${mem.ws}" aria-label="wait-states flash"></label><label class="ck" data-tip="Model „flash”: akcelerator ART (bufor prefetch i cache instrukcji STM32) ukrywa większość wait-state'ów."><input type="checkbox" id="memArt"${mem.art ? ' checked' : ''}> ART</label>
+        <label class="fld sm" data-tip="Model „cache I/D” (M7, M55): koszt chybienia w cyklach.">chybienie cache [cykle] <input id="memMiss" type="number" min="0" max="100" step="1" value="${mem.miss}" aria-label="chybienie cache w cyklach"></label>${
           core.id === 'm4' && TMd().MEM_G4
-            ? `<button class="btn sm" id="memG4" data-tip="Flash STM32G4 z ART i modelem jednostki pobierania, dopasowany do pomiarów na NUCLEO-G474RE; wait-state'y według zegaru modelu (RM0440, zakres 1 boost).">STM32G4 (NUCLEO-G474RE)</button>`
+            ? `<button class="btn sm" id="memG4" data-tip="Flash STM32G4 z ART i modelem jednostki pobierania, dopasowany do pomiarów na NUCLEO-G474RE; wait-state'y według zegara modelu (RM0440, zakres 1 boost).">STM32G4 (NUCLEO-G474RE)</button>`
             : ''
         }</div>
         ${
@@ -512,19 +538,21 @@
               `<tbody><tr class="pgrp"><th colspan="2" scope="rowgroup">${esc(g.name)}</th></tr>${g.rows
                 .map(([k, l, d]) => {
                   const src = CL.Timing.provenance(core.id, k);
-                  return `<tr><td>${esc(l)} <span class="src src-${src.key}" title="źródło wartości domyślnej">${esc(src.label)}</span>${d ? `<br><small class="muted">${esc(d)}</small>` : ''}</td><td><input type="number" step="1" min="${MIN1.has(k) ? 1 : 0}" data-cp="${k}" value="${core[k]}" class="sm" aria-label="${esc(l)}"></td></tr>`;
+                  return `<tr><td>${esc(l)} <span class="src src-${src.key}" title="źródło wartości domyślnej">${esc(src.label)}</span>${d ? `<br><small class="muted">${esc(d)}</small>` : ''}</td><td><input type="number" step="1" min="${MIN1.has(k) ? 1 : 0}" max="${cpMax(k)}" data-cp="${k}" value="${core[k]}" class="sm" aria-label="${esc(l)}"></td></tr>`;
                 })
                 .join('')}</tbody>`,
           )
           .join('')}</table></div>
+        <p class="err" id="cpErr" role="alert" hidden></p>
         <div class="row"><button class="btn" id="cpReset">Przywróć wartości domyślne</button><button class="btn pri" id="cpApply">Zastosuj i przelicz</button></div>
       </div>
     </div>
-    <div class="panel"><h2>Skąd biorą się liczby</h2><p>Rdzenie M0, M0+, M3, M4 i M33 są modelowane jako potok in-order (scoreboard): instrukcja startuje, gdy wolny jest etap wykonania (i FPU, jeśli go używa), a jej argumenty są gotowe. Dla M0, M0+, M3 i M4 czasy instrukcji pochodzą z dokumentacji technicznej ARM (Technical Reference Manual), a latencje FPU M4 z modelu potoku w GCC (<code>gcc/config/arm/cortex-m4-fpu.md</code>). Model M4 sprawdzono na płytce NUCLEO-G474RE (STM32G474RE, Cortex-M4F r0p1): tam, gdzie płytka różni się od TRM (np. VSTR i VMOV między rejestrami: 1 cykl zamiast 2, POP {pc} do 32-bitowej instrukcji pod 4n+2: P = 4), model idzie za pomiarem, a parametr ma źródło <b>pomiary</b>. ARM nie publikuje czasów instrukcji dla M33, więc model używa wartości M4, także tych zmierzonych. Co płytka pokazała i czego model jeszcze nie liczy: lekcja „Co pokazała płytka NUCLEO-G474RE” (Nauka, rdzeń M4) i panel „Pewność modelu” w zakładce Analiza.</p>
+    <div class="panel"><h2>Skąd biorą się liczby</h2><p>Rdzenie M0, M0+, M3, M4 i M33 są modelowane jako potok in-order (scoreboard): instrukcja startuje, gdy wolny jest etap wykonania (i FPU, jeśli go używa), a jej argumenty są gotowe. Dla M0, M0+, M3 i M4 czasy instrukcji pochodzą z dokumentacji technicznej ARM (Technical Reference Manual), a latencje FPU M4 z TRM (tab. 7-1) i modelu potoku w GCC (<code>gcc/config/arm/cortex-m4-fpu.md</code>). Model M4 sprawdzono na płytce NUCLEO-G474RE (STM32G474RE, Cortex-M4F r0p1): tam, gdzie płytka różni się od TRM (np. VSTR i VMOV między rejestrem rdzenia a FPU: 1 cykl zamiast 2, POP {pc} do 32-bitowej instrukcji pod 4n+2: P = 4), model idzie za pomiarem, a parametr ma źródło <b>pomiary</b>. ARM nie publikuje czasów instrukcji dla M33, więc model używa wartości M4, także tych zmierzonych. Co płytka pokazała i czego model jeszcze nie liczy: lekcja „Co pokazała płytka NUCLEO-G474RE” (Nauka, rdzeń M4) i panel „Pewność modelu” w zakładce Analiza.</p>
       <p>Cortex-M7 wydaje do dwóch instrukcji na cykl. ARM nie publikuje dla niego tabel, więc reguły parowania i latencje pochodzą z niezależnych pomiarów na STM32H730, uzupełnionych modelem <code>gcc/config/arm/cortex-m7.md</code>. Kara za błędną predykcję skoku to założenie. Opóźnienie wejścia w przerwanie pochodzi z publikacji ARM; wyjście i koszt odkładania FPU to założenia.</p>
       <p>Przy każdym parametrze w tabeli obok widać źródło wartości domyślnej: <b>TRM</b>, <b>ARM</b> (inne publikacje ARM), <b>GCC</b> (model potoku), <b>pomiary</b>, <b>typowe</b> (taktowanie rodziny STM32) albo <b>założenie</b>. Trend i różnice między wariantami są wiarygodne; liczby bezwzględne sprawdzaj na płytce licznikiem <code>DWT-&gt;CYCCNT</code>. Pełna lista źródeł: <code>docs/SOURCES.md</code>.</p></div>
   </section>`;
     U.$('#coreSel', el).onchange = (e) => {
+      U.toastDrop('Popraw pol'); // prośba dotyczyła pól poprzedniego rdzenia
       S.coreId = e.target.value;
       save();
       A.render();
@@ -580,9 +608,12 @@
           },
           'Folder z arm-none-eabi-gcc (bin)',
         );
-      U.$('#tcRef', el).onclick = async () => {
-        await fetch('/api/status?refresh=1');
-        await R.probe();
+      U.$('#tcRef', el).onclick = async (ev) => {
+        const b = ev.currentTarget;
+        b.disabled = true;
+        b.textContent = 'Szukam…';
+        await R.probe(true);
+        if (!R.helper.online) U.toast(R.NET_ERROR, 'err');
         A.renderStatus();
         A.render();
       };
@@ -635,26 +666,66 @@
         }
       };
     }
+    // pola modelu: liczby całkowite w zakresie pola (min/max/step); zła wartość nie trafia do modelu
     const readCore = () => {
-      U.$$('[data-cp]', el).forEach((i) => {
-        // a negative cost, or 0 cycles for an instruction that always takes time, is not a model setting
-        core[i.dataset.cp] = Math.max(Number(i.min) || 0, Number(i.value) || 0);
+      const bad = [];
+      const val = (i, label) => {
+        const min = Number(i.min),
+          max = Number(i.max),
+          step = Number(i.step) || 1;
+        const raw = String(i.value).trim().replace(',', '.');
+        const v = raw === '' ? NaN : Number(raw);
+        const ok = Number.isInteger(v) && v >= min && v <= max && (v - min) % step === 0;
+        if (ok) i.removeAttribute('aria-invalid');
+        else i.setAttribute('aria-invalid', 'true');
+        if (!ok) {
+          bad.push({ i, label, min, max, step });
+          return null;
+        }
+        return v;
+      };
+      const cp = {};
+      U.$$('[data-cp]', el).forEach((i) => (cp[i.dataset.cp] = val(i, i.getAttribute('aria-label'))));
+      const mp = {};
+      U.$$('[data-mp]', el).forEach((i) => (mp[i.dataset.mp] = val(i, i.getAttribute('aria-label'))));
+      const ws = val(U.$('#memWs', el), "wait-state'y flash");
+      const miss = val(U.$('#memMiss', el), 'chybienie cache');
+      const msg = U.$('#cpErr', el);
+      if (bad.length) {
+        const what = bad
+          .slice(0, 4)
+          .map(
+            (b) =>
+              `${b.label}: ${b.step > 1 ? `wielokrotność ${b.step}` : 'liczba całkowita'} od ${U.fmt(b.min)} do ${U.fmt(b.max)}`,
+          )
+          .join('; ');
+        const text = `Popraw ${bad.length === 1 ? 'pole' : U.pl(bad.length, 'pole', 'pola', 'pól')} (${what}${bad.length > 4 ? '; …' : ''}). Model się nie zmienił.`;
+        if (msg) {
+          msg.textContent = text;
+          msg.hidden = false;
+        }
+        U.toast(text, 'err');
+        const first = bad[0].i;
+        const det = first.closest && first.closest('details');
+        if (det) det.open = true;
+        if (first.focus) first.focus();
+        return false;
+      }
+      if (msg) msg.hidden = true;
+      U.toastDrop('Popraw pol');
+      Object.assign(core, cp);
+      core.mem = Object.assign({}, core.mem, mp, {
+        model: U.$('#memM', el).value,
+        ws,
+        art: U.$('#memArt', el).checked,
+        miss,
       });
-      core.mem = Object.assign({}, core.mem, {
-        model: U.$('#memM').value,
-        ws: +U.$('#memWs').value,
-        art: U.$('#memArt').checked,
-        miss: +U.$('#memMiss').value,
-      });
-      U.$$('[data-mp]', el).forEach((i) => {
-        const v = Number(i.value);
-        core.mem[i.dataset.mp] = Number.isFinite(v) ? Math.min(Number(i.max), Math.max(Number(i.min), v)) : 0;
-      });
+      return true;
     };
     const g4b = U.$('#memG4', el);
     if (g4b)
       g4b.onclick = async () => {
-        readCore();
+        if (!readCore()) return;
         const f = core.clockMHz;
         core.mem = Object.assign({}, core.mem, TMd().MEM_G4, {
           ws: f <= 34 ? 0 : f <= 68 ? 1 : f <= 102 ? 2 : f <= 136 ? 3 : 4,
@@ -665,12 +736,13 @@
         U.toast(`Pamięć: STM32G4, ${core.mem.ws} WS przy ${f} MHz, ART`, 'ok');
       };
     U.$('#cpApply', el).onclick = async () => {
-      readCore();
+      if (!readCore()) return;
       save();
       await A.reanalyze();
       A.render();
     };
     U.$('#cpReset', el).onclick = async () => {
+      U.toastDrop('Popraw pol');
       S.coreModels[S.coreId] = CL.App.freshModel(S.coreId);
       save();
       await A.reanalyze();
@@ -821,13 +893,13 @@
         ? ''
         : `<details><summary>pełny log i polecenia</summary><pre class="log">${esc([it.log || '', ...(it.cmds || [])].join('\n\n'))}</pre></details>`;
       rows.push(
-        `<tr><td>${esc(EX.cfgLabel(it.cfg))}</td><td class="${ok ? 'good' : 'badt'}">${ok ? 'OK' : 'BŁĄD'}</td><td class="n">${run && run.benches[0] ? U.fmt(run.benches[0].cycles) : '–'}</td><td class="n">${sz != null ? U.fmtB(sz) : ''}</td><td><small>${esc(msg)}</small>${details}</td></tr>`,
+        `<tr><td>${esc(EX.cfgLabel(it.cfg))}</td><td class="${ok ? 'good' : 'badt'}">${ok ? 'OK' : 'błąd'}</td><td class="n">${run && run.benches[0] ? U.fmt(run.benches[0].cycles) : '–'}</td><td class="n">${sz != null ? U.fmtB(sz) : ''}</td><td><small>${esc(msg)}</small>${details}</td></tr>`,
       );
     }
     const nOk = rows.filter((r) => r.includes('>OK<')).length;
     const problem = res.toolchain.problem
       ? `<p class="err">Ten kompilator jest niekompletny: ${esc(res.toolchain.problem)}</p>`
       : '';
-    return `${problem}<p><b>${nOk}/${rows.length}</b> konfiguracji działa · ${esc(res.toolchain.banner)}</p><div class="scroll"><table class="tbl"><thead><tr><th>konfiguracja</th><th>wynik</th><th class="n">cykle</th><th class="n">flash</th><th>szczegóły</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+    return `${problem}<p>Działa <b>${nOk} z ${rows.length}</b> konfiguracji. <span class="muted">${esc(res.toolchain.banner)}</span></p><div class="scroll"><table class="tbl"><thead><tr><th>konfiguracja</th><th>wynik</th><th class="n">cykle</th><th class="n">flash</th><th>szczegóły</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
   }
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

@@ -3,7 +3,8 @@
  *   dp (M7 i M55 z FPU DP), v8m (M33, M55), v81m (Armv8.1-M: M55), mve (Helium: M55). DSP w M33 oraz FPU we wszystkich
  *   rdzeniach (także M4: wersja M4F) są opcjonalne: wybiera je producent układu. FPU w M55 ma zawsze F16, F32 i F64
  *   (TRM M55 101051, „Floating-point functionality”), Helium jest w M55 opcjonalne (MVE-I albo MVE-F).
- * cy: orientacyjne czasy wykonania w cyklach. M0/M0+/M3/M4: dokumentacja techniczna ARM (TRM) i modele potoku w GCC.
+ * cy: orientacyjne czasy wykonania w cyklach. M0/M0+/M3/M4: dokumentacja techniczna ARM (TRM) i modele potoku w GCC;
+ *   M4 dodatkowo pomiary na NUCLEO-G474RE (tam, gdzie płytka i TRM się różnią, podane są oba).
  *   M7: ARM nie publikuje tabeli; w nawiasie latencja wyniku według niezależnych pomiarów albo szacunek (opisany).
  *   M33: ARM nie publikuje tabeli; podane wartości to założenie modelu. P = koszt ponownego napełnienia potoku (1–3).
  *   M55: Arm Cortex-M55 Software Optimization Guide (tabela M55_CY niżej; w nawiasie latencja wyniku).
@@ -16,7 +17,7 @@
       m: 'MOV',
       g: 'Przesyłanie',
       isa: 'v6m',
-      syn: ['MOV{S} Rd, Rm', 'MOV{S} Rd, #imm', 'MOVS Rd, #imm8 (16-bit)'],
+      syn: ['MOV{S} Rd, Rm', 'MOVS Rd, #imm8 (16-bit)', 'MOV{S} Rd, #imm (M3+)'],
       d: 'Kopiuje wartość z innego rejestru albo stałą do rejestru docelowego. Nic nie liczy, tylko przepisuje.',
       c: 'rd = rm;',
       ex: 'movs r0, #0      @ r0 = 0 i ustaw flagi',
@@ -48,7 +49,7 @@
       m: 'MVN',
       g: 'Przesyłanie',
       isa: 'v6m',
-      syn: ['MVNS Rd, Rm (16-bit)', 'MVN{S} Rd, Rm', 'MVN{S} Rd, #imm (M3+)'],
+      syn: ['MVNS Rd, Rm (16-bit)', 'MVN{S} Rd, Rm (M3+)', 'MVN{S} Rd, #imm (M3+)'],
       d: 'Wpisuje negację bitową (wszystkie bity odwrócone).',
       c: 'rd = ~rm;',
       ex: 'mvns r1, r1',
@@ -212,7 +213,7 @@
       d: 'Mnożenie 32×32 bez znaku plus dwa niezależne dodawania 32-bitowe. Przydatne w arytmetyce dużych liczb (kryptografia).',
       c: 'uint64_t r = (uint64_t)rn*rm + lo + hi;',
       ex: 'umaal r0, r1, r2, r3',
-      cy: { m4: '1', m7: '1' },
+      cy: { m4: '1', m7: '1 (2; przez akumulator 1)' },
     },
     {
       m: 'SDIV',
@@ -353,7 +354,7 @@
       c: 'rd = (uint32_t)rm >> n;',
       ex: 'lsrs r0, r0, #4',
       f: 'N, Z, C (z S)',
-      cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
+      cy: { m0: '1', m3: '1', m4: '1', m7: '1 (jak LSL)' },
     },
     {
       m: 'ASR',
@@ -364,7 +365,7 @@
       c: 'rd = (int32_t)rm >> n;',
       ex: 'asrs r0, r0, #15   @ powrót z Q30 do Q15',
       f: 'N, Z, C (z S)',
-      cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
+      cy: { m0: '1', m3: '1', m4: '1', m7: '1 (jak LSL)' },
     },
     {
       m: 'ROR',
@@ -380,7 +381,7 @@
       c: 'rd = (rm >> n) | (rm << (32 - n));',
       ex: 'movs r1, #8\nrors r0, r1   @ obrót o 8 (M3+: ror r0, r0, #8)',
       f: 'N, Z, C (z S)',
-      cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
+      cy: { m0: '1', m3: '1', m4: '1', m7: '1 (jak LSL)' },
     },
     {
       m: 'CLZ',
@@ -505,7 +506,7 @@
       d: 'Wczytuje dwa słowa (8 bajtów) do dwóch rejestrów jedną instrukcją, np. liczbę 64-bitową albo dwie sąsiednie próbki float.',
       c: 'rt = p[0]; rt2 = p[1];',
       ex: 'ldrd r2, r3, [r0], #8',
-      cy: { m3: '3', m4: '3', m7: '1–2' },
+      cy: { m3: '3', m4: '3', m7: '1 (wynik po 3, szacunek)' },
     },
     {
       m: 'STR',
@@ -532,7 +533,7 @@
       g: 'Pamięć',
       isa: 'v6m',
       syn: [
-        'LDM Rn{!}, {lista} (M0/M0+: „!” tylko wtedy, gdy Rn nie ma na liście)',
+        'LDM Rn{!}, {lista} (M0/M0+: z „!”, gdy Rn nie ma na liście, bez „!”, gdy jest)',
         'LDMIA',
         'LDMDB Rn!, {lista} (M3+)',
       ],
@@ -555,7 +556,7 @@
       m: 'PUSH',
       g: 'Pamięć',
       isa: 'v6m',
-      syn: ['PUSH {lista}'],
+      syn: ['PUSH {lista} (M0/M0+: tylko r0–r7 i LR)'],
       d: 'Odkłada rejestry na stos (zapis pod adresem malejącym SP). Na początku funkcji zachowuje rejestry r4–r11 i LR, które funkcja nadpisze.',
       c: '/* prolog funkcji */',
       ex: 'push {r4-r7, lr}',
@@ -565,15 +566,15 @@
       m: 'POP',
       g: 'Pamięć',
       isa: 'v6m',
-      syn: ['POP {lista}', 'POP {…, pc}'],
+      syn: ['POP {lista} (M0/M0+: tylko r0–r7 i PC)', 'POP {…, pc}'],
       d: 'Zdejmuje rejestry ze stosu. POP z PC na liście to jednocześnie powrót z funkcji.',
       c: 'return;',
       ex: 'pop {r4-r7, pc}',
       cy: {
         m0: '1+N, z PC: 4+N (M0+: 3+N)',
         m3: '1+N, z PC: 1+N+P, P = 3 (jak LDR PC; założenie)',
-        m4: '1+N, z PC: 1+N+P, P = 3 (jak LDR PC; założenie)',
-        m7: '≈N/2 (jak LDM); z PC: +1, za pierwszym razem +3 (szacunek)',
+        m4: '1+N, z PC: 1+N+P, P = 3 (jak LDR PC, zgodne z pomiarem na płytce; cel 32-bit pod adresem 4n+2: +1)',
+        m7: '≈N/2 (jak LDM); z PC co najmniej 2, przy pierwszym wykonaniu co najmniej 4 (szacunek)',
       },
     },
     {
@@ -591,7 +592,7 @@
       c: 'do { v = __LDREXW(p); } while (__STREXW(v + 1, p));',
       ex: 'retry: ldrex r1, [r0]\nadds r1, #1\nstrex r2, r1, [r0]\ncmp r2, #0\nbne retry   @ CBNZ skacze tylko do przodu',
       n: 'Przerwanie (wejście i powrót z wyjątku) i CLREX kasują zaznaczenie, więc STREX po przerwaniu zawsze zwraca 1. Adres musi być wyrównany do rozmiaru dostępu, inaczej UsageFault.',
-      cy: { m3: '2 (zaraz po LDR/LDREX: 1)', m4: '2 (zaraz po LDR/LDREX: 1)', m7: '2' },
+      cy: { m3: '2 (zaraz po LDR/LDREX: 1)', m4: '2 (zaraz po LDR/LDREX: 1)', m7: '1 (2), jak LDR (szacunek)' },
     },
     {
       m: 'PLD',
@@ -626,7 +627,7 @@
         m0: '1 niewykonany, 3 wykonany',
         m3: '1 / 2 (1+P, P = 1: adres celu znany już w dekodowaniu; cel 32-bit pod adresem 4n+2: +1)',
         m4: '1 / 2 (1+P, P = 1: adres celu znany już w dekodowaniu; cel 32-bit pod adresem 4n+2: +1)',
-        m7: '1 przy trafionej predykcji (może iść w parze z inną instrukcją); błędna predykcja: kilka cykli (ARM nie podaje liczby, model: 7)',
+        m7: '1 przy trafionej predykcji (może iść w parze z inną instrukcją); błędna predykcja: kilka cykli (ARM nie podaje liczby, model: 7); skok bez warunku wykonany pierwszy raz: 3 (szacunek)',
       },
       n: 'Rozwijanie pętli zmniejsza liczbę skoków. Pętla SUBS + wykonany skok kosztuje 3 cykle na obrót na M4 i M33 z kodem pobieranym przez ICode (pomiary biblioteki modm; tyle samo liczy model M3), a 4 z kodem w SRAM pobieranym przez magistralę System (np. STM32F4, F1). Na M7 predyktor zapamiętuje skoki, więc koszt w pętli zwykle znika. M0+: wykonany skok 2 cykle.',
     },
@@ -638,7 +639,12 @@
       d: 'Wywołanie funkcji: zapisuje adres powrotu w LR i skacze. Powrót przez BX LR albo POP {pc}. Każde wywołanie to skok tam i z powrotem plus zapis/odczyt rejestrów, dlatego małe funkcje kompilator wstawia inline.',
       c: 'f();',
       ex: 'bl dot_f32',
-      cy: { m0: '4 (M0+: 3)', m3: '2 (1+P, P = 1)', m4: '2 (1+P, P = 1)', m7: 'zwykle 1–2 (szacunek)' },
+      cy: {
+        m0: '4 (M0+: 3)',
+        m3: '2 (1+P, P = 1)',
+        m4: '2 (1+P, P = 1)',
+        m7: '1, przy pierwszym wykonaniu 3 (szacunek)',
+      },
     },
     {
       m: 'BX',
@@ -652,7 +658,7 @@
         m0: '3 (M0+: 2)',
         m3: 'BX LR: 2 (P = 1; 3, gdy LR zmieniono tuż przed); BX/BLX Rm, MOV PC: 3 (P = 2)',
         m4: 'BX LR: 2 (P = 1; 3, gdy LR zmieniono tuż przed); BX/BLX Rm, MOV PC: 3 (P = 2)',
-        m7: 'zwykle 1–2 (szacunek)',
+        m7: 'BX LR: 2, przy pierwszym wykonaniu 4; BX/BLX Rm: 1, przy pierwszym wykonaniu 3 (szacunek)',
       },
     },
     {
@@ -663,7 +669,11 @@
       d: 'Skok, gdy rejestr jest zerem (CBZ) albo nie jest (CBNZ). Nie potrzebuje wcześniejszego porównania ani flag. Tylko do przodu, na krótki dystans.',
       c: 'if (r0 == 0) goto koniec;',
       ex: 'cbz r2, koniec',
-      cy: { m3: '1 / 2 (1+P, P = 1)', m4: '1 / 2 (1+P, P = 1)', m7: 'jak skok warunkowy (zależnie od predykcji)' },
+      cy: {
+        m3: '1 / 2 (1+P, P = 1)',
+        m4: '1 / 3 (wykonany: pomiar na płytce; TRM: 1+P)',
+        m7: 'jak skok warunkowy (zależnie od predykcji)',
+      },
     },
     {
       m: 'TBB',
@@ -687,7 +697,7 @@
       d: 'Wykonanie warunkowe bez skoku: następne 1–4 instrukcje wykonają się tylko, gdy warunek jest spełniony (T) albo nie (E). Zastępuje krótkie if bez opróżniania potoku.',
       c: 'x = (a > b) ? a : b;',
       ex: 'cmp r0, r1\nit lt\nmovlt r0, r1',
-      cy: { m3: '1 (0 gdy złożona z poprzednią 16-bit)', m4: '1 (0 gdy złożona)', m7: '0–1' },
+      cy: { m3: '1 (0 gdy złożona z poprzednią 16-bit)', m4: '1 (0 gdy złożona z poprzednią 16-bit)', m7: '0–1' },
       n: 'Instrukcja z niespełnionym warunkiem i tak zajmuje cykl, ale to taniej niż skok.',
     },
     // ------------------------------------------------------------ nasycanie i DSP
@@ -762,7 +772,7 @@
       d: 'Suma wartości bezwzględnych różnic czterech bajtów (SAD). Podstawa dopasowywania bloków obrazu i porównywania wzorców.',
       c: 'rd = |a0-b0| + |a1-b1| + |a2-b2| + |a3-b3|;',
       ex: 'usada8 r4, r0, r1, r4',
-      cy: { m4: '1', m7: '1' },
+      cy: { m4: '1', m7: '1 (2)' },
     },
     {
       m: 'SMLAD',
@@ -870,7 +880,7 @@
       g: 'FPU',
       isa: 'fp',
       syn: ['VFMA.F32 Sd, Sn, Sm', 'VFMS', 'VFNMA', 'VFNMS'],
-      d: 'Mnożenie z akumulacją z jednym zaokrągleniem (fused multiply-add): sd = sd + sn·sm. Dokładniejsze niż osobne VMUL+VADD. GCC tworzy ją domyślnie z a*b+c (-ffp-contract=fast w trybie GNU C i w C++). Clang dla M4 i M33 zostawia VMUL+VADD, dla M7 łączy. W C jawnie: fmaf().',
+      d: 'Mnożenie z akumulacją z jednym zaokrągleniem (fused multiply-add): sd = sd + sn·sm. Dokładniejsze niż osobne VMUL+VADD. GCC tworzy ją domyślnie z a*b+c (-ffp-contract=fast w trybie GNU C i w C++). Clang dla M4 i M33 zostawia VMUL+VADD, dla M7 i M55 łączy. W C jawnie: fmaf().',
       c: 'sd = fmaf(sn, sm, sd);',
       ex: 'vfma.f32 s0, s4, s5   @ acc += a*b',
       cy: {
@@ -928,7 +938,7 @@
       c: 'if (a < b) …',
       ex: 'vcmpe.f32 s0, s1\nvmrs APSR_nzcv, fpscr\nbmi mniej   @ a < b (BLT skoczyłby też dla NaN)',
       f: 'FPSCR.NZCV',
-      cy: { m4: '1', m7: '1' },
+      cy: { m4: '1', m7: '1 (flagi dla VMRS po 3)' },
     },
     {
       m: 'VMRS',
@@ -938,7 +948,10 @@
       d: 'Przenosi rejestr stanu FPU (flagi porównania, tryb zaokrąglania, flagi wyjątków) do rejestru ogólnego lub flag APSR i z powrotem.',
       c: '/* po porównaniu float */',
       ex: 'vmrs APSR_nzcv, fpscr',
-      cy: { m4: '1', m7: '1' },
+      cy: {
+        m4: '1 (po arytmetyce FPU czeka na jej wynik: VADD + VMRS 3, VDIV + VMRS 16, pomiar na płytce)',
+        m7: '1',
+      },
     },
     {
       m: 'VCVT',
@@ -953,7 +966,7 @@
       d: 'Konwersje: int ↔ float (z obcięciem w stronę zera, jak rzutowanie w C), float ↔ format stałoprzecinkowy Qx (jedną instrukcją, bez mnożenia przez 2ⁿ) oraz float ↔ double.',
       c: 'sd = (float)i;  i = (int32_t)f;',
       ex: 'vcvt.s32.f32 s0, s0\nvmov r0, s0',
-      cy: { m4: '1', m7: '1 (≈3, szacunek)' },
+      cy: { m4: '1 (wynik użyty od razu: +1)', m7: '1 (≈3, szacunek)' },
     },
     {
       m: 'VMOV',
@@ -978,7 +991,7 @@
       ex: 'vldr s2, [r0, #4]',
       cy: {
         m4: 'VLDR 2 (D: 3; kolejny odczyt: 1), VSTR 1 (pomiar i model GCC; TRM: 2), tuż po odczycie 0; po VFMA/VDIV czeka na FPU',
-        m7: '1 (2)',
+        m7: '1 (2); D: 2 (3)',
       },
     },
     {
@@ -989,7 +1002,7 @@
       d: 'Wczytanie / zapis kilku rejestrów FPU naraz, z przesunięciem wskaźnika. Rozwinięte pętle float czytają tak np. 4 próbki jedną instrukcją. VPUSH/VPOP zachowują rejestry s16–s31 w funkcjach.',
       c: 'a0 = p[0]; a1 = p[1]; a2 = p[2]; a3 = p[3]; p += 4;',
       ex: 'vldmia r0!, {s4-s7}',
-      cy: { m4: '1+N', m7: '≈N' },
+      cy: { m4: '1+N (N słów 32-bit)', m7: '≈N' },
     },
     {
       m: 'VSEL',
@@ -999,7 +1012,7 @@
       d: 'Wybiera jedną z dwóch liczb float zależnie od flag APSR, bez skoku i bez bloku IT. Kompilator używa jej przy wyrażeniach warunkowych na float.',
       c: 'sd = (a >= b) ? sn : sm;',
       ex: 'vcmp.f32 s0, s1\nvmrs APSR_nzcv, fpscr\nvselge.f32 s2, s0, s1',
-      cy: { m7: '1 (≈3, szacunek)', m33: '1 (założenie)' },
+      cy: { m7: '1 (1, szacunek)', m33: '1 (założenie)' },
     },
     {
       m: 'VMAXNM',
@@ -1019,17 +1032,17 @@
       d: 'Zaokrągla float do liczby całkowitej, zostawiając wynik jako float: A do najbliższej (połówki od zera, jak roundf), N do najbliższej parzystej, P w górę (ceilf), M w dół (floorf), Z w stronę zera (truncf), R i X według trybu zaokrąglania z FPSCR (nearbyintf, rintf; X zgłasza też niedokładność).',
       c: 'sd = floorf(sm);  /* VRINTM */',
       ex: 'vrintm.f32 s0, s0',
-      cy: { m7: '1 (≈3, szacunek)', m33: '1 (założenie)' },
+      cy: { m7: '1 (≈3, szacunek)', m33: '1 (wynik użyty od razu: +1; założenie)' },
     },
     {
       m: 'VCVTA',
       g: 'FPU v5',
       isa: 'fpv5',
       syn: ['VCVTA/N/P/M.S32.F32 Sd, Sm'],
-      d: 'Konwersja float → int z wybranym zaokrągleniem (zamiast obcięcia). A zaokrągla połówki od zera, jak lroundf().',
+      d: 'Konwersja float → int z wybranym zaokrągleniem (zamiast obcięcia). A zaokrągla połówki od zera, jak lroundf(); GCC zamienia lroundf() na VCVTA dopiero z -fno-math-errno, bez niego woła funkcję z biblioteki.',
       c: 'i = lroundf(f);',
       ex: 'vcvta.s32.f32 s0, s0',
-      cy: { m7: '1 (≈3, szacunek)', m33: '1 (założenie)' },
+      cy: { m7: '1 (≈3, szacunek)', m33: '1 (wynik użyty od razu: +1; założenie)' },
     },
     // ------------------------------------------------------------ Armv8.1-M i Helium (M55)
     {
@@ -1167,7 +1180,7 @@
       d: 'Działania na 4 floatach (albo 8 liczbach F16) naraz. FMA liczy a·b + c z jednym zaokrągleniem. Pojedyncza precyzja w Helium zawsze zeruje liczby subnormalne (flush-to-zero), co może dać inne bity niż wersja skalarna.',
       c: 'acc = vfmaq_f32(acc, a, b);',
       ex: 'vfma.f32 q2, q0, q1',
-      cy: { m55: '2 (wynik po 2 taktach + 2)' },
+      cy: { m55: '2 (2 takty, potok F; latencja 2)' },
     },
     // ------------------------------------------------------------ system
     {
@@ -1333,7 +1346,7 @@
       d: 'Usypia rdzeń do czasu przerwania (WFI) albo zdarzenia (WFE). Główna pętla oparta na przerwaniach powinna czekać na WFI, a nie w pustej pętli, bo to obniża pobór prądu.',
       c: '__WFI();',
       ex: 'petla: wfi\nb petla',
-      cy: { m0: '2+ (do przerwania)', m3: '1+', m4: '1+', m7: '1+' },
+      cy: { m0: '2+ (do przerwania)', m3: '1+', m4: '2+ (bez uśpienia 2: pomiar na płytce; TRM: 1+W)', m7: '1+' },
     },
     {
       m: 'CPSID',
@@ -1376,8 +1389,8 @@
       cy: {
         m0: '4 (M0+: 3)',
         m3: '1+B (B: czas bariery); ISB: B co najmniej jak odświeżenie potoku (model: 3)',
-        m4: '1+B; ISB: model 3',
-        m7: '1+ (czeka na zapisy)',
+        m4: '1+B; DSB zaraz po zapisie: 2 (pomiar na płytce); ISB: model 3',
+        m7: '1+ (czeka na zapisy; model: 1)',
       },
     },
     {
@@ -1388,7 +1401,7 @@
       d: 'TrustZone (ARMv8-M: Cortex-M33 i M55, jeśli producent włączył rozszerzenie Security): SG to brama wejścia z kodu niezaufanego do zaufanego, BXNS/BLXNS przechodzą do świata niezabezpieczonego, TT sprawdza, do której strefy należy adres. VLSTM/VLLDM zapisują i odtwarzają rejestry FPU przy wywołaniu kodu niezabezpieczonego.',
       c: '/* funkcje __attribute__((cmse_nonsecure_entry)) */',
       ex: 'sg',
-      cy: { m33: 'brak danych ARM' },
+      cy: { m33: 'brak danych ARM (model: 1)' },
     },
     {
       m: 'CLRM',
@@ -1466,7 +1479,7 @@
     UMULL: '1 (2)',
     UMLAL: '1 (2)',
     UMAAL: '1 (2)',
-    SDIV: '2–12: 4 + ⌈(różnica długości dzielnej i dzielnika) / 4⌉',
+    SDIV: '2–12 (latencja): 4 + ⌈(różnica długości dzielnej i dzielnika w bitach) / 4⌉; dzielnik dłuższy od dzielnej: 3, dzielnik 0: 2',
     CMP: ALU55,
     CMN: ALU55,
     TST: ALU55,
