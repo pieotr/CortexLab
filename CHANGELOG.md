@@ -166,6 +166,8 @@ Doszedł gotowiec q31/q15 kontra float.
   - dwa testy z wartościami zmierzonymi na płytce, których model jeszcze nie liczy (zapis do PPB, a zaraz po nim
     dostęp do SRAM1; pary LDR.W/STR.W pod adresem 4n+2), mają status `todo` z opisem potrzebnej poprawki modelu:
     uruchamiają się i pokazują wynik, ale nie oblewają przebiegu;
+  - porównanie ELF nie pisze już „Różne kompilatory” dla dwóch buildów clanga, z których jeden pochodzi od
+    dostawcy (np. „Ubuntu clang version 18.1.3” i „clang version 23.1.7”);
   - CI: gdy krok testów nie przejdzie, nazwy padających testów i komunikaty pojawiają się jako adnotacje
     w podsumowaniu przebiegu (`tools/ci_failures.py`);
   - testy: pliki nazwane od tematu, oczekiwane wartości ze specyfikacji i pomiarów, mutacje kodu wykrywane przez

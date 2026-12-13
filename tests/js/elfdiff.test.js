@@ -341,7 +341,18 @@ test(
     const R = ED.compare(side(gcc, 'gcc'), side(build(CLANG, ['-O2'], DOT), 'clang'));
     const comp = R.notes.find((n) => n.id === 'comp');
     assert.ok(comp, 'different compilers');
-    assert.match(strip(comp.html), /Różne kompilatory: GNU C\S* [\d.]+ i clang version [\d.]+/);
+    // DW_AT_producer of clang may start with the vendor: "Ubuntu clang version 18.1.3 (1ubuntu1)"
+    assert.match(strip(comp.html), /Różne kompilatory: GNU C\S* [\d.]+ i (?:\S+ )?clang version [\d.]+/);
+    // a vendor build of clang and upstream clang are the same compiler (only the version differs)
+    const vendor = (elf, v) => {
+      for (const u of elf.units || []) if (u.producer) u.producer = u.producer.replace(/^.*?clang version/, v);
+      return elf;
+    };
+    const V = ED.compare(
+      side(vendor(build(CLANG, ['-O2'], DOT), 'clang version'), 'clang'),
+      side(vendor(build(CLANG, ['-O2'], DOT), 'Ubuntu clang version'), 'ubuntu'),
+    );
+    assert.ok(!noteIds(V).includes('comp'), 'Ubuntu clang and clang: no "different compilers" note');
     assert.ok(!noteIds(R).includes('lines'), 'both have line information');
     const L = ED.compare(side(gcc, 'g'), side(build(GCC, ['-O2'], DOT, { noDebug: true }), 'no-g'));
     const n = L.notes.find((x) => x.id === 'lines');

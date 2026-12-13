@@ -1062,7 +1062,9 @@
       });
     const fa = pa.opts.comp,
       fb = pb.opts.comp;
-    if (fa && fb && fa.split(' ')[0] !== fb.split(' ')[0])
+    // the compiler family: "GNU C17 14.3.1" is GCC; clang may carry a vendor ("Ubuntu clang version 18.1.3")
+    const family = (c) => (/\bclang version\b/.test(c) ? 'clang' : c.split(' ')[0]);
+    if (fa && fb && family(fa) !== family(fb))
       out.push({
         lvl: 'info',
         id: 'comp',
