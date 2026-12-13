@@ -30,6 +30,11 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash # -eo pipefail: "cmd | tee log" fails when cmd fails
+    # A failed step also turns its failures into annotations (tools/ci_failures.py): test names and messages show in
+    # the run summary without opening the log.
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -41,15 +46,27 @@ jobs:
       - name: Install toolchains (GCC from Ubuntu, clang/LLVM for lessons and demo builds)
         run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi clang lld llvm
       - name: Python unit tests
-        run: python -m unittest discover -s tests/python -t . -v
+        run: |
+          python -m unittest discover -s tests/python -t . -v 2>&1 | tee "$RUNNER_TEMP/python.log" ||
+            { python tools/ci_failures.py "$RUNNER_TEMP/python.log" "Python unit tests"; exit 1; }
       - name: Lesson binaries are up to date
-        run: node tools/build_lessons.js && git diff --exit-code ui/js/app/lessons_data.js
+        run: |
+          { node tools/build_lessons.js && git diff --exit-code ui/js/app/lessons_data.js; } 2>&1 | tee "$RUNNER_TEMP/lessons.log" ||
+            { python tools/ci_failures.py "$RUNNER_TEMP/lessons.log" "Lesson binaries"; exit 1; }
       - name: JavaScript tests (timing model, content, emulator, decoder)
-        run: node --test tests/js/*.test.js
+        # spec for the log, TAP (one format in every Node version) for the annotations
+        run: |
+          node --test --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=tap --test-reporter-destination="$RUNNER_TEMP/js.tap" tests/js/*.test.js ||
+            { python tools/ci_failures.py "$RUNNER_TEMP/js.tap" "JavaScript tests"; exit 1; }
       - name: Firmware suite with GCC
-        run: python tests/firmware/run.py --toolchain gcc
+        run: |
+          python tests/firmware/run.py --toolchain gcc 2>&1 | tee "$RUNNER_TEMP/fw_gcc.log" ||
+            { python tools/ci_failures.py "$RUNNER_TEMP/fw_gcc.log" "Firmware GCC"; exit 1; }
       - name: Firmware suite with clang
-        run: python tests/firmware/run.py --toolchain clang --cores m0,m4,m7
+        run: |
+          python tests/firmware/run.py --toolchain clang --cores m0,m4,m7 2>&1 | tee "$RUNNER_TEMP/fw_clang.log" ||
+            { python tools/ci_failures.py "$RUNNER_TEMP/fw_clang.log" "Firmware clang"; exit 1; }
 
   standalone:
     runs-on: ubuntu-24.04

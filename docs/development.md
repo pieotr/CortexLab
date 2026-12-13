@@ -24,7 +24,12 @@ python tests/firmware/run.py --toolchain clang --cores m0,m4,m7
 ```
 
 Pliki testów nazywa się od tematu, nie od wersji. Oczekiwane wartości biorą się z dokumentacji Arm,
-pomiarów na płytce albo specyfikacji funkcji; gdy test nie przechodzi, poprawia się kod, nie test.
+pomiarów na płytce albo specyfikacji funkcji; gdy test nie przechodzi, poprawia się kod, nie test. Test z wartością
+zmierzoną na płytce, której model jeszcze nie liczy, dostaje opcję `todo` z opisem, co trzeba zmienić w kodzie
+(`{ todo: 'TODO timing.js: …' }`): `node --test` go uruchamia i pokazuje wynik, ale nie oblewa przez niego przebiegu.
+Oczekiwanej wartości się nie zmienia; po poprawce modelu `todo` się usuwa. Teraz są dwa takie testy:
+`tests/js/memory.test.js` (zapis do PPB, a zaraz po nim dostęp do SRAM1) i `tests/js/timing.test.js` (pary LDR.W/STR.W
+pod adresem 4n+2); opis obu różnic jest w [timing-model.md](timing-model.md), sekcja „Niepewności”.
 
 | Zestaw | Co sprawdza |
 |---|---|
@@ -94,6 +99,6 @@ CI sprawdza, czy `lessons_data.js` odpowiada źródłom lekcji.
 
 | Workflow | Działanie |
 |---|---|
-| `ci.yml` | lint (ESLint, Prettier, ruff), testy Pythona i JavaScript, regresja firmware z GCC i clangiem, artefakt `cortexlab.html` |
+| `ci.yml` | lint (ESLint, Prettier, ruff), testy Pythona i JavaScript, regresja firmware z GCC i clangiem, artefakt `cortexlab.html`; gdy krok testów nie przejdzie, `tools/ci_failures.py` zapisuje nazwy padających testów i komunikaty jako adnotacje w podsumowaniu przebiegu |
 | `pages.yml` | publikuje wersję jednoplikową na GitHub Pages (włącz w Settings → Pages → Source: GitHub Actions); bez włączonego Pages publikacja jest pomijana |
 | `release.yml` | po wypchnięciu tagu `v*` tworzy wydanie z plikiem HTML i archiwum źródeł |

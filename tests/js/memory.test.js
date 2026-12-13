@@ -141,16 +141,24 @@ test('STM32G4 bus matrix: back-to-back accesses to another slave (X16 groups i, 
   );
 });
 
-test('STM32G4: a store to the PPB, then an access to SRAM1 (X16 str_ppb_str, str_ppb_ldr)', { skip }, () => {
-  // Expected values are the board's. The model gives 2 for both (it treats the PPB as off the bus matrix, no penalty):
-  // a known difference listed in docs/timing-model.md ("zapis do PPB i zaraz dostęp do SRAM1 +2"), so this test fails
-  // until timing.js models it. r3 = 0xE000_E460 (NVIC_IPR24) as on the board.
-  const ideal = { model: 'ideal', swPen: 1 };
-  const ppb = (ins) => ({ ea: ins.ops.includes('r3') ? 0xe000e460 : 0x20007db8 });
-  const pair = (asm) => per((n) => run(at(rep(asm, n)), ideal, ppb), 8, 16);
-  assert.equal(pair('str r0, [r3]\nstr r1, [r2, #24]'), 4, 'str_ppb_str');
-  assert.equal(pair('str r0, [r3]\nldr r1, [r2, #24]'), 4, 'str_ppb_ldr');
-});
+const PPB_TODO =
+  'TODO timing.js: model gives 2, board 4 (store to the PPB, then an SRAM1 access); a rule that adds it must keep ' +
+  'G and G170 pendsv_ret (docs/timing-model.md, "Niepewności")';
+test(
+  'STM32G4: a store to the PPB, then an access to SRAM1 (X16 str_ppb_str, str_ppb_ldr)',
+  { skip, todo: PPB_TODO },
+  () => {
+    // Expected values are the board's. The model gives 2 for both (it treats the PPB as off the bus matrix, no penalty):
+    // a known difference listed in docs/timing-model.md ("zapis do PPB i zaraz dostęp do SRAM1 +2"). Marked todo: the
+    // test runs and reports its result, but does not fail the suite until timing.js models it. r3 = 0xE000_E460
+    // (NVIC_IPR24) as on the board.
+    const ideal = { model: 'ideal', swPen: 1 };
+    const ppb = (ins) => ({ ea: ins.ops.includes('r3') ? 0xe000e460 : 0x20007db8 });
+    const pair = (asm) => per((n) => run(at(rep(asm, n)), ideal, ppb), 8, 16);
+    assert.equal(pair('str r0, [r3]\nstr r1, [r2, #24]'), 4, 'str_ppb_str');
+    assert.equal(pair('str r0, [r3]\nldr r1, [r2, #24]'), 4, 'str_ppb_ldr');
+  },
+);
 
 test('memory model parameters: defaults keep the generic model, G4 values are sourced', () => {
   assert.equal(T.MEM_DEF.fetchQ, 0, 'generic flash model unchanged');

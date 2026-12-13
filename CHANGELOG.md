@@ -163,6 +163,11 @@ Doszedł gotowiec q31/q15 kontra float.
     z importowanego projektu; pola żądań mają sprawdzane typy; „Pobierz GCC” przyjmuje tylko wbudowane źródło;
     `malloc` po wyczerpaniu sterty zwraca NULL zamiast nadpisywać stos;
   - testy JavaScript nie zostawiają już katalogów tymczasowych (ok. 30 przy każdym `npm test`);
+  - dwa testy z wartościami zmierzonymi na płytce, których model jeszcze nie liczy (zapis do PPB, a zaraz po nim
+    dostęp do SRAM1; pary LDR.W/STR.W pod adresem 4n+2), mają status `todo` z opisem potrzebnej poprawki modelu:
+    uruchamiają się i pokazują wynik, ale nie oblewają przebiegu;
+  - CI: gdy krok testów nie przejdzie, nazwy padających testów i komunikaty pojawiają się jako adnotacje
+    w podsumowaniu przebiegu (`tools/ci_failures.py`);
   - testy: pliki nazwane od tematu, oczekiwane wartości ze specyfikacji i pomiarów, mutacje kodu wykrywane przez
     testy (aplikacja: przeżywa 14 z ok. 100 wcześniej, helper: 38 z 38 wykrytych).
 
