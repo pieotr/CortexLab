@@ -213,9 +213,10 @@ test('loops and library calls of a real trace: folded rows keep the totals', () 
   const an = P.analyze(B, { foldCall: lib });
   const callFolds = an.folds.filter((f) => f.call);
   assert.ok(callFolds.length > 100, 'soft-float calls folded');
+  // the cycles of a folded row are those of its trace rows (summed again from B.c, not from P.analyze's prefix sums)
   for (const f of an.folds.slice(0, 50)) {
-    assert.equal(f.cycSum, an.cyc[f.hi + 1] - an.cyc[f.lo]);
     assert.ok(f.lo <= f.hi);
+    assert.equal(f.cycSum, cycles(B, null, f.lo, f.hi + 1));
   }
   for (const f of callFolds.slice(0, 20)) {
     assert.ok(lib(B.a[f.lo]), 'a folded call starts at the entry of the library function');

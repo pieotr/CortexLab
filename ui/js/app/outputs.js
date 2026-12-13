@@ -134,7 +134,10 @@
       err = maxU;
       w = wU;
     }
-    const lenMismatch = o.values.length !== r.values.length;
+    // obcięte wyjście (emulator zapisuje pierwsze 100 000 wartości) ma prawdziwą długość w total: 150 000 wartości
+    // wobec 200 000 to inna liczba elementów, choć zapisane początki są równe
+    const lenOf = (x) => (x.total > x.values.length ? x.total : x.values.length);
+    const lenMismatch = lenOf(o) !== lenOf(r);
     const exact = diff === 0 && !lenMismatch;
     const pass = !lenMismatch && (exact || (tol.kind !== 'exact' && !nanMis && err <= tol.value));
     return {
@@ -172,8 +175,11 @@
     const s = compareVals(p.o, p.r, tol);
     const cls = s.lenMismatch ? 'shape' : s.exact ? 'same' : s.pass ? 'round' : fo ? 'float' : 'int';
     const res = Object.assign({ cls }, s);
-    if (s.lenMismatch)
-      res.why = `${CL.U.pl(p.o.values.length, 'element', 'elementy', 'elementów')} w tym buildzie, ${p.r.values.length} w referencji`;
+    if (s.lenMismatch) {
+      const no = p.o.total > p.o.values.length ? p.o.total : p.o.values.length,
+        nr = p.r.total > p.r.values.length ? p.r.total : p.r.values.length;
+      res.why = `${CL.U.pl(no, 'element', 'elementy', 'elementów')} w tym buildzie, ${CL.U.fmt(nr)} w referencji`;
+    }
     // różne bity przy różnicy 0: bez wyjaśnienia „|Δ| = 0” przy „float poza tolerancją” wygląda na błąd aplikacji
     else if (fo && !s.exact && s.maxAbs === 0 && !s.nanMis)
       res.why = 'te same wartości, inne bity (-0 i +0 albo NaN z innym znakiem lub ładunkiem)';
@@ -621,7 +627,7 @@
     const groups = S.results.variants
       .map((v, i) => ({ v, i, ks: keys.filter((k) => k.startsWith(v.id + '|')) }))
       .filter((g) => g.ks.length);
-    el.innerHTML = `<section class="band">
+    el.innerHTML = `<section class="band">${CL.ViewsHelpers.staleNote()}
     <div class="head2"><div><h1>${esc(h.text)}</h1><p class="lede">Każdy build i każdy wariant powinien liczyć to samo. CortexLab porównuje wyjścia z buildem referencyjnym zawsze, także bez testów: liczby całkowite domyślnie <b>dokładnie</b>, a float z <b>tolerancją ustawioną osobno dla każdego wyjścia</b> (domyślnie względna 1e-5: VFMA zamiast VMUL + VADD, inna kolejność dodawania czy soft-float mieszczą się w niej). Wyjścia to wynik i obserwowane bufory mierzonej funkcji w każdym zestawie danych, <code>CL_OUTPUT</code> z własnego harnessu oraz tekst z <code>printf</code> i pliki z <code>fopen</code>.</p></div>
       <div class="row"><label class="fld" data-tip="Build, z którym porównujemy wszystkie pozostałe. Domyślnie pierwszy wariant bez optymalizacji (-O0).">Referencja <select id="oRef">${keys.map((k) => `<option value="${esc(k)}"${k === c.ref ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div></div>
     ${c.empty ? emptyHelp() : ''}
@@ -805,7 +811,8 @@
     if (r.kind === 'file') body = fileHtml(base, cur, m, ref, sel.key === c.ref);
     else if (!cur && !base) body = '<p class="muted">Ten build nie wysłał tego wyjścia.</p>';
     else body = valuesHtml(base, cur, m, ref, sel.key === c.ref, r);
-    const cut = [cur, base].find((o) => o && o.total > o.values.length);
+    // plik i tekst printf nie mają values: notka o obcięciu dotyczy tylko wyjść z wartościami
+    const cut = r.kind === 'file' ? null : [cur, base].find((o) => o && o.values && o.total > o.values.length);
     if (cut)
       body =
         `<p class="note">Wyjście ma ${U.fmt(cut.total)} wartości; emulator zapisuje, pokazuje i porównuje pierwsze ${U.fmt(cut.values.length)}.</p>` +

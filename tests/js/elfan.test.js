@@ -8,13 +8,31 @@ const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
 const { spawnSync } = require('child_process');
-const { CL, load } = require('./helpers.js');
+const { CL, load, tmpDir } = require('./helpers.js');
 
 load(['app/elfan.js', 'demo_data.js']);
 const EA = CL.ElfAn;
 
+const demoBytes = (example, key) => zlib.gunzipSync(Buffer.from(CL.DEMO.examples[example].builds[key], 'base64'));
 function demo(example, key) {
-  return CL.ELF.parseELF(zlib.gunzipSync(Buffer.from(CL.DEMO.examples[example].builds[key], 'base64')));
+  return CL.ELF.parseELF(demoBytes(example, key));
+}
+const READELF = ['arm-none-eabi-readelf', 'readelf'].find(
+  (t) => spawnSync(t, ['--version'], { stdio: 'ignore' }).status === 0,
+);
+/** Functions of an ELF by GNU readelf -sW (an oracle independent of elf.js): FUNC symbols with a size, one per
+ *  address (aliases such as __aeabi_dadd and __adddf3 share one). */
+function readelfFuncs(bytes) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-elfan-re-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a.elf'), bytes);
+    const out = spawnSync(READELF, ['-sW', path.join(dir, 'a.elf')], { encoding: 'utf8' }).stdout;
+    const size = new Map();
+    for (const m of out.matchAll(/^\s*\d+: ([0-9a-f]+)\s+(\d+) FUNC /gm)) if (+m[2]) size.set(m[1], +m[2]);
+    return { n: size.size, bytes: [...size.values()].reduce((a, b) => a + b, 0) };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 /** Analysis with the emulator profile, as the ELF tab does for a build opened from the comparison. */
 function profiled(elf) {
@@ -110,6 +128,10 @@ test('demo build: categories, profile and soft double in a loop', () => {
   );
   const sum = Object.values(A.cats).reduce((a, c) => a + c.size, 0);
   assert.equal(sum, A.text, 'categories cover all code');
+  if (READELF) {
+    const re = readelfFuncs(demoBytes('double', 'A|O2'));
+    assert.deepEqual([A.fns.length, A.text], [re.n, re.bytes], 'functions and their bytes as readelf -sW');
+  }
   const loop = A.loops.find((L) => L.fn.name === 'rms');
   assert.ok(loop && loop.incl > loop.dyn, 'loop cost includes the soft-float calls');
   const s = A.suggestions.find((x) => x.rule === 'loop-soft-double');
@@ -135,14 +157,16 @@ test('demo build: 16-bit MAC loop on a DSP core suggests SMLAD', () => {
 
 test('demo builds: one natural loop per counted loop, hot lines inside it', () => {
   const A = profiled(demo('dot', 'A|O2'));
+  // dot_f32 has one for loop; in this build it is one conditional backward branch (GNU objdump: bne back to the
+  // unrolled body, the remainder is straight-line code)
   const loops = A.loops.filter((L) => L.fn.name === 'dot_f32' && L.dyn > 0);
-  assert.ok(loops.length >= 1);
-  for (const L of loops) assert.ok(L.ins.length > 1 && L.depth >= 1);
+  assert.equal(loops.length, 1);
+  assert.ok(loops[0].ins.length > 1 && loops[0].depth === 1);
   const hot = A.lines.filter((l) => /kod\.c$/.test(l.path)).sort((a, b) => b.dyn - a.dyn)[0];
   assert.ok(hot && hot.dyn > 0 && hot.bytes > 0, 'per-line cycles and bytes');
-  // a backward jump to a shared epilogue is not a loop
-  for (const L of A.loops)
-    assert.ok(!L.ins.some((i) => i.br === 'ret' && i.cond < 0 && !(i.itc >= 0)) || L.ins.length > 2);
+  // kod.c line 5 is the body of the loop (acc += a[i] * b[i]): its cycles are part of the loop's cycles
+  assert.equal(hot.line, 5);
+  assert.ok(hot.dyn <= loops[0].dyn, `line ${hot.dyn} cycles, loop ${loops[0].dyn}`);
 });
 
 test('demo builds: a loop takes the line of its loop statement, also when entered in the middle', () => {
@@ -164,7 +188,8 @@ test('demo builds: a loop takes the line of its loop statement, also when entere
     }
 });
 
-test('demo builds: harness functions stay harness, no suggestion points into the harness', () => {
+test('demo builds: harness functions stay harness, no suggestion points into the harness, no loop runs through a return', () => {
+  let loops = 0;
   for (const [ex, e] of Object.entries(CL.DEMO.examples))
     for (const key of Object.keys(e.builds)) {
       const elf = demo(ex, key);
@@ -173,7 +198,14 @@ test('demo builds: harness functions stay harness, no suggestion points into the
         if (/^(cl_|Reset_Handler$)/.test(f.name)) assert.equal(f.cat, 'harness', `${ex} ${key}: ${f.name}`);
       for (const s of A.suggestions)
         assert.doesNotMatch(s.path || '', /cl_harness|cl_startup|cl_main|testy\.c/, `${ex} ${key}: ${s.rule}`);
+      // a backward jump into a shared epilogue is not a loop: no loop body contains an unconditional return
+      for (const L of A.loops) {
+        loops++;
+        const ret = L.ins.find((i) => i.br === 'ret' && i.cond < 0 && !(i.itc >= 0));
+        assert.ok(!ret, `${ex} ${key}: loop at 0x${L.addr.toString(16)} in ${L.fn.name} runs through a return`);
+      }
     }
+  assert.ok(loops > 1000, `${loops} loops checked`);
 });
 
 test("function file from its own first line row: code inlined at the entry and the previous function's tail do not count", () => {
@@ -220,10 +252,18 @@ test('static estimate without a profile: nested loops weigh more, every function
   const A = EA.analyze(elf, { core: CL.Timing.CORES.m4, iters: 16 });
   assert.ok(!A.dynamic);
   for (const f of A.fns) assert.ok(f.est >= 0 && Number.isFinite(f.est), f.name);
-  const fir = A.fns.find((f) => f.cat === 'user' && f.loops.length);
-  assert.ok(fir, 'user function with loops');
-  const deep = fir.loops.reduce((a, L) => Math.max(a, L.depth), 0);
-  assert.ok(deep >= 1);
+  const fir = A.fns.find((f) => f.name === 'fir_f32');
+  assert.equal(fir.cat, 'user');
+  assert.equal(Math.max(...fir.loops.map((L) => L.depth)), 2, 'for k inside for i');
+  // user guide: a bound from an argument takes the data size N. fir_f32 has both bounds (n, taps) from arguments,
+  // so its body runs N² times: four times the N gives up to 16 times the cycles, over 8 when the N² body is at least
+  // half of the cost at N = 16 (it is: the outer loop only stores y[i]). dot_f32 has one loop: at most four times.
+  const est = (ex, fn, N) =>
+    EA.analyze(demo(ex, 'A|O2'), { core: CL.Timing.CORES.m4, iters: N }).fns.find((f) => f.name === fn).est;
+  const firRatio = est('fir', 'fir_f32', 64) / est('fir', 'fir_f32', 16),
+    dotRatio = est('dot', 'dot_f32', 64) / est('dot', 'dot_f32', 16);
+  assert.ok(firRatio > 8 && firRatio <= 16, `fir_f32 ×${firRatio}`);
+  assert.ok(dotRatio > 2 && dotRatio <= 4, `dot_f32 ×${dotRatio}`);
 });
 
 // ---------------------------------------------------------------- ELFs built here (debug info with compile units)
@@ -247,7 +287,7 @@ function buildTiny(cc, args, src, libs) {
   return CL.ELF.parseELF(fs.readFileSync(buildTinyFile(cc, args, src, libs)));
 }
 function buildTinyFile(cc, args, src, libs) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-elfan-'));
+  const dir = tmpDir('cl-elfan-');
   const files = [];
   for (const [rel, code] of Object.entries(src || SRC)) {
     const p = path.join(dir, rel);
@@ -287,6 +327,33 @@ test(
 );
 
 const HAVE_GCC = have('arm-none-eabi-gcc');
+test(
+  'small call in a loop: only calls of functions up to 48 bytes, the size as nm -S gives it',
+  { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
+  (t) => {
+    // user guide, table of rules: "BL do funkcji do 48 bajtów"; with GCC 14 clamp_a has 44 B and clamp_b 52 B
+    const file = buildTinyFile('arm-none-eabi-gcc', ['-mcpu=cortex-m4', '-mthumb', '-O2'], {
+      'call/calls.c': `#define BODY int r = v * 3 + w; if (r > 1000) r = 1000; if (r < -1000) r = -1000; r ^= w >> 3; r += (v & 7) * 5;
+__attribute__((noinline)) int clamp_a(int v, int w) { BODY return r; }
+__attribute__((noinline)) int clamp_b(int v, int w) { BODY r |= (v >> 2) & w; return r; }
+int run_a(const int *x, int n) { int s = 0; for (int i = 0; i < n; i++) s += clamp_a(x[i], i); return s; }
+int run_b(const int *x, int n) { int s = 0; for (int i = 0; i < n; i++) s += clamp_b(x[i], i); return s; }
+int main(void) { static int b[8]; return run_a(b, 8) + run_b(b, 8); }`,
+    });
+    const nm = spawnSync('arm-none-eabi-nm', ['-S', file], { encoding: 'utf8' }).stdout;
+    const size = (fn) => parseInt(nm.match(new RegExp(`^[0-9a-f]+ ([0-9a-f]+) T ${fn}$`, 'm'))[1], 16);
+    const A = EA.analyze(CL.ELF.parseELF(fs.readFileSync(file)), { core: CL.Timing.CORES.m4 });
+    for (const [caller, callee] of [
+      ['run_a', 'clamp_a'],
+      ['run_b', 'clamp_b'],
+    ]) {
+      const s = A.suggestions.find((x) => x.rule === 'loop-call' && x.fn === caller);
+      assert.equal(!!s, size(callee) <= 48, `${callee}: ${size(callee)} B`);
+      if (s) assert.match(s.why, new RegExp(`<code>${callee}</code> \\(${size(callee)} B kodu\\)`));
+    }
+    if (size('clamp_a') > 48 || size('clamp_b') <= 48) t.diagnostic('this GCC does not put the two sizes around 48 B');
+  },
+);
 test(
   'GCC -O0: recorded options are reported for the whole build',
   { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
@@ -481,7 +548,7 @@ test(
   'GCC -g0: global functions take the file of their neighbours, callbacks in user files are user code',
   { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
   () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-elfan-g0-'));
+    const dir = tmpDir('cl-elfan-g0-');
     const src = {
       'servo.c': `static int deg(int d) { return d * 11 + 500; }
 int Servo_Init(int d) { return deg(d); }
@@ -639,7 +706,7 @@ test('run-time ABI helper names (RTABI32 floating-point helpers, incl. compares 
   for (const n of ['__aeabi_uidiv', '__aeabi_idivmod', '__aeabi_uldivmod', '__udivmoddi4']) assert.match(n, S.DIV);
 });
 
-test('analysis in steps: the same result as analyze(), progress only grows, the steps are short', () => {
+test('analysis in steps: the same result as analyze(), progress only grows, over 3 steps per function', () => {
   const elf = demo('fir', 'A|O2');
   const core = CL.Timing.CORES[EA.coreIdFor(elf)];
   const it = EA.analyzeSteps(elf, { core, iters: 16 });

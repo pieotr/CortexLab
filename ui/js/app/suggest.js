@@ -700,7 +700,8 @@
     const funcs = b ? b.profile || [] : run.funcs || [];
     const tot = (b ? b.cycles : run.cycles) || 1;
     const reasons = b ? b.reasons || {} : (run.summary && run.summary.reasons) || {};
-    const scope = b ? `benchmarku „${U.esc(b.name)}”` : 'całego przebiegu programu (brak benchmarku)';
+    // scope idzie tylko do tytułu, który widok escapuje sam (views2.js); where idzie do HTML treści
+    const scope = b ? `benchmarku „${b.name}”` : 'całego przebiegu programu (brak benchmarku)';
     const where = `Build ${U.esc(prof.label || '')}, ${b ? 'benchmark „' + U.esc(b.name) + '”' : 'cały przebieg programu: start, testy i wyjście też się liczą'}.`;
     const k = core,
       cn = cname(k);
@@ -753,13 +754,30 @@
     const plc = (n) => U.plw(n, 'cykl', 'cykle', 'cykli');
     // double on the FPU of this core takes the FPU for several cycles (Cortex-M55: VFMA.F64 23)
     const dpBusy = k.hasDP && Math.max(k.dpAddOcc || 1, k.dpMulOcc || 1, k.dpMacOcc || 1) > 1;
+    // which long FPU instructions really ran (cycles by instruction class); without the classes: all candidates
+    const cls = (b ? b.classes : run.summary && run.summary.classes) || null;
+    const fpDiv = !cls || cls.fpdiv > 0,
+      fpMac = k.fpMacOcc > 1 && (!cls || cls.fpmac > 0);
+    const busyBy = [
+      fpMac ? `VFMA/VMLA (${k.fpMacOcc} ${plc(k.fpMacOcc)})` : '',
+      fpDiv ? `VDIV/VSQRT (${k.fpDivOcc} ${plc(k.fpDivOcc)})` : '',
+      dpBusy
+        ? `działania na double, jeśli kod ich używa (VADD.F64 ${k.dpAddOcc} ${plc(k.dpAddOcc)}, VMUL.F64 ${k.dpMulOcc}, VFMA.F64 ${k.dpMacOcc})`
+        : '',
+    ].filter(Boolean);
+    const busyFix = [
+      fpDiv ? 'Zastąp dzielenie mnożeniem przez odwrotność.' : '',
+      dpBusy ? 'Double tam, gdzie wystarczy, zamień na float.' : '',
+      // measured in the model (dot product, M4F): 4 accumulators 1502 → 1438 cycles, 1 accumulator 2054 → 2310
+      fpMac
+        ? 'Przy kilku niezależnych akumulatorach pomaga <code>-ffp-contract=off</code> (VMUL + VADD zamiast VFMA, każda zajmuje FPU 1 cykl; wynik może różnić się na ostatnich bitach). Przy jednym akumulatorze ta opcja spowalnia.'
+        : '',
+    ].filter(Boolean);
     const tips = {
       fpu: 'Wyniki FPU są używane natychmiast. Rozbij akumulację na kilka niezależnych zmiennych albo przeplataj niezależne obliczenia.',
-      'fpu-busy': `FPU ${cn} jest zajęte przez długie instrukcje: ${k.fpMacOcc > 1 ? `VFMA/VMLA (${k.fpMacOcc} ${plc(k.fpMacOcc)}), ` : ''}VDIV/VSQRT (${k.fpDivOcc} ${plc(k.fpDivOcc)})${
-        dpBusy
-          ? `, a także działania na double (VADD.F64 ${k.dpAddOcc} ${plc(k.dpAddOcc)}, VMUL.F64 ${k.dpMulOcc}, VFMA.F64 ${k.dpMacOcc})`
-          : ''
-      }. Zastąp dzielenie mnożeniem przez odwrotność${dpBusy ? ', a double tam, gdzie wystarczy, zamień na float' : ''}.${k.fpMacOcc > 1 ? ' Przy łańcuchu VFMA rozważ VMUL+VADD z kilkoma akumulatorami.' : ''}`,
+      'fpu-busy': busyBy.length
+        ? `FPU ${cn} jest zajęte przez długie instrukcje: ${busyBy.join(', ')}. ${busyFix.join(' ')}`.trim()
+        : `FPU ${cn} jest zajęte przez poprzednią instrukcję FPU (np. przesłanie VMOV między rejestrami rdzenia i FPU).`,
       branch: `Dużo cykli traci się na skokach (${k.arch === 'v6m' ? `${1 + k.branchP} cykle` : v7pipe ? '1+P, czyli 2–4 cykle' : 'kilka cykli'} za każdy wykonany skok). Rozwiń pętlę albo wyciągnij warunki przed pętlę.`,
       mispredict:
         'Skoki są źle przewidywane: warunki zależne od danych. Pomaga kod bez skoków (wyrażenia warunkowe kompilowane do IT/VSEL, min/max) albo wyciągnięcie warunku przed pętlę.',

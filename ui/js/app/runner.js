@@ -180,7 +180,13 @@
     let error = r.error;
     if (run && !run.ok) error = run.halted.msg || 'Zatrzymano: ' + run.halted.kind;
     if (run) R.groupBenches(run);
-    return { elf, size, run, error };
+    // kod wyjścia ≠ 0 to w C porażka programu (C11 7.22.4.4; abort() w newlib kończy się _exit(1)): pomiary zostają,
+    // ale użytkownik musi o tym wiedzieć
+    const code = run && run.ok && run.halted.kind === 'exit' ? run.halted.code : 0;
+    const warn = code
+      ? `Program zakończył się kodem ${code} (exit(${code}), abort() albo niespełniony assert): sprawdź wyjście programu.`
+      : null;
+    return { elf, size, run, error, warn };
   }
   /** Uruchom ELF i policz metryki. */
   R.analyze = (bytes, core, opts) => {
@@ -373,7 +379,7 @@
   }
   /** Jak R.traceSpan, ale w wątku roboczym (bytes: plik ELF, key: klucz buildu do pamięci podręcznej wątku).
    *  Nowe żądanie przerywa poprzednie: jego obietnica kończy się {stale: true}. Zwraca Promise wyniku R.traceSpan
-   *  (bez halted) albo {trace: null, ms, error}. */
+   *  ({trace, ms, halted}) albo {trace: null, ms, error}. */
   R.traceSpanAsync = (elf, core, spec, bytes, key) => {
     const sync = () => {
       try {
@@ -398,7 +404,7 @@
         if (!d) resolve(sync());
         else if (d.stale) resolve({ stale: true });
         else if (d.error) resolve({ trace: null, ms: d.ms || 0, error: d.error });
-        else resolve({ trace: d.trace ? CL.Machine.TraceBuf.unpack(d.trace) : null, ms: d.ms });
+        else resolve({ trace: d.trace ? CL.Machine.TraceBuf.unpack(d.trace) : null, ms: d.ms, halted: d.halted });
       });
       const opts = Object.assign({ maxIns: 40e6 }, runOpts.get(elf) || {}, { core });
       delete opts.trace;
@@ -573,7 +579,6 @@
     return 2 ** (e - 52);
   }
   R.ulpAt64 = ulpAt64;
-  const isFloatT = (t) => t === 'f32' || t === 'f64';
   /** Różnica dwóch wyjść (wartości po kolei). Typ float: ULP względem typu bieżącego wyjścia. */
   function cmpValues(o, r) {
     let maxAbs = 0,
@@ -624,22 +629,9 @@
       return r ? Object.assign({ name: o.name }, cmpValues(o, r)) : { name: o.name, missing: true };
     });
 
-  // ---- spójność wyjść między buildami i wariantami (bez pisania testów)
+  // ---- pary wyjść i porównanie wydruków między buildami (zakładka Wyjścia)
   /** Ile ULP skali wyjścia uznajemy za zwykłe zaokrąglenia (FMA, kolejność dodawania, soft vs FPU). */
   R.OUT_TOL = 16;
-  /** Klasy od najlepszej do najgorszej. level: 0 = zgodne, 1 = do sprawdzenia, 2 = błąd. */
-  R.OUT_CLASS = {
-    same: { level: 0, sym: '=', label: 'identyczne bit w bit' },
-    round: { level: 0, sym: '≈', label: 'float: różnica w granicach zaokrągleń' },
-    skip: { level: 0, sym: '·', label: 'nie do porównania (inny typ albo brak odpowiednika)' },
-    float: { level: 1, sym: '≉', label: 'float: różnica większa niż zaokrąglenia' },
-    text: { level: 2, sym: '≠', label: 'inny tekst' },
-    int: { level: 2, sym: '≠', label: 'liczby całkowite różnią się' },
-    shape: { level: 2, sym: '✗', label: 'brak wyjścia albo inna liczba elementów' },
-  };
-  const RANK = ['same', 'round', 'skip', 'float', 'text', 'shape', 'int'];
-  R.worstClass = (list) => list.reduce((w, c) => (RANK.indexOf(c) > RANK.indexOf(w) ? c : w), 'same');
-
   const argOf = (name) => String(name).split('→').pop().trim();
   /** Pary wyjść: po nazwie, potem po nazwie parametru (część po „→”, gdy warianty mają inne nazwy funkcji),
    *  na końcu po kolejności. how: name | arg | pos | extra (brak w referencji) | missing (brak w buildzie). */
@@ -668,27 +660,6 @@
       if (!used.has(k)) pairs.push({ o: null, r, ri: k, how: 'missing' });
     });
     return pairs.sort((a, b) => a.ri - b.ri);
-  };
-
-  /** Klasa jednej pary wyjść. Całkowite muszą być identyczne; float może się różnić o zaokrąglenia. */
-  R.classifyPair = (p, tol) => {
-    tol = tol == null ? R.OUT_TOL : tol;
-    if (!p.o) return { cls: 'shape', why: 'tego wyjścia nie ma w buildzie' };
-    if (!p.r) return { cls: 'skip', why: 'brak odpowiednika w referencji' };
-    const fo = isFloatT(p.o.type),
-      fr = isFloatT(p.r.type);
-    if (fo !== fr)
-      return {
-        cls: 'skip',
-        why: `inny typ (${p.r.type} w referencji, ${p.o.type} tutaj), wartości nie są porównywane`,
-      };
-    const s = cmpValues(p.o, p.r);
-    let cls;
-    if (s.lenMismatch) cls = 'shape';
-    else if (s.exact) cls = 'same';
-    else if (!fo) cls = 'int';
-    else cls = !s.nanMis && s.scaleUlp <= tol ? 'round' : 'float';
-    return Object.assign({ cls }, s);
   };
 
   const NUM_RE = /[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|[-+]?(?:nan|inf(?:inity)?)\b/gi;
@@ -748,85 +719,6 @@
     }
     const cls = ints ? 'int' : maxRel ? 'float' : 'round';
     return Object.assign({ cls, ints, floats, maxRel }, out);
-  };
-
-  /** Spójność wyjść wszystkich buildów.
-   *  builds: [{key, variant, outputs, files}] (tylko udane), refKey: build referencyjny.
-   *  Zwraca wiersze (wyjścia referencji + dodatkowe), komórki dla każdego buildu, podsumowanie wariantów. */
-  R.outputConsistency = (builds, refKey, tol) => {
-    const byKey = new Map(builds.map((b) => [b.key, b]));
-    const ref = byKey.get(refKey) || builds[0];
-    if (!ref) return null;
-    const rows = [];
-    const rowOf = (kind, name, type) => {
-      let i = rows.findIndex((r) => r.kind === kind && r.name === name);
-      if (i < 0) i = rows.push({ kind, name, type }) - 1;
-      return i;
-    };
-    (ref.outputs || []).forEach((o) => rowOf('out', o.name, o.type));
-    (ref.files || []).forEach((f) => rowOf('file', f.name, 'text'));
-    const cmpBuild = (b, r) => {
-      const cells = [];
-      for (const p of R.pairOutputs(r.outputs || [], b.outputs || [])) {
-        const c = R.classifyPair(p, tol);
-        const nm = p.r ? p.r.name : p.o.name;
-        cells.push(Object.assign(c, { how: p.how, name: p.o ? p.o.name : nm, refName: p.r && p.r.name, kind: 'out' }));
-      }
-      const rf = r.files || [],
-        bf = b.files || [];
-      for (const f of rf) {
-        const g = bf.find((x) => x.name === f.name);
-        cells.push(
-          g
-            ? Object.assign(R.compareText(f.text, g.text, tol), { name: f.name, refName: f.name, kind: 'file' })
-            : { cls: 'shape', why: 'program nie utworzył tego pliku', name: f.name, refName: f.name, kind: 'file' },
-        );
-      }
-      for (const g of bf)
-        if (!rf.some((x) => x.name === g.name))
-          cells.push({ cls: 'skip', why: 'pliku nie ma w referencji', name: g.name, kind: 'file' });
-      return cells;
-    };
-    const cells = new Map();
-    for (const b of builds) {
-      const list = b.key === ref.key ? null : cmpBuild(b, ref);
-      const row = new Map();
-      if (list)
-        for (const c of list) {
-          const i = rowOf(c.kind, c.refName || c.name, c.type || c.refType || 'text');
-          row.set(i, c);
-        }
-      else rows.forEach((r, i) => row.set(i, { cls: 'same', ref: true, kind: r.kind, name: r.name }));
-      const cs = [...row.values()];
-      cells.set(b.key, { row, cls: cs.length ? R.worstClass(cs.map((c) => c.cls)) : 'same', none: !cs.length });
-    }
-    // warianty: konfiguracje między sobą (względem buildu wariantu z konfiguracją referencji) i względem referencji
-    const refCfg = ref.key.split('|')[1];
-    const variants = [];
-    for (const vid of [...new Set(builds.map((b) => b.variant))]) {
-      const own = builds.filter((b) => b.variant === vid);
-      const vref = own.find((b) => b.key.split('|')[1] === refCfg) || own[0];
-      const inner = own
-        .filter((b) => b !== vref)
-        .map((b) => {
-          const cs = cmpBuild(b, vref);
-          return { key: b.key, cls: cs.length ? R.worstClass(cs.map((c) => c.cls)) : 'same' };
-        });
-      variants.push({
-        id: vid,
-        ref: vref.key,
-        n: own.length,
-        inner: inner.length ? R.worstClass(inner.map((x) => x.cls)) : 'same',
-        innerBad: inner.filter((x) => R.OUT_CLASS[x.cls].level > 0).map((x) => x.key),
-        vsRef: cells.get(vref.key).cls,
-      });
-    }
-    const count = {};
-    for (const [, c] of cells) count[c.cls] = (count[c.cls] || 0) + 1;
-    let maxUlp = 0;
-    for (const c of cells.values())
-      for (const x of c.row.values()) if (x.cls === 'round') maxUlp = Math.max(maxUlp, x.scaleUlp || 0);
-    return { ref: ref.key, rows, cells, variants, count, maxUlp, empty: !rows.length };
   };
 
   CL.Runner = R;

@@ -184,6 +184,10 @@
   // ---- weryfikacja ---------------------------------------------------------------
   function verify(ref, b, tol) {
     if (!b.run || b.error) return { ok: false, why: b.error || 'brak wyniku' };
+    // 0 cycles in the measurement window: the compiler removed the measured code, the candidate is not "the fastest"
+    const bc = b.run.benches && b.run.benches[0];
+    if (bc && !(bc.cycles > 0))
+      return { ok: false, why: 'pusty pomiar: 0 cykli w oknie benchmarku (kompilator usunął mierzony kod)' };
     const tf = b.run.tests.filter((t) => !t.pass);
     if (tf.length) return { ok: false, why: 'testy: ' + tf.map((t) => t.name).join(', ') };
     if (!ref) return { ok: true, maxRel: 0 };
@@ -212,7 +216,10 @@
       ? { ok: true, maxRel: worst, maxAbs: worstAbs }
       : {
           ok: false,
-          why: `wynik różni się o ${U.fmt(worst * 100, 4)}% (limit ${U.fmt(tol * 100, 4)}%)`,
+          // NaN or an infinity on one side only gives an infinite difference ("∞%" says nothing)
+          why: Number.isFinite(worst)
+            ? `wynik różni się o ${U.fmt(worst * 100, 4)}% (limit ${U.fmt(tol * 100, 4)}%)`
+            : 'wynik ma NaN albo nieskończoność tam, gdzie referencja ma inną wartość',
           maxRel: worst,
         };
   }
@@ -305,7 +312,7 @@
         const vf = H.variantFiles(v, S.bench, S.tests, null);
         return { id: v.id, name: v.name, files: vf.files, only: use.filter((p) => p[0] === v).map((p) => p[1].id) };
       });
-      log(`${stage}: ${use.length} buildów…`);
+      log(`${stage}: ${U.pl(use.length, 'build', 'buildy', 'buildów')}…`);
       const res = await R.buildFragment(
         req,
         cs,
@@ -421,7 +428,9 @@
     }
     // ranking
     const { ok, ranking: fits, pareto } = O.rank(cand, refs, opts);
-    log(`Gotowe: ${builds} buildów, ${ok.length} poprawnych kandydatów.`);
+    log(
+      `Gotowe: ${U.pl(builds, 'build', 'buildy', 'buildów')}, ${U.pl(ok.length, 'poprawny kandydat', 'poprawnych kandydatów', 'poprawnych kandydatów')}.`,
+    );
     return { cand, ranking: fits, pareto, refs, builds, budget, toolchain: tc, cores };
   };
 

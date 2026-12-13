@@ -3,7 +3,9 @@
 Każda liczba w modelach czasowych, lekcjach i opisie instrukcji pochodzi z jednego z poniższych źródeł albo jest
 oznaczona jako założenie modelu. W Ustawieniach przy każdym parametrze rdzenia widać jego źródło
 (`ui/js/emu/timing.js`, obiekt `PROVENANCE`), a testy w `tests/js/timing.test.js` sprawdzają model względem tych
-wartości.
+wartości. `tests/js/timing_provenance.test.js` porównuje `tests/calib/expected.json` (z nim `run.py --expect`
+porównuje emulator) z każdym przypadkiem raportów pomiaru w `tests/calib/measurements`, a liczby zgodności
+w dokumentacji i w panelu „Pewność modelu” z tymi raportami.
 
 ## Dokumentacja Arm
 
@@ -135,6 +137,9 @@ Program `tests/calib/board/g474.c` (fazy A–H, [calibration.md](calibration.md)
   0xFFFFFFFF/3 12), iloraz 0: 3, dzielnik 0: 2, SDIV −1000/7 6;
 - odczyt DWT_CYCCNT czeka na poprzedni zapis i zajmuje jednostkę odczytu/zapisu cykl dłużej (LDR + STR 3, po STR 4);
 - POP {r4, pc} do 32-bitowej instrukcji pod 4n+2 o cykl dłuższy niż do 4n (P do 4), ISB 3 cykle;
+- BL + PUSH {r4, lr} + POP {r4, pc} 11 cykli, czyli POP z PC 1+N+3 jak LDR PC (`bl_pushpop`, parametr `popPcP`),
+  skok do 32-bitowej instrukcji pod 4n+2 o cykl dłuższy niż pod 4n (`b_unal32` 5 i `b_al32` 4, `loop_unal32` 4
+  i `loop_al32` 3; parametr `alignP`);
 - przerwania: procedura startuje 12 cykli po początku CPSIE i albo MSR PRIMASK (zgodnie z AN321 wykonują się
   w tym czasie instrukcje z 4 bajtów: dwie ADDS, LDR.W albo ISB; CPSID nie), wątek wraca 10 cykli po starcie BX LR
   i 10 po odczytach POP {r4, pc}, tail-chaining 6 po starcie BX LR, zapis kontekstu FPU przy wejściu 17 i odczyt

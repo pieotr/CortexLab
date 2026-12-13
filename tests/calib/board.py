@@ -2824,7 +2824,13 @@ def uart_self_check(text: str) -> dict:
 
 def reanalyze(args: argparse.Namespace, ui: Console, expected: dict, sensitivity: dict) -> int:
     """--reanalyze REPORT.json: decode and compare the raw block of a saved report again."""
-    old = load_json(args.reanalyze)
+    try:
+        old = load_json(args.reanalyze)
+    except (OSError, ValueError) as exc:
+        raise CalibError(
+            f"Nie można odczytać raportu {args.reanalyze}: {exc}. --reanalyze przyjmuje plik JSON z pomiarem "
+            "zapisany przez board.py (calib_*.json)."
+        ) from exc
     rawd = old.get("raw") if isinstance(old, dict) else None
     if not isinstance(rawd, dict) or "block" not in rawd:
         raise CalibError(
@@ -2832,21 +2838,31 @@ def reanalyze(args: argparse.Namespace, ui: Console, expected: dict, sensitivity
             "z pomiarem zapisany przez board.py (calib_*.json, nie .md); wskaż taki raport albo zmierz płytkę ponownie."
         )
     keys = ("block", "names", "kern_names", "irq_names", "xnames", "func")
-    raw = {k: bytes.fromhex(rawd[k]) for k in keys if k in rawd}
-    raw["emulator"] = old["host"]["backend"].startswith(SimBackend.name)
+    try:  # a report edited by hand or cut short: a Polish message instead of KeyError / ValueError
+        raw = {k: bytes.fromhex(rawd[k]) for k in keys if k in rawd}
+        backend = old["host"]["backend"]
+        cpuid = int(old["cpuid"]["value"], 16)
+        mvfr0 = int(old["mvfr0"], 16) if old.get("mvfr0") else None
+        dev = old["device"]
+        dev_id = int(dev["id"], 16) if dev.get("id") else None
+        fw_elf = old["firmware"].get("elf")
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise CalibError(
+            f"{args.reanalyze}: raport jest niepełny albo uszkodzony ({type(exc).__name__}: {exc}). Wskaż raport "
+            "calib_*.json zapisany przez board.py albo zmierz płytkę ponownie."
+        ) from exc
+    raw["emulator"] = backend.startswith(SimBackend.name)
     result = decode_raw(raw)
     core = result["core"]
     model = fresh_model(core, args.set, ui) if args.emu else expected
-    cpuid = int(old["cpuid"]["value"], 16)
-    dev = old["device"]
     ident = {
         "cpuid": cpuid,
-        "mvfr0": int(old["mvfr0"], 16) if old.get("mvfr0") else None,
+        "mvfr0": mvfr0,
         "info": dict(old.get("probe") or {}, **({"Device name": dev["name"]} if dev.get("name") else {})),
-        "device_id": int(dev["id"], 16) if dev.get("id") else None,
+        "device_id": dev_id,
         "device_name": dev.get("name"),
     }
-    elf = args.elf or (Path(old["firmware"]["elf"]) if old["firmware"].get("elf") else None)
+    elf = args.elf or (Path(fw_elf) if fw_elf else None)
     if result["version"] == G4_VERSION:
         raw["predictions"] = g4_predictions(elf, ui) if elf and Path(elf).exists() else None
         pred = (old.get("g474") or {}).get("predictions") or {}
@@ -2868,7 +2884,7 @@ def reanalyze(args: argparse.Namespace, ui: Console, expected: dict, sensitivity
         elf,
         model,
         sensitivity,
-        old["host"]["backend"] + " (ponowna analiza)",
+        backend + " (ponowna analiza)",
         [],
         "run.py " + " ".join(args.set) if args.emu else "expected.json",
     )

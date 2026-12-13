@@ -209,7 +209,7 @@ class Mailbox(unittest.TestCase):
         self.assertEqual(len(w), 16)
         self.assertEqual((sum(w[:15]) + w[15]) & 0xFFFFFFFF, 0xFFFFFFFF)
 
-    def test_h5_lowers_clock_then_latency(self):
+    def test_h5_sets_latency_and_clock(self):
         w = board.mailbox_words("H5")
         self.check(w)
         self.assertEqual(w[0], board.MB_MAGIC)
@@ -388,6 +388,64 @@ class Report(unittest.TestCase):
             board.poll_until_done(lambda: hdr, None, 0, board.Console(), interval=0)
         with self.assertRaisesRegex(board.CalibError, "nie wystartował"):
             board.poll_until_done(lambda: b"\0" * 176, None, 0, board.Console(), interval=0)
+
+
+class Reanalyze(unittest.TestCase):
+    """--reanalyze of a file that is not a complete report of board.py: a Polish message, exit code 2, no traceback."""
+
+    def reanalyze(self, path: Path, out: str) -> tuple[int, str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = board.main(["--reanalyze", str(path), "--out", out])
+        return rc, buf.getvalue()
+
+    def test_report_without_raw_block(self):
+        """E.g. the summaries in tests/calib/measurements: they keep the analysed results, not the raw block."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for doc in ({"summary": {"differ": 0}}, {"raw": {"names": ""}}, []):
+                report = Path(tmp) / "calib_x.json"
+                report.write_text(json.dumps(doc), encoding="utf-8")
+                rc, out = self.reanalyze(report, tmp)
+                with self.subTest(doc=doc):
+                    self.assertEqual(rc, 2)
+                    self.assertIn("brak surowego bloku pomiaru", out)
+
+    def test_missing_damaged_or_cut_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (("nie_ma.json", None), ("calib_zly.json", "{nie json")):
+                path = Path(tmp) / name
+                if text is not None:
+                    path.write_text(text, encoding="utf-8")
+                rc, out = self.reanalyze(path, tmp)
+                with self.subTest(name=name):
+                    self.assertEqual(rc, 2)
+                    self.assertIn("Nie można odczytać raportu", out)
+            data, blob = make_block("m4", m4_passes())
+            ident = {"cpuid": 0x410FC241, "mvfr0": 0x10110021, "info": board.parse_connect_info(CONNECT)}
+            ident |= {"device_id": 0x421, "device_name": "STM32F446xx"}
+            rep = board.analyze(
+                {"block": data, "names": blob}, ident, "F4", "m4", None, EXPECTED, SENSITIVITY, "test", [], "x"
+            )
+            js, _ = board.write_report(rep, Path(tmp) / "first")
+            good = json.loads(js.read_text(encoding="utf-8"))
+            cut = {
+                "block that is not hex": lambda d: d["raw"].update(block="zz"),
+                "no host": lambda d: d.pop("host"),
+                "no cpuid": lambda d: d.pop("cpuid"),
+                "no device": lambda d: d.pop("device"),
+            }
+            for what, change in cut.items():
+                doc = json.loads(json.dumps(good))
+                change(doc)
+                path = Path(tmp) / "calib_cut.json"
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                rc, out = self.reanalyze(path, tmp)
+                with self.subTest(what=what):
+                    self.assertEqual(rc, 2)
+                    self.assertIn("raport jest niepełny albo uszkodzony", out)
+                    self.assertNotIn("Traceback", out)
+            rc, out = self.reanalyze(js, tmp)  # the complete report still works
+            self.assertEqual(rc, 0, out)
 
 
 class Firmware(unittest.TestCase):
@@ -908,15 +966,12 @@ class G474Firmware(unittest.TestCase):
         if not cls.comp:
             raise unittest.SkipTest("brak arm-none-eabi-gcc")
         cls.tmp = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, ignore_errors=True)  # also when the build below fails
         res = cls.fw.build_board(board.G4_BOARD_ID, cls.comp, cls.tmp)
         if not res["ok"]:
             raise AssertionError(res["log"])
         cls.res = res
         cls.elf = Path(res["elf"])
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def main(self, *args) -> tuple[int, str, dict | None]:
         out_dir = self.tmp / "out"
@@ -1120,6 +1175,7 @@ class FakeProgrammer(unittest.TestCase):
         self.assertIn("nie widzi układu", out)
         self.assertEqual([c[2] for c in calls], ["mode=HOTPLUG", "mode=UR"])
         rc, out, _ = self.board({0xE000ED00: 0x410FD230}, "--elf", str(self.elf))
+        self.assertEqual(rc, 2)
         self.assertIn("Cortex-M85", out)
         self.assertIn("nie jest obsługiwany", out)
         mem = self.memory()

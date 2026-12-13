@@ -1,12 +1,14 @@
 'use strict';
-// Output consistency across builds and variants (no unit tests needed) and printf/fopen capture.
+// Spójność wyjść między buildami i wariantami w zakładce Wyjścia bez pisania testów (CL.Outputs.consistency
+// z domyślną tolerancją typu: liczby całkowite dokładnie, float względna 1e-5 — docs/user-guide.md, „Wyjścia”),
+// parowanie wyjść wariantów, tekst z printf/fopen (CL.Runner.compareText), porównanie wyjść w weryfikacji
+// Optymalizatora (CL.Runner.compareOutputs) i przechwytywanie printf/fopen w prawdziwym buildzie GCC.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { CL, load } = require('./helpers.js');
+const { CL, load, tmpDir } = require('./helpers.js');
 
 load([
   'emu/thumb.js',
@@ -17,7 +19,11 @@ load([
   'app/runner.js',
   'app/outputs.js',
 ]);
-const R = CL.Runner;
+const R = CL.Runner,
+  O = CL.Outputs,
+  H = CL.Harness;
+/** Spójność jak w zakładce Wyjścia, gdy „Co mierzymy” nie ustawia tolerancji: domyślna tolerancja typu. */
+const consistency = (builds, refKey) => O.consistency(builds, refKey, new Map());
 
 const f32 = (name, values) => ({ name, type: 'f32', values: values.map(Math.fround) });
 const i32 = (name, values) => ({ name, type: 'i32', values });
@@ -28,9 +34,10 @@ const ulpUp = (x, n) => {
   return b[0];
 };
 
-test('integers must match bit for bit, floats may differ by rounding', () => {
+test('integers must match bit for bit, floats may differ by rounding (default tolerance of the type)', () => {
   const ref = [f32('f → y', [1, 2, 3]), i32('f → idx', [4, 5, 6])];
-  const c = R.outputConsistency(
+  // 2 ULP przy 2 to 4,8e-7, względem max|ref| = 3: 1,6e-7 ≤ 1e-5; 0,5 / 3 = 0,17 > 1e-5
+  const c = consistency(
     [
       build('A|O0', ref),
       build('A|O2', [f32('f → y', [1, 2, 3]), i32('f → idx', [4, 5, 6])]),
@@ -44,7 +51,8 @@ test('integers must match bit for bit, floats may differ by rounding', () => {
   assert.equal(c.cells.get('A|O3').cls, 'round', 'two ULP is rounding (FMA, order of additions)');
   assert.equal(c.cells.get('A|Ofast').cls, 'float', 'far beyond rounding');
   assert.equal(c.cells.get('A|Os').cls, 'int', 'one integer off is an error');
-  assert.equal(R.OUT_CLASS[c.cells.get('A|Os').cls].level, 2);
+  assert.equal(O.OC[c.cells.get('A|Os').cls].level, 2);
+  assert.equal(O.OC[c.cells.get('A|Ofast').cls].level, 1, 'float outside the tolerance is a warning');
   const row = c.cells.get('A|Os').row.get(1);
   assert.equal(row.first, 2);
   assert.equal(row.diff, 1);
@@ -73,16 +81,18 @@ test('variants with other function names are matched by parameter name, then by 
   );
   const miss = R.pairOutputs([f32('a', [1]), f32('b', [2])], [f32('a', [1])]);
   assert.equal(miss[1].how, 'missing');
-  assert.equal(R.classifyPair(miss[1]).cls, 'shape');
+  assert.equal(O.classify(miss[1], H.defTol('f32')).cls, 'shape');
 });
 
 test('q15 against float is not compared value by value', () => {
   const p = { o: { name: 'q', type: 'i16', values: [16384] }, r: f32('q', [0.5]), how: 'pos' };
-  assert.equal(R.classifyPair(p).cls, 'skip');
+  assert.equal(O.classify(p, H.defTol('i16')).cls, 'skip');
+  assert.equal(O.classify({ o: p.r, r: p.o }, H.defTol('f32')).cls, 'skip');
 });
 
 test('variant summary: configurations among themselves and against the reference', () => {
-  const c = R.outputConsistency(
+  // B: 2,001 wobec 2 to 5e-4 max|ref| (poza 1e-5), O2 wobec O0 wariantu B o 1 ULP (w tolerancji)
+  const c = consistency(
     [
       build('A|O0', [f32('y', [1, 2])]),
       build('A|O2', [f32('y', [1, 2])]),
@@ -96,11 +106,26 @@ test('variant summary: configurations among themselves and against the reference
   assert.equal(b.inner, 'round');
   assert.equal(b.vsRef, 'float');
   assert.equal(c.variants.find((v) => v.id === 'A').inner, 'same');
+  // kolejność buildów nie ma znaczenia: wariant B porównuje się z buildem o konfiguracji referencji (O0), nie z pierwszym
+  const r = consistency(
+    [
+      build('A|O2', [f32('y', [1, 2])]),
+      build('A|O0', [f32('y', [1, 2])]),
+      build('B|O2', [f32('y', [1, 2.5])]),
+      build('B|O0', [f32('y', [1, 2])]),
+    ],
+    'A|O0',
+  );
+  const rb = r.variants.find((v) => v.id === 'B');
+  assert.equal(rb.ref, 'B|O0');
+  assert.equal(rb.vsRef, 'same');
+  assert.deepEqual(rb.innerBad, ['B|O2']);
 });
 
 test('no outputs at all is reported, not hidden as success', () => {
-  const c = R.outputConsistency([build('A|O0', []), build('A|O2', [])], 'A|O0');
+  const c = consistency([build('A|O0', []), build('A|O2', [])], 'A|O0');
   assert.equal(c.empty, true);
+  assert.equal(consistency([build('A|O0', [f32('y', [1])]), build('A|O2', [f32('y', [1])])], 'A|O0').empty, false);
 });
 
 test('printed text: integers exact, printed floats may differ in the last digit', () => {
@@ -117,7 +142,7 @@ test('printed text: integers exact, printed floats may differ in the last digit'
   assert.equal(R.compareText('y=inf\n', 'y=-inf\n').cls, 'float');
   assert.equal(R.compareText('y=inf\n', 'y=1.5\n').cls, 'float');
   assert.equal(R.compareText('y=nan\n', 'y=1.5\n').cls, 'float');
-  const c = R.outputConsistency(
+  const c = consistency(
     [
       build('A|O0', [], [{ name: 'stdout', text: 'sum=10\n' }]),
       build('A|O2', [], [{ name: 'stdout', text: 'sum=11\n' }]),
@@ -128,14 +153,18 @@ test('printed text: integers exact, printed floats may differ in the last digit'
   assert.equal(c.rows[0].kind, 'file');
 });
 
-test('compareOutputs keeps its shape and handles f64', () => {
+test('compareOutputs (check of Optymalizator candidates): differences, f64, missing and shorter outputs', () => {
   const r = R.compareOutputs(
     [{ name: 'd', type: 'f64', values: [1, 2] }],
     [{ name: 'd', type: 'f64', values: [1, 2 + 2 ** -51] }],
   );
   assert.equal(r[0].diff, 1);
-  assert.ok(r[0].scaleUlp > 0 && r[0].scaleUlp < 4, 'f64 ULP of scale');
+  assert.equal(r[0].first, 1);
+  assert.equal(r[0].maxAbs, 2 ** -51, 'f64 keeps the difference below float32 resolution');
+  assert.equal(r[0].type, 'f64');
+  assert.equal(r[0].lenMismatch, false);
   assert.equal(R.compareOutputs([], [f32('x', [1])])[0].missing, true);
+  assert.equal(R.compareOutputs([i32('n', [1, 2])], [i32('n', [1])])[0].lenMismatch, true);
 });
 
 test('enum buffers: elements typed per build (GCC u8/i16, clang u32/i32) match, and the expected value is checked', () => {
@@ -196,7 +225,7 @@ test(
   { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
   () => {
     const rt = path.join(__dirname, '..', '..', 'runtime');
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-stdio-'));
+    const dir = tmpDir('cl-stdio-');
     fs.writeFileSync(
       path.join(dir, 'prog.c'),
       `#include <stdio.h>

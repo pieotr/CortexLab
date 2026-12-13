@@ -85,9 +85,10 @@ aplikacji, bo strona w przeglądarce nie może wywołać kompilatora.
   wolniejsze (32-bitowe instrukcje pod adresem 4n+2, których model nie liczy; zakładka Analiza podaje górną granicę),
   szczegóły w [tests/calib/measurements](tests/calib/measurements). Pamięć flash STM32G4 z ART przy 170 MHz ma własny
   preset dopasowany do pomiarów (te funkcje o 1,8–4,1 % wolniejsze niż model). Tam, gdzie płytka i TRM się różnią
-  (np. VSTR i VMOV między rejestrami: 1 cykl zamiast 2), model idzie za płytką. Dla M55 z Software Optimization Guide Arm. ARM nie
-  publikuje czasów instrukcji dla M33 (model używa wartości M4) ani pełnych tabel dla M7 (model oparty na
-  niezależnych pomiarach i modelu GCC). Przy każdym parametrze modelu w Ustawieniach widać źródło jego wartości: TRM,
+  (np. VSTR i VMOV między rejestrami: 1 cykl zamiast 2), model idzie za płytką. Dla M55 czasy instrukcji pochodzą
+  z Software Optimization Guide Arm, a koszty przerwań i instrukcji systemowych (MRS, MSR, bariery, WFI, SVC), których
+  ten dokument nie podaje, to założenia. ARM nie publikuje czasów instrukcji dla M33 (model używa wartości M4) ani
+  pełnych tabel dla M7 (model oparty na niezależnych pomiarach i modelu GCC). Przy każdym parametrze modelu w Ustawieniach widać źródło jego wartości: TRM,
   publikacja ARM, model GCC, pomiary albo założenie.
 - Trend i różnice między wariantami są wiarygodne; bezwzględne liczby cykli sprawdzaj na płytce licznikiem
   `DWT->CYCCNT`. Pełna lista źródeł i ograniczeń: [docs/SOURCES.md](docs/SOURCES.md) i

@@ -17,6 +17,12 @@ const specOf = (files, name) => H.guessSpec(fnOf(files, name), files);
 const argOf = (call, name) => call.args.find((a) => a.name === name);
 const includes = (text) => text.split('\n').filter((l) => /^#include/.test(l));
 const count = (text, part) => text.split(part).length - 1;
+/** `a` and `b` are both in `text`, `a` first (indexOf -1 of a missing line would pass a bare comparison). */
+function before(text, a, b, msg) {
+  const i = text.indexOf(a),
+    j = text.indexOf(b);
+  assert.ok(i >= 0 && j >= 0 && i < j, `${msg}: ${a} before ${b}\n${text}`);
+}
 
 // dwa pliki .c, nagłówek ze strażnikiem, makra konfiguracyjne i typedef zależny od #if
 const A_C = `#include <stdint.h>
@@ -72,7 +78,9 @@ test('cl_user.h: #include lines of every .c file, in source order, each once', (
 
 test('cl_user.h: macros, #if blocks and types the signatures need, no bodies or initializers', () => {
   const h = H.userHeader(FILES);
-  assert.ok(h.indexOf('#define GAIN 3') < h.indexOf('#define LIMIT (GAIN * 4)'), 'macro dependencies first');
+  // bez GAIN preprocesor liczyłby #if LIMIT > 10 jako 0 * 4 > 10 i wybrałby inny typ niż kod
+  before(h, '#define GAIN 3', '#define LIMIT (GAIN * 4)', 'macro dependencies first');
+  before(h, '#define LIMIT (GAIN * 4)', '#if LIMIT > 10', 'macros before the #if that reads them');
   assert.ok(!h.includes('UNUSED_MACRO'), 'macros nothing depends on stay in the .c file');
   assert.ok(h.includes('#if LIMIT > 10\ntypedef int16_t sample_t;\n#else\ntypedef float sample_t;\n#endif'), h);
   assert.ok(h.includes('typedef enum { MODE_A, MODE_B = 5, MODE_C } mode_t;'));
@@ -172,14 +180,17 @@ const char *name_of(int i) { return 0; }
 `;
 const TFILES = [{ name: 'k.c', code: TYPES_C }];
 
-test('enums: integer values, first constant by default, buffers compared as bytes', () => {
+test('enums: integer values, first constant by default, the element size of a buffer left to the compiler', () => {
   const s = specOf(TFILES, 'paint');
   assert.equal(s.retC, 'color_t');
   assert.equal(s.ret, 'i32');
   assert.equal(argOf(s, 'col').value, 'RED');
   assert.deepEqual(argOf(s, 'col')._consts, ['RED', 'GREEN', 'BLUE']);
   assert.equal(argOf(s, 'd')._ctype, 'enum dir');
+  // arm-none-eabi-gcc: sizeof(enum) 1, 2 albo 4 (-fshort-enums domyślnie), clang: 4 (sprawdzone kompilatorami);
+  // wyjście takiego bufora idzie element po elemencie (CL_ENUM_T, harness_gen.test.js), nie jako bajty
   assert.equal(argOf(s, 'cs')._bytes, true, 'enum size differs between GCC (short enums) and clang');
+  assert.equal(argOf(s, 'cs')._enum, true);
   argOf(s, 'col').value = 'BLUE';
   argOf(s, 'speed').value = 'FAST';
   const main = H.mainC(H.resolveSpec({ N: 8, calls: [s] }, TFILES), [], []).code;
@@ -204,8 +215,11 @@ test('structs and unions: pointers are byte buffers with a padding mask, values 
   const main = H.mainC({ N: 8, calls: [s] }, [], []).code;
   assert.match(main, /CL_KEEP pkt_t cl_0_p\[1\];/);
   assert.match(main, /CL_KEEP pkt_t cl_0_byval;/);
-  assert.match(main, /static const uint8_t cl_0pat_byval\[3\] = \{\n\s*1, 2, 3\n\};/);
-  assert.match(main, /cl_fill\(&cl_0_byval, sizeof cl_0_byval, cl_0pat_byval, 3\);/);
+  // wzorzec CSV (3 bajty) powtarzany na całą strukturę; nazwa tablicy wzorca to szczegół generatora,
+  // a wynik (bajty w obiekcie) sprawdza test od początku do końca niżej (mid: argument przez wartość z CSV)
+  const pat = /static const uint8_t (\w+)\[3\] = \{\n\s*1, 2, 3\n\};/.exec(main);
+  assert.ok(pat, main);
+  assert.ok(main.includes(`cl_fill(&cl_0_byval, sizeof cl_0_byval, ${pat[1]}, 3);`), main);
   assert.match(main, /__builtin_memset\(\(void \*\)&cl_m\.a, 0xff, sizeof cl_m\.a\);/);
   assert.match(main, /CL_OUTPUT\("edit → p", cl_0_p, sizeof cl_0_p, 7\);/);
 });
@@ -220,6 +234,8 @@ void apply_cfg(const cfg_t *c, const float *x, float *y, int n) {}
 void move(pt_t *pts, const float *dx, int n) {}
 void step(cfg_t *state, pt_t *p, int n) {}
 float dist(const pt_t *a, const pt_t *b) { return 0; }
+void shapes(pt_t *s, int n) {}
+void run(cfg_t *state, const float *x, float *y, int n) {}
 `;
   const files = [{ name: 'k.c', code }];
   const lens = (name) =>
@@ -235,6 +251,9 @@ float dist(const pt_t *a, const pt_t *b) { return 0; }
   // p obok rozmiaru: tablica n struktur (bufor jednej dałby zapis poza nim, gdy funkcja czyta p[0..n-1])
   assert.deepEqual(lens('step'), { state: '1', p: 'N' });
   assert.deepEqual(lens('dist'), { a: '1', b: '1' });
+  // s obok rozmiaru też tablica; stan obok buforów liczb zostaje jednym obiektem
+  assert.deepEqual(lens('shapes'), { s: 'N' });
+  assert.deepEqual(lens('run'), { state: '1' });
 });
 
 test('struct return: bytes of the result without padding', () => {
@@ -320,7 +339,7 @@ static inline int twice(int x) { return 2 * x; }
   assert.ok(h.includes('extern const int TABLE[];'), h);
   assert.ok(h.includes('static inline int twice(int x) { return 2 * x; }'));
   assert.ok(!h.includes('{ 10, 20 }') && !h.includes('#include "wspolne.h"'));
-  assert.ok(h.indexOf('#define USE_Q 1') < h.indexOf('#if USE_Q'));
+  before(h, '#define USE_Q 1', '#if USE_Q', 'the macro before the #if that reads it');
   assert.equal(count(h, 'typedef struct { int x, y; } vec2;'), 1);
   assert.match(vf.files['testy.c'], /\/\* #include "wspolne.h" — już w cl_user.h \*\/\nTEST\(t1\)/);
   assert.equal(argOf(spec.calls[0], 'a')._ctype, 'vec2');
@@ -342,12 +361,16 @@ test('CMSIS or an unknown header: the harness does not define its own intrinsics
 test('examples: specs synced with their code stay unchanged (example still pristine, demo builds used)', () => {
   // jak isPristine w main.js: JSON bez pól „_”, z kolejnością kluczy
   const strip = (x) => JSON.stringify(x, (k, v) => (k.charAt(0) === '_' ? undefined : v));
+  let n = 0;
   for (const ex of CL.Examples.list) {
     if (!ex.bench || !ex.bench.calls) continue;
     for (const v of ex.variants)
-      for (const call of ex.bench.calls)
+      for (const call of ex.bench.calls) {
         assert.equal(strip(H.syncCall(call, v.files)), strip(call), `${ex.id}/${v.id}: ${call.func}`);
+        n++;
+      }
   }
+  assert.ok(n >= 20, `only ${n} example calls checked`);
 });
 
 // ---- end to end: generated files built by cortexlab.build (GCC and clang), run in the emulator
@@ -420,8 +443,9 @@ test(
       const cfg = argOf(calls[3], 'cfg');
       cfg.fill = 'csv';
       cfg.csv = '0,0,0,64, 0,0,128,63'; // gain = 2.0f, off = 1.0f
-      // struktury mid(): zera zamiast domyślnych wartości pól (wynik znany z góry)
-      argOf(calls[2], 'a').fill = 'zeros';
+      // mid(): a przez wartość z bajtów CSV = {6.0f, 10.0f}, b zera (wynik znany z góry)
+      argOf(calls[2], 'a').fill = 'csv';
+      argOf(calls[2], 'a').csv = '0,0,192,64, 0,0,32,65';
       argOf(calls[2], 'b').fill = 'zeros';
       const vf = H.variantFiles({ id, files }, { N: 4, seed: 1, calls, opaque: id === 'B' }, E2E_TESTS, null);
       assert.equal(vf.problems.length, 1, 'apply: function pointer');
@@ -433,6 +457,7 @@ test(
       { id: 'm0_Oz_lto', core: 'm0', opt: 'Oz', lto: true, fpu: 'soft' },
     ];
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-headers-'));
+    t.after(() => fs.rmSync(work, { recursive: true, force: true }));
     const r = spawnSync('python3', ['-c', BUILD_PY, ROOT], {
       input: JSON.stringify({ variants, configs }),
       env: Object.assign({}, process.env, { CORTEXLAB_WORK: work }),
@@ -446,7 +471,7 @@ test(
     const u8 = (...v) => v;
     const expected = {
       'pick → wynik': [6],
-      'mid → wynik': u8(0, 0, 128, 63, 0, 0, 0, 64), // {1.0f, 2.0f}
+      'mid → wynik': u8(0, 0, 128, 64, 0, 0, 224, 64), // {6 / 2 + 1, 10 / 2 + 2} = {4.0f, 7.0f}
       'scale_cfg → y': [1, 3, 5, 7],
       // a = 32, b = 16.0f, c = 97; bajty wypełnienia wyzerowane maską
       'build → wynik': u8(32, 0, 0, 0, 0, 0, 128, 65, 97, 0, 0, 0),
@@ -475,6 +500,5 @@ test(
         else assert.deepEqual(outs, reference, `${key}: same outputs as the first build`);
       }
     }
-    fs.rmSync(work, { recursive: true, force: true });
   },
 );

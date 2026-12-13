@@ -4,7 +4,10 @@ import json
 import math
 import random
 import struct
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from fractions import Fraction
 from pathlib import Path
@@ -91,6 +94,56 @@ class Statistics(unittest.TestCase):
         self.assertTrue(all(h["bins"] == accuracy.HIST_BINS for h in hist))
 
 
+class ExtremeValues(unittest.TestCase):
+    """Garbage output of an implementation (huge or tiny errors) must give valid JSON and honest statistics."""
+
+    @staticmethod
+    def part(lo: int, errs: list[float]) -> dict:
+        n = len(errs)
+        mean = sum(errs) / n
+        row = [n, 0, mean, sum((e - mean) ** 2 for e in errs), min(errs), lo + errs.index(min(errs))]
+        row += [max(errs), lo + errs.index(max(errs)), sum(map(abs, errs)), sum(e * e for e in errs), float(n)]
+        return {"from": lo, "to": lo + n, "impls": [{"el": [row], "hist": []}]}
+
+    def test_merge_does_not_depend_on_the_order_chunks_finish(self):
+        """Equal extremes in several chunks: the first iteration is reported, whichever chunk ended first."""
+        errs = [(i % 5) - 2 for i in range(300)]  # min -2 first at i = 0, max 2 first at i = 4
+        parts = [self.part(lo, errs[lo : lo + 100]) for lo in (0, 100, 200)]
+        for order in (parts, parts[::-1], [parts[1], parts[2], parts[0]]):
+            s = accuracy._merge_parts(order, 1, 1)[0][0]
+            self.assertEqual((s["imax"], s["imin"]), (4, 0))
+
+    def test_values_outside_double_never_reach_the_browser_as_nan(self):
+        """Huge errors: the sums overflow; the answer stays valid JSON and is not "bez błędu"."""
+        big = accuracy._acc([2, 0, 1e300, 1e400, -1e300, 0, 1e300, 1, 2e300, None, 1.0])
+        s = accuracy.finish(accuracy.merge(None, big))
+        json.dumps(s, allow_nan=False)
+        self.assertFalse(s["exact"])
+        self.assertIsNone(s["rms"])
+        self.assertIsNone(s["std"])
+        self.assertIsNone(s["snr"])
+        self.assertEqual(s["maxabs"], 1e300)
+
+    def test_tiny_errors_are_not_exact(self):
+        """se2 below the double range reads as 0, but the errors are not zero."""
+        s = accuracy.finish(accuracy._acc([1, 0, 1e-200, 0.0, 1e-200, 0, 1e-200, 0, 1e-200, 1e-400, 1.0]))
+        self.assertFalse(s["exact"])
+
+    def test_snr_of_extreme_ratios(self):
+        """SNR = 10·log10(Σref² / Σerr²) = 10·log10(1e300 / 1e-320) = 6200 dB, although the ratio overflows."""
+        s = accuracy.finish(accuracy._acc([1, 0, 1e-160, 0.0, 1e-160, 0, 1e-160, 0, 1e-160, 1e-320, 1e300]))
+        self.assertAlmostEqual(s["snr"], 6200.0, delta=1e-3)  # 1e-320 is subnormal: 6200.00005
+
+    def test_histogram_range_stays_finite(self):
+        stats = [accuracy._acc([2, 0, 0.0, 0.0, -1.7e308, 0, 1.7e308, 1, 1.0, 1.0, 1.0])]
+        lo, hi = accuracy._span(stats, {"lsb": None})
+        self.assertTrue(math.isfinite(lo) and math.isfinite(hi) and hi > lo)
+        same = [accuracy._acc([2, 0, 1.0, 0.0, 1.0, 0, 1.0, 1, 2.0, 2.0, 1.0])]
+        for lsb in (0, -1, "x", None, 2**-15):
+            lo, hi = accuracy._span(same, {"lsb": lsb})
+            self.assertTrue(hi > lo, lsb)
+
+
 class Session(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -138,6 +191,38 @@ class Session(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "plik wejść in_0.bin ma złą długość"):
             accuracy.run_job(job, req)
         self.assertFalse(accuracy.session_dir(sid).exists(), "session folder removed after a failed run")
+
+    def test_description_names_data_files_relative_to_the_session_folder(self):
+        """A C program on Windows opens paths in the ANSI code page: %TEMP% of "Paweł" would not open."""
+        folder = Path(self.tmp.name) / "Paweł łódź"
+        folder.mkdir()
+        impls = [{"file": "f1_0.bin", "group": 0, "row": 4, "fmt": [6, 30]}]
+        desc = accuracy._desc(folder, 1, 0, 10, ["in_0.bin"], impls, [])
+        text = desc.read_text(encoding="utf-8")
+        self.assertNotIn(str(folder), text)
+        self.assertEqual(text.splitlines()[2], "in_0.bin")
+        self.assertEqual(text.splitlines()[4], "f1_0.bin")
+
+    def test_a_new_file_written_twice_at_once_keeps_both_chunks(self):
+        """Two chunks of a new file arriving together: the second must not truncate the first."""
+        with mock.patch.object(Path, "exists", return_value=False):
+            accuracy.put_blob("abcdef01", "in_0.bin", 4, b"BBBB")
+            accuracy.put_blob("abcdef01", "in_0.bin", 0, b"AAAA")
+        self.assertEqual((accuracy.session_dir("abcdef01") / "in_0.bin").read_bytes(), b"AAAABBBB")
+
+    @unittest.skipIf(sys.platform == "win32", "uses a shell script")
+    def test_cancel_stops_a_running_reference_chunk(self):
+        folder = Path(self.tmp.name)
+        exe = folder / "wzorzec"
+        exe.write_text("#!/bin/sh\nsleep 30\n")
+        exe.chmod(0o755)
+        job = jobs.Job("acc")
+        threading.Timer(0.4, lambda: setattr(job, "cancel", True)).start()
+        t0 = time.time()
+        impls = [{"file": "f1_0.bin", "group": 0, "row": 4, "fmt": [6, 30]}]
+        with self.assertRaisesRegex(RuntimeError, "Przerwano"):
+            accuracy._chunk(exe, folder, 1, 0, 10, ["in_0.bin"], impls, [], job)
+        self.assertLess(time.time() - t0, 5)
 
 
 @unittest.skipUnless(accuracy.host_cc(), "no C compiler for this computer")

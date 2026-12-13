@@ -68,7 +68,8 @@ Pliki generowane (nie edytuj ręcznie): `ui/js/demo_data.js`, `ui/js/app/lessons
 
 ### API
 
-Wszystkie odpowiedzi to JSON. Zapytania POST muszą mieć nagłówek `X-CortexLab: 1` (patrz [SECURITY.md](../SECURITY.md)).
+Odpowiedzi API to JSON, poza `/api/files` (plik ELF) i `/runtime` (pliki tekstowe). `/api/acc/blob` przyjmuje
+surowe bajty zamiast JSON. Zapytania POST muszą mieć nagłówek `X-CortexLab: 1` (patrz [SECURITY.md](../SECURITY.md)).
 
 | Metoda i ścieżka | Opis |
 |---|---|
@@ -79,7 +80,7 @@ Wszystkie odpowiedzi to JSON. Zapytania POST muszą mieć nagłówek `X-CortexLa
 | `GET /api/files/<job>/<plik>` | ELF zbudowany w zadaniu |
 | `POST /api/project/scan` | rozpoznanie projektu w folderze |
 | `POST /api/project/build`, `/api/project/bench` | build całego firmware'u albo benchmark wybranych plików |
-| `POST /api/toolchains/add`, `/default`, `/download`, `/selftest` | dodanie ścieżki, wybór domyślnego, pobranie GCC, autotest |
+| `POST /api/toolchains/add`, `/remove`, `/default`, `/download`, `/selftest` | dodanie ścieżki, usunięcie dodanej ścieżki, wybór domyślnego, pobranie GCC, autotest |
 | `POST /api/fs/list`, `/api/fs/read` | przeglądarka folderów i odczyt pliku (do wyboru projektu i kompilatora) |
 | `GET /runtime/<plik>` | pliki harnessu (podgląd w UI) |
 | `POST /api/acc/check` | kompilacja wzorca trybu dokładności na komputerze; zwraca zadanie (precyzja `cl_real`, błędy kompilatora) |

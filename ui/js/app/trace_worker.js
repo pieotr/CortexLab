@@ -46,11 +46,11 @@ self.onmessage = (e) => {
     const run = self.CL.Machine.run(cache.elf, Object.assign({}, opts, { trace: spec }));
     const ms = performance.now() - t0;
     if (!run.trace) {
-      self.postMessage({ id, ms, trace: null });
+      self.postMessage({ id, ms, trace: null, halted: run.halted });
       return;
     }
     const { o, transfer } = run.trace.pack();
-    self.postMessage({ id, ms, trace: o }, transfer);
+    self.postMessage({ id, ms, trace: o, halted: run.halted }, transfer);
   } catch (err) {
     self.postMessage({ id, error: String((err && err.message) || err) });
   }

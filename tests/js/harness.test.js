@@ -1,12 +1,13 @@
 'use strict';
-// Benchmark harness: arguments guessed from a function signature.
+// Benchmark harness (harness.js): arguments guessed from a function signature, arguments hidden from the compiler,
+// C fallbacks of the DSP intrinsics in cl_harness.h, renames of the measured function followed across the variants
+// and testy.c, checks of the settings and of the variants before compiling. The generated files themselves:
+// harness_gen.test.js; grouping of the measurements: runner.test.js.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const zlib = require('zlib');
-const { CL, load } = require('./helpers.js');
+const { CL, load, tmpDir } = require('./helpers.js');
 
-load(['app/util.js', 'app/cparse.js', 'app/harness.js', 'app/runner.js', 'demo_data.js']);
-const R = CL.Runner;
+load(['app/util.js', 'app/cparse.js', 'app/harness.js']);
 
 /** Guessed arguments of the only function in `code`, as { name: value or buffer length }. */
 function guess(code) {
@@ -15,8 +16,22 @@ function guess(code) {
   return Object.fromEntries(call.args.map((a) => [a.name, a.kind === 'buf' ? `[${a.len}]` : a.value]));
 }
 
+// docs/user-guide.md (Rozmiar danych N): parameters of the size (`n`, `len`, `count`, `blockSize`…) get N, numbers of
+// coefficients (`taps`, `numTaps`, `h_len`…) get 32 and the input buffer of a filter `n + taps - 1`
 test('size parameters get N', () => {
-  for (const name of ['n', 'len', 'N', 'blockSize', 'n_len', 'x_len', 'numSamples', 'num_samples', 'sample_count']) {
+  for (const name of [
+    'n',
+    'len',
+    'count',
+    'size',
+    'N',
+    'blockSize',
+    'n_len',
+    'x_len',
+    'numSamples',
+    'num_samples',
+    'sample_count',
+  ]) {
     assert.equal(guess(`void f(const float *x, int ${name}) {}`)[name], 'N', name);
   }
 });
@@ -34,93 +49,29 @@ test('other integer parameters default to 1', () => {
   assert.equal(guess('void f(float *y, int count_limit) {}').count_limit, 1);
 });
 
-test('opaque arguments hide constants and buffer addresses from LTO', () => {
+// docs/user-guide.md (Ukryj wartości argumentów przed kompilatorem): the arguments are read from volatile variables
+// just before the call, so the compiler (also with -flto) does not know their values. Checked by following each
+// argument of the call back to its volatile source, whatever the generated names are.
+test('opaque arguments: the call gets values read from volatile variables, not constants or buffer addresses', () => {
   const fn = CL.C.scanTop('void fir(const float *x, float *y, int n, int taps) {}').funcs[0];
   const spec = { N: 64, seed: 1, calls: [CL.Harness.guessSpec(fn)] };
+  const callArgs = (code) => /\bfir\(([^)]*)\);/.exec(code)[1].split(/,\s*/);
+  // without the option: n = N and taps = 32 are constants of the call
   const plain = CL.Harness.mainC(spec, [], []).code;
-  assert.match(plain, /fir\(cl_0_x, cl_0_y, 64, 32\)/);
+  assert.deepEqual(callArgs(plain).slice(2), ['64', '32']);
   spec.opaque = true;
   const opq = CL.Harness.mainC(spec, [], []).code;
-  assert.match(opq, /volatile int32_t cl_0v_n = 64;/);
-  assert.match(opq, /float \*volatile cl_0vp_x = cl_0_x;/);
-  assert.match(opq, /fir\(cl_0p_x, cl_0p_y, cl_0_n, cl_0_taps\)/);
-  assert.match(opq, /CL_OUTPUT\("fir → y", cl_0_y, 64/, 'outputs still read the real buffer');
-});
-
-// ---------------------------------------------------------------- measurements of one benchmark (runner.js)
-
-/** Raw measurement as CL.Machine.run reports it (only the fields used by R.groupBenches). */
-function raw(id, cycles, ins, irqIns) {
-  return { id, name: 'f', cycles, ins, irqIns: irqIns || 0, nonPipe: 3 * cycles, ideal: cycles / 2, reasons: {} };
-}
-
-test('one measurement: single', () => {
-  const run = R.groupBenches({ benches: [raw(0, 500, 300)] });
-  const b = run.benches[0];
-  assert.equal(b.kind, 'single');
-  assert.equal(b.reps, 1);
-  assert.equal(b.cycles, 500);
-  assert.equal(b.cold, 500);
-  assert.equal(b.warm, null);
-  assert.equal(run.benchRuns.length, 1);
-});
-
-test('repetitions of the same call: cold first run, best warm run represents the benchmark', () => {
-  // the same program path (300 instructions outside interrupt handlers), the 2nd run took one interrupt more
-  const run = R.groupBenches({
-    benches: [raw(0, 540, 300), raw(1, 90, 40), raw(0, 520, 330, 30), raw(0, 505, 300), raw(1, 80, 40)],
-  });
-  const [b, c] = run.benches;
-  assert.equal(b.kind, 'repeat');
-  assert.equal(b.reps, 3);
-  assert.equal(b.repIndex, 2);
-  assert.equal(b.cycles, 505);
-  assert.equal(b.cold, 540);
-  assert.equal(b.warm, 505);
-  assert.equal(b.warmAvg, (520 + 505) / 2);
-  assert.deepEqual([b.min, b.max, b.total], [505, 540, 1565]);
-  assert.equal(b.pipe.cold, 540);
-  assert.equal(b.pipe.warm, 505);
-  assert.deepEqual(
-    b.runs.map((x) => x.cycles),
-    [540, 520, 505],
-  );
-  assert.equal(c.kind, 'repeat');
-  assert.equal(c.cycles, 80);
-});
-
-test('measurements of different data (another program path): median run, not the fastest one', () => {
-  const run = R.groupBenches({
-    benches: [raw(0, 900, 500), raw(0, 300, 150), raw(0, 700, 400), raw(0, 100, 50), raw(0, 500, 300)],
-  });
-  const b = run.benches[0];
-  assert.equal(b.kind, 'samples');
-  assert.equal(b.cycles, 500, 'median of 900, 300, 700, 100, 500');
-  assert.equal(b.ins, 300, 'every field comes from the same (median) run');
-  assert.equal(b.repIndex, 4);
-  assert.equal(b.warm, null);
-  assert.equal(b.avg, 500);
-  assert.deepEqual([b.min, b.max], [100, 900]);
-});
-
-test('pipeline trace and the comparison without interrupts replay the analysed run', () => {
-  const bytes = zlib.gunzipSync(Buffer.from(CL.DEMO.examples.irq.builds['A|O2'], 'base64'));
-  const core = CL.Timing.CORES.m4;
-  const irq = { sources: [{ handler: 'TIM2_IRQHandler', period: 900, prio: 1 }], window: 'bench' };
-  const a = R.analyze(bytes, core, { irq });
-  const b = a.run.benches[0];
-  assert.ok(b.irq > 0, 'interrupts inside the benchmark');
-  const t = R.trace(a.elf, core, b.id, 1e6).benches[0];
-  assert.equal(t.cycles, b.cycles, 'trace run = analysed run (with interrupts)');
-  assert.ok(
-    t.trace.some((e) => e.ins.cls === 'exc'),
-    'interrupt entries in the trace',
-  );
-  assert.equal(t.trace.filter((e) => !e.h && e.a >= 0).length, b.ins, 'measured instructions in the trace');
-  const n = R.withoutIrq(a.elf, core).benches[0];
-  assert.equal(n.irq, 0);
-  assert.ok(n.cycles < b.cycles);
-  assert.equal(n.kind, b.kind);
+  const args = callArgs(opq);
+  // argument ← local copy made from a volatile variable ← value the volatile variable holds
+  const readFrom = (a) => (new RegExp(`\\b${a} = (\\w+);`).exec(opq) || [])[1];
+  const held = (v) => (new RegExp(`\\bvolatile\\s+(?:[\\w ]+\\s)?${v} = (\\w+);`).exec(opq) || [])[1];
+  const values = args.map((a) => held(readFrom(a)));
+  assert.deepEqual(values.slice(2), ['64', '32'], `${args}`);
+  // buffers: the volatile pointers hold the real buffers; the output is read from the buffer the call got
+  const yBuf = /CL_OUTPUT\("fir → y", (\w+), 64,/.exec(opq)[1];
+  assert.equal(values[1], yBuf);
+  assert.match(opq, new RegExp(`\\b${values[0]}\\[95\\]`), 'x: n + taps - 1 = 64 + 32 - 1 elements');
+  for (const a of args) assert.ok(!/^\d/.test(a) && a !== values[0] && a !== yBuf, `${a}: not a constant nor a buffer`);
 });
 
 // Zastępcze __SMLAD/__SMUAD/__QADD16 z cl_harness.h (rdzenie bez DSP) liczą jak instrukcja:
@@ -128,13 +79,12 @@ test('pipeline trace and the comparison without interrupts replay the analysed r
 // to 2^31, czyli już poza int.
 const { spawnSync } = require('child_process');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const HOST_CC = ['cc', 'clang', 'gcc'].find((c) => spawnSync(c, ['--version'], { stdio: 'ignore' }).status === 0);
 const UBSAN =
   HOST_CC &&
   (() => {
-    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'clh-'));
+    const d = tmpDir('clh-');
     fs.writeFileSync(path.join(d, 'u.c'), 'int main(void){return 0;}\n');
     return spawnSync(HOST_CC, ['-fsanitize=undefined', path.join(d, 'u.c'), '-o', path.join(d, 'u')]).status === 0;
   })();
@@ -153,7 +103,7 @@ test(
       const q = ((sat(s16(x) + s16(y)) & 0xffff) | ((sat(s16(x >>> 16) + s16(y >>> 16)) & 0xffff) << 16)) >>> 0;
       return [(p + acc) >>> 0, p >>> 0, q].map((v) => (v >>> 0).toString(16)).join(' ');
     };
-    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'clh-'));
+    const d = tmpDir('clh-');
     const list = words.map((w) => `0x${w.toString(16)}u`).join(',');
     fs.writeFileSync(
       path.join(d, 't.c'),
@@ -207,6 +157,9 @@ test('measured function renamed in the code: settings kept, its calls in testy.c
   assert.equal(rc.n, 2);
   assert.match(rc.code, /spectrumDUpa\(x, m, 256\).*\/\* spectrum\(x\) \*\//);
   assert.match(rc.code, /"spectrum\(".*spectrum_ref\(x, m, 1\); spectrumDUpa \(x, m, 2\)/s);
+  // pole struktury o tej samej nazwie to inna przestrzeń nazw (C11 6.2.3), nie funkcja: zostaje
+  const member = 'TEST(m) { struct { int spectrum; } r = { 0 }; r.spectrum++; EXPECT_EQ(r.spectrum, 1); }';
+  assert.deepEqual(H.renameCalls(member, 'spectrum', 'spectrumDUpa'), { code: member, n: 0 });
   // renamed in the code (the only variant): found without asking, settings kept
   const r = H.renameCall(spec(), vars(fn('spectrumDUpa')), tests, null);
   assert.deepEqual([r.from, r.to, r.call.func, r.n], ['spectrum', 'spectrumDUpa', 'spectrumDUpa', 2]);
@@ -269,9 +222,12 @@ test('function renamed in several variants: followed per variant, testy.c change
   // the measured function chosen anew from the list (remes): the fix still finishes the rename, not reverts it
   const picked = JSON.parse(JSON.stringify(spec));
   picked.calls[0].func = 'remes';
+  // (A has no rms any more and testy.c calls it: A does not compile; the fix renames B, the rename's last variant)
   const xp = H.crossCheck(picked, vs, tests, {});
-  assert.ok(xp.length >= 1);
-  for (const x of xp) if (x.xfix) assert.deepEqual([x.xfix.from, x.xfix.to, x.xfix.vids], ['rms', 'remes', ['B']]);
+  assert.deepEqual(
+    xp.map((x) => [x.level, x.variants, x.xfix && [x.xfix.key, x.xfix.from, x.xfix.to, x.xfix.vids]]),
+    [['err', ['A'], ['rename', 'rms', 'remes', ['B']]]],
+  );
   // B renamed (by the fix): the rename is complete, the rest of the project follows
   B.files[0].code = H.renameIdent(B.files[0].code, 'rms', 'remes').code;
   tB = H.trackFuncs(tB, B.files, 2000);
@@ -368,6 +324,14 @@ test('renames told from new functions: same file and signature, file order, two 
       ['c', 'c'],
     ],
   );
+  // a name deleted and typed again within two minutes: the same function, renamed
+  let u = H.trackFuncs(null, files(f('p')), 0);
+  u = H.trackFuncs(u, files(''), 10);
+  u = H.trackFuncs(u, files(f('q')), 10 + 119000);
+  assert.deepEqual(
+    u.ids.map((x) => [x.orig, x.cur]),
+    [['p', 'q']],
+  );
   // a name deleted and typed again after more than two minutes: a new function
   t = H.trackFuncs(t, files(f('c', 'float a')), 30);
   t = H.trackFuncs(t, files(f('c', 'float a') + f('d')), 30 + 121000);
@@ -406,6 +370,7 @@ test('renames told from new functions: same file and signature, file order, two 
 test('no bundled example trips the cross-variant check', () => {
   load(['app/examples.js']);
   const H = CL.Harness;
+  assert.ok(CL.Examples.list.length > 10, 'the examples are loaded');
   for (const ex of CL.Examples.list) {
     const xs = H.crossCheck(H.migrateSpec(ex.bench), ex.variants, ex.tests, {});
     assert.deepEqual(

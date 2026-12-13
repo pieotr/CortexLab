@@ -1,3 +1,4 @@
+import contextlib
 import io
 import re
 import socket
@@ -151,6 +152,23 @@ class SafeExtract(unittest.TestCase):
                     provision.safe_extract(archive, Path(tmp) / name / "out")
                 self.assertFalse((Path(tmp) / name / "escape.txt").exists())
 
+    def test_link_that_points_outside_is_refused(self):
+        """A link to a path outside the folder (absolute or with ..) is refused even when nothing is written through
+        it: with it, a later look-up of bin/arm-none-eabi-gcc could run any program on the disk. Python 3.12's "data"
+        filter refuses it as well (tarfile.OutsideDestinationError)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, target in (("relative", "../../../outside"), ("absolute", "/usr/bin/env")):
+                archive = Path(tmp) / f"{name}.tar.gz"
+                archive.write_bytes(tar_gz([(member("pkg/bin/arm-none-eabi-gcc", tarfile.SYMTYPE, target), None)]))
+                for fallback in (True, False):
+                    out = Path(tmp) / name / str(fallback) / "out"
+                    with (
+                        self.subTest(link=name, fallback=fallback),
+                        without_data_filter() if fallback else contextlib.nullcontext(),
+                        self.assertRaises((RuntimeError, tarfile.TarError)),
+                    ):
+                        provision.safe_extract(archive, out)
+
     def test_fallback_extracts_a_normal_archive_with_links(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "ok.tar.gz"
@@ -233,6 +251,57 @@ class Download(unittest.TestCase):
         self.assertEqual([p.relative_to(self.dir).parts[0] for p in found], ["ok"])
 
 
+class ArmChecksum(unittest.TestCase):
+    """The official Arm archive (fallback when xPack fails) is checked against the published SHA-256."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "toolchains"
+        for patcher in (
+            mock.patch.object(provision, "TOOLCHAIN_DIR", self.dir),
+            mock.patch.object(settings, "CONFIG_FILE", Path(self.tmp.name) / "cfg.json"),
+            mock.patch.object(provision, "_candidates", return_value=[("arm-14.2.rel1", "https://x/a.tar.xz", None)]),
+            mock.patch.object(provision, "_fetch", return_value="ab" * 32),
+            mock.patch.object(provision, "safe_extract", side_effect=RuntimeError("rozpakowano")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def download(self, published):
+        job = Job("download")
+        with (
+            mock.patch.object(provision, "_published_sha256", return_value=published),
+            self.assertRaises(RuntimeError) as err,
+        ):
+            provision.download_toolchain(job, {})
+        return str(err.exception), job.log
+
+    def test_wrong_published_hash_stops_the_install(self):
+        msg, _ = self.download("cd" * 32)
+        self.assertIn("niezgodna suma SHA-256", msg)
+        self.assertNotIn("rozpakowano", msg)
+
+    def test_matching_hash_goes_on(self):
+        msg, log = self.download("ab" * 32)
+        self.assertIn("rozpakowano", msg)
+        self.assertIn("Suma SHA-256 zgodna.", log)
+
+    def test_missing_hash_is_logged(self):
+        msg, log = self.download(None)
+        self.assertIn("rozpakowano", msg)
+        self.assertTrue(any("sha256asc" in line for line in log))
+
+    def test_published_file_format(self):
+        body = ("ab" * 32 + "  arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi.tar.xz\n").encode()
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = body
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            self.assertEqual(provision._published_sha256("https://x/a.tar.xz"), "ab" * 32)
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            self.assertIsNone(provision._published_sha256("https://x/a.tar.xz"))
+
+
 class Catalogue(unittest.TestCase):
     def test_hashes_are_sha256(self):
         for sums in provision.XPACK_SHA256.values():
@@ -246,6 +315,18 @@ class Catalogue(unittest.TestCase):
         host, ext = provision.arm_host()
         self.assertIn(ext, ("zip", "tar.xz"))
         self.assertTrue(re.match(r"^[\w-]+$", host))
+
+    def test_every_xpack_download_carries_its_hash(self):
+        """xPack archives are checked against the built-in table: no candidate may go without a hash."""
+        for plat in sorted({plat for sums in provision.XPACK_SHA256.values() for plat in sums}):
+            with mock.patch.object(provision, "xpack_platform", return_value=plat):
+                xpack = [c for c in provision._candidates({}) if c[0].startswith("xpack-")]
+            with self.subTest(plat=plat):
+                self.assertTrue(xpack)
+                for name, url, sha in xpack:
+                    self.assertIn(plat, url)
+                    self.assertEqual(sha, provision.XPACK_SHA256[name[len("xpack-") :]][plat])
+                    self.assertRegex(sha, r"^[0-9a-f]{64}$")
 
     def test_no_download_without_request(self):
         self.assertIsNone(provision.CURRENT["job"])

@@ -42,8 +42,40 @@ _SPECS = "plik specs może uruchamiać programy; CortexLab sam linkuje z newlib-
 #: Specs files shipped with GCC for arm-none-eabi (found in the compiler's own folders).
 _GCC_SPECS_RE = re.compile(r"^--?specs=(nano|nosys|rdimon(-v2m)?|rdpmon|redboot|pid|picolibc)\.specs$")
 #: Options followed by a separate value that is part of the same problem.
-_WITH_VALUE = {"-wrapper", "-B", "-o", "-MF", "-dumpdir", "-dumpbase", "-auxbase", "-specs", "--specs", "--config"}
-_WRITE_PREFIXES = ("-o", "-MF", "-dumpdir", "-dumpbase", "-auxbase", "-save-temps")
+_WITH_VALUE = {
+    "-wrapper",
+    "-B",
+    "-o",
+    "-MF",
+    "-MJ",
+    "-dumpdir",
+    "-dumpbase",
+    "-auxbase",
+    "-aux-info",
+    "-specs",
+    "--specs",
+    "--config",
+    "-dependency-dot",
+    "-dependency-file",
+    "-serialize-diagnostics",
+    "-gcc-toolchain",
+}
+_WRITE_PREFIXES = (
+    "-o",
+    "-MF",
+    "-MJ",
+    "-dumpdir",
+    "-dumpbase",
+    "-auxbase",
+    "-aux-info",
+    "-save-temps",
+    "-time=",
+    "-fcompare-debug",
+    "-fdump-ada-spec",
+    "-dependency-dot",
+    "-dependency-file",
+    "-serialize-diagnostics",
+)
 #: ``-f…=<path>`` options that write a file (dumps, reports, profiles, traces) wherever the path points.
 _WRITE_F = (
     "-fdump-",
@@ -59,58 +91,180 @@ _WRITE_F = (
     "-foptimization-record-file",
     "-fcrash-diagnostics-dir",
     "-fmodules-cache-path",
+    "-fdeps-file",
+    "-fproc-stat-report",
 )
-_LINKER_WRITE = (
-    "--output",
-    "--dependency-file",
-    "--reproduce",
-    "--why-extract",
-    "--print-archive-stats",
-    "--lto-obj-path",
-    "--thinlto-cache-dir",
-    "--out-implib",
-    "--save-temps",
-    "-save-temps",
-)
+#: ``--name`` options of the GCC and clang drivers. GCC also takes a unique abbreviation (``--sav`` is
+#: ``--save-temps``), so a name that starts one of these counts as well.
+_DRIVER_LONG = {
+    "output": _WRITE,
+    "save-temps": _WRITE,
+    "dumpdir": _WRITE,
+    "dumpbase": _WRITE,
+    "serialize-diagnostics": _WRITE,
+    "prefix": _EXEC,
+    "config": _EXEC,
+    "ld-path": _EXEC,
+    "gcc-toolchain": _EXEC,
+    "gcc-install-dir": _EXEC,
+    "wrapper": _EXEC,
+    "specs": _SPECS,
+}
+#: Long options of GNU ld and lld that write a file or run code. Both linkers take them after one dash or two, and
+#: GNU ld also takes a unique abbreviation (``--outp`` is ``--output``, ``-Ma`` is ``-Map``).
+_LD_LONG = {
+    "output": _WRITE,
+    "out-implib": _WRITE,
+    "dependency-file": _WRITE,
+    "map": _WRITE,
+    "reproduce": _WRITE,
+    "why-extract": _WRITE,
+    "print-archive-stats": _WRITE,
+    "print-symbol-order": _WRITE,
+    "time-trace-file": _WRITE,
+    "opt-remarks-filename": _WRITE,
+    "lto-obj-path": _WRITE,
+    "lto-cs-profile-file": _WRITE,
+    "lto-cs-profile-generate": _WRITE,
+    "thinlto-cache-dir": _WRITE,
+    "thinlto-index-only": _WRITE,
+    "thinlto-emit-index-files": _WRITE,
+    "thinlto-emit-imports-files": _WRITE,
+    "save-temps": _WRITE,
+    "pdb": _WRITE,
+    "error-handling-script": _EXEC,
+}
+#: Options of the compiler proper (cc1, clang -cc1) reached through ``-Xclang``, ``-Wp,`` and ``-Xpreprocessor``
+#: that run code or write a file; ``_CC1_NAME_RE`` catches the rest of the writers by their name.
 _CLANG_CC1 = (
     "-load",
     "-add-plugin",
     "-plugin",
     "-dependency-file",
+    "-dependency-dot",
     "-header-include-file",
     "-diagnostic-log-file",
+    "-serialize-diagnostic-file",
     "-stats-file",
+    "-opt-record-file",
+    "-split-dwarf-output",
+    "-module-dependency-dir",
     "-o",
 )
+_CC1_NAME_RE = re.compile(r"(^|[-_])(file|filename|dir|directory|output|plugin|load|path)([-_]|$)")
+#: cc1 options that only name a place to read from or a path to record (include folders, prefix maps).
+_CC1_READ_RE = re.compile(r"^-(i[a-z]|f(debug|macro|file|profile|coverage)-prefix-map|fdebug-compilation-dir)")
 
 
 def _plugin(arg: str) -> bool:
     return "plugin" in arg.lower() and arg not in ("-fuse-linker-plugin", "-fno-use-linker-plugin")
 
 
+def _long_name(arg: str) -> str:
+    """``--Name=value`` → ``name`` (the option name without dashes and value, in lower case)."""
+    return arg.lstrip("-").split("=", 1)[0].lower()
+
+
+def _long_full(arg: str, table: dict[str, str], min_len: int) -> str | None:
+    """The name in ``table`` that an option names, starts with or abbreviates (``--outp`` → ``output``), or ``None``."""
+    name = _long_name(arg)
+    if len(name) < min_len:
+        return None
+    return next((full for full in table if full.startswith(name) or name.startswith(full)), None)
+
+
+def _long_hit(arg: str, table: dict[str, str], min_len: int) -> str | None:
+    """Reason from ``table`` for an option whose name is one of its names, starts with one, or abbreviates one."""
+    full = _long_full(arg, table, min_len)
+    return table[full] if full else None
+
+
 def _linker_arg(arg: str) -> str | None:
     if arg.startswith("@"):
         return _RESPONSE
-    if _plugin(arg) or arg.startswith("--error-handling-script"):
+    if _plugin(arg):
         return _EXEC
-    if arg.startswith(("-o", *_LINKER_WRITE)) or arg.lower().startswith(("-map", "--map")):
+    if not arg.startswith("-"):  # an input file or the value of the previous option
+        return None
+    if arg.startswith("-o"):  # -o file, -ofile (also -oformat: one dash and "o" is the short option there)
         return _WRITE
-    return None
+    # one dash and one letter is a short option (-M prints the map to the terminal); longer names are long options
+    return _long_hit(arg, _LD_LONG, 1 if arg.startswith("--") else 2)
 
 
 def _assembler_arg(arg: str) -> str | None:
     if arg.startswith("@"):
         return _RESPONSE
-    if arg.startswith(("-o", "--MD")) or (arg.startswith("-a") and "=" in arg):
+    if arg.startswith("-o") or (arg.startswith("-a") and "=" in arg):  # object file, listing -a[cdhlmns]=file
+        return _WRITE
+    # --MD file (dependencies); GNU as reads long options after one dash too (-MD) and takes abbreviations (--M)
+    name = _long_name(arg) if arg.startswith("-") else ""
+    if name == "md" or arg.startswith("--MD") or (arg.startswith("--") and name == "m"):
         return _WRITE
     return None
 
 
-def _preprocessor_arg(arg: str) -> str | None:
-    if arg.startswith("@"):
-        return _RESPONSE
-    if arg.startswith(("-M", "-o", "-dumpbase", "-dumpdir")):
+def _cc1_arg(arg: str) -> str | None:
+    """Why an option given straight to the compiler proper (``-Wp,``, ``-Xpreprocessor``, ``-Xclang``) is not
+    allowed. GCC's cc1 and clang's cc1 take more options than the drivers, plugins (``-load``) among them."""
+    if arg.startswith(_CLANG_CC1):
+        return _EXEC if _plugin(arg) or arg.startswith("-load") else _WRITE
+    reason = _reason(arg)
+    if reason:
+        return reason
+    if arg.startswith("-M") and arg not in ("-MT", "-MQ", "-MP") and not arg.startswith(("-MT", "-MQ")):
+        return _WRITE  # -MD file, -MMD file, -MF file
+    name = re.match(r"-([a-z][a-z0-9_-]+)", arg)
+    if name and _CC1_NAME_RE.search(name.group(1)) and not _CC1_READ_RE.match(arg):
         return _WRITE
+    return None
+
+
+def _mllvm_reason(value: str) -> str | None:
+    """Why an LLVM option (``-mllvm value``) is not allowed: those that name a file or folder write there."""
+    return _WRITE if re.search(r"file|dir|output|plugin|load|path", value, re.I) else None
+
+
+def _part_reasons(check, parts: list[str]) -> list[tuple[int, int, str]]:
+    """``(index, count, reason)`` of the parts of ``-Wl,a,b`` (``-Wa,``, ``-Wp,``) that are not allowed; count 2
+    when the part takes the next part as its value (``-Map,fw.map``, ``-mllvm,-info-output-file=x``)."""
+    out = []
+    i = 0
+    while i < len(parts):
+        part = parts[i]
+        nxt = parts[i + 1] if i + 1 < len(parts) else None
+        if check is _cc1_arg and part == "-mllvm":
+            reason = _mllvm_reason(nxt or "")
+            if reason:
+                out.append((i, 2, reason))
+            i += 2
+            continue
+        reason = check(part)
+        if reason:
+            joined = "=" in part or (part.startswith("-o") and part != "-o" and not part.startswith("--"))
+            count = 2 if nxt is not None and not joined and not nxt.startswith("-") else 1
+            out.append((i, count, reason))
+            i += count
+            continue
+        i += 1
+    return out
+
+
+_PASS_THROUGH = {"-Wl,": _linker_arg, "-Wa,": _assembler_arg, "-Wp,": _cc1_arg}
+#: Options whose next argument goes to another program: the check for that argument.
+_X_OPTIONS = {"-Xlinker": _linker_arg, "-Xassembler": _assembler_arg, "-Xpreprocessor": _cc1_arg, "-Xclang": _cc1_arg}
+
+
+def _x_option(arg: str) -> str | None:
+    """``-Xlinker``… for ``arg``, also for GCC's ``--for-linker``/``--for-assembler`` (and their abbreviations)."""
+    if arg in _X_OPTIONS:
+        return arg
+    if arg.startswith("--") and "=" not in arg and len(arg) > 2:
+        name = arg[2:]
+        if "for-linker".startswith(name) and len(name) >= 5:
+            return "-Xlinker"
+        if "for-assembler".startswith(name) and len(name) >= 5:
+            return "-Xassembler"
     return None
 
 
@@ -118,7 +272,7 @@ def _reason(arg: str) -> str | None:
     """Why ``arg`` (one argument of a compiler command line) is not allowed, or ``None``."""
     if arg.startswith("@"):
         return _RESPONSE
-    if arg == "-wrapper" or arg.startswith(("-B", "--config", "-ccc-", "--ld-path")) or _plugin(arg):
+    if arg == "-wrapper" or arg.startswith(("-B", "--config", "-ccc-", "--ld-path", "-gcc-toolchain")) or _plugin(arg):
         return _EXEC
     if arg in ("-load",) or arg.startswith("-load="):
         return _EXEC
@@ -126,29 +280,41 @@ def _reason(arg: str) -> str | None:
         return _EXEC
     if arg in ("-specs", "--specs") or (arg.startswith(("-specs=", "--specs=")) and not _GCC_SPECS_RE.match(arg)):
         return _SPECS
+    if arg.startswith("--for-linker=") or arg.startswith("--for-assembler="):  # GCC: -Xlinker/-Xassembler value
+        value = arg.split("=", 1)[1]
+        return (_linker_arg if arg.startswith("--for-linker") else _assembler_arg)(value) or None
+    if arg.startswith("--") and not _GCC_SPECS_RE.match(arg):
+        hit = _long_hit(arg, _DRIVER_LONG, 1)
+        if hit:
+            return hit
     if arg.startswith(_WRITE_PREFIXES) or (arg.startswith(_WRITE_F) and "=" in arg):
         return _WRITE
     if arg.startswith("-fdiagnostics-format=") and arg.endswith("-file"):
         return _WRITE
-    sub = {"-Wl,": _linker_arg, "-Wa,": _assembler_arg, "-Wp,": _preprocessor_arg}.get(arg[:4])
+    if arg.startswith("-mllvm="):  # clang: the same as -mllvm value
+        return _mllvm_reason(arg[len("-mllvm=") :])
+    sub = _PASS_THROUGH.get(arg[:4])
     if sub:
-        return next((r for r in map(sub, arg[4:].split(",")) if r), None)
+        found = _part_reasons(sub, arg[4:].split(","))
+        return found[0][2] if found else None
     return None
 
 
 def _value_reason(option: str, value: str) -> str | None:
     """Why the separate value of ``-Xlinker``, ``-Xclang``, ``-mllvm``… is not allowed, or ``None``."""
-    if option == "-Xlinker":
-        return _linker_arg(value)
-    if option == "-Xassembler":
-        return _assembler_arg(value)
-    if option == "-Xpreprocessor":
-        return _preprocessor_arg(value)
-    if option == "-Xclang":
-        return _EXEC if value.startswith(_CLANG_CC1) else _reason(value)
     if option == "-mllvm":
-        return _WRITE if re.search(r"file|dir|output|plugin|load", value, re.I) else None
-    return None
+        return _mllvm_reason(value)
+    check = _X_OPTIONS.get(option)
+    return check(value) if check else None
+
+
+def _takes_value(arg: str) -> bool:
+    """True when a refused ``arg`` takes the next argument as its value (``-o file``, ``--output file``)."""
+    if arg in _WITH_VALUE:
+        return True
+    if not arg.startswith("--") or "=" in arg:
+        return False
+    return _long_full(arg, _DRIVER_LONG, 1) not in (None, "save-temps")
 
 
 def unsafe_flags(args: list[str]) -> list[tuple[int, int, str]]:
@@ -158,15 +324,32 @@ def unsafe_flags(args: list[str]) -> list[tuple[int, int, str]]:
     while i < len(args):
         arg = args[i]
         value = args[i + 1] if i + 1 < len(args) else ""
-        if arg in ("-Xlinker", "-Xassembler", "-Xpreprocessor", "-Xclang", "-mllvm"):
-            reason = _value_reason(arg, value)
+        option = _x_option(arg)
+        if option or arg == "-mllvm":
+            option = option or arg
+            # -Xclang -mllvm -Xclang <LLVM option> (also with -Xpreprocessor): the LLVM option is the fourth argument
+            if (
+                option in ("-Xclang", "-Xpreprocessor")
+                and value == "-mllvm"
+                and i + 3 < len(args)
+                and args[i + 2] == arg
+            ):
+                reason = _mllvm_reason(args[i + 3])
+                if reason:
+                    out.append((i, 4, reason))
+                i += 4
+                continue
+            reason = _value_reason(option, value)
             if reason:
-                out.append((i, 2, reason))
+                # -Xclang -load -Xclang x.so, -Xlinker -Map -Xlinker x.map: the value goes with the option
+                pair = option != "-mllvm" and i + 3 < len(args) and args[i + 2] == arg
+                count = 4 if pair and "=" not in value and not args[i + 3].startswith("-") else 2
+                out.append((i, count, reason))
             i += 2
             continue
         reason = _reason(arg)
         if reason:
-            count = 2 if arg in _WITH_VALUE and i + 1 < len(args) else 1
+            count = 2 if _takes_value(arg) and i + 1 < len(args) else 1
             out.append((i, count, reason))
             i += count
             continue
@@ -189,16 +372,9 @@ def check_user_flags(args: list[str]) -> list[str]:
 def _clean_pass_through(arg: str) -> str | None:
     """``-Wl,a,b,…`` (``-Wa,``/``-Wp,``) without the parts that are not allowed (and the value of such a part:
     ``-Wl,-Map,x.map``); ``None`` when nothing is left."""
-    check = {"-Wl,": _linker_arg, "-Wa,": _assembler_arg, "-Wp,": _preprocessor_arg}[arg[:4]]
     parts = arg[4:].split(",")
-    kept, i = [], 0
-    while i < len(parts):
-        part = parts[i]
-        if check(part):
-            i += 2 if part in ("-o", "-Map", "--Map", "--output", "--dependency-file", "-MF", "-MD", "-MMD") else 1
-            continue
-        kept.append(part)
-        i += 1
+    drop = {j for i, count, _ in _part_reasons(_PASS_THROUGH[arg[:4]], parts) for j in range(i, i + count)}
+    kept = [p for j, p in enumerate(parts) if j not in drop]
     return arg[:4] + ",".join(kept) if kept else None
 
 
@@ -207,7 +383,7 @@ def drop_unsafe_flags(args: list[str]) -> list[str]:
     skip: set[int] = set()
     cleaned: dict[int, str | None] = {}
     for i, count, _ in unsafe_flags(args):
-        if args[i][:4] in ("-Wl,", "-Wa,", "-Wp,"):
+        if args[i][:4] in _PASS_THROUGH:
             cleaned[i] = _clean_pass_through(args[i])
         else:
             skip.update(range(i, i + count))

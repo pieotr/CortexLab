@@ -1734,6 +1734,10 @@ h2.sect {
   border-color: var(--rose);
   background: var(--panel);
 }
+.drop:focus-visible {
+  outline: 2px solid var(--rose);
+  outline-offset: 2px;
+}
 .drop input {
   display: none;
 }
@@ -2069,6 +2073,10 @@ footer .lnk {
 .pi .pair {
   color: var(--s3);
   font-weight: 700;
+}
+/* jasny motyw: znak pary dual-issue (∥) z kontrastem co najmniej 4,5:1 do tła wiersza */
+:root[data-theme='light'] .pi .pair {
+  color: #00735d;
 }
 
 /* ---- v2: rdzenie, lekcje, ISA, przerwania, CMSIS, optymalizator ---- */

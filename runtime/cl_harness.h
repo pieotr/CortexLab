@@ -177,7 +177,8 @@ static inline uint32_t __QADD16(uint32_t x, uint32_t y)
        __cl_a > __cl_m ? __cl_m : (__cl_a < -__cl_m - 1 ? -__cl_m - 1 : __cl_a); })
 #  endif
 #endif
-/* odczyt dwóch próbek q15 jednym LDR (jak read_q15x2 w CMSIS) */
+/* odczyt dwóch próbek q15 naraz (jak read_q15x2 w CMSIS): jeden LDR na rdzeniach z dostępem
+   niewyrównanym (M3 i nowsze); na M0/M0+ kompilator składa słowo z mniejszych odczytów */
 static inline __attribute__((always_inline)) int32_t cl_read_q15x2(const int16_t *p)
 { int32_t v; __builtin_memcpy(&v, p, 4); return v; }
 

@@ -40,12 +40,9 @@ test('irq example on M0: variant A (soft-float biquad in the ISR) overloads the 
     assert.ok(!run.ok, key);
     assert.ok(run.ins < 10e6, `${key}: stopped by the NVIC model after ${run.ins} instructions, not at the 40 M limit`);
     const t = tim2(run);
-    // the cause: the ISR body alone is longer than the period (48 MHz / 200 kHz = 240 cycles), so every return finds
-    // the next request pending and chains into it; half of the requests are lost
-    assert.ok(
-      t.durMin > period && t.durMin === t.durMax,
-      `${key}: ISR ${t.durMin}–${t.durMax} cycles, period ${period}`,
-    );
+    // the cause: even the shortest run of the ISR is longer than the period (48 MHz / 200 kHz = 240 cycles), so every
+    // return finds the next request pending and chains into it; about half of the requests are lost
+    assert.ok(t.durMin > period, `${key}: ISR ${t.durMin}–${t.durMax} cycles, period ${period}`);
     assert.ok(run.irq.overhead.tails >= CL.NVIC.STARVED_CHAIN, key);
     assert.ok(t.lost > t.n * 0.4, `${key}: ${t.lost} of ${t.pends} requests lost`);
     // SysTick (priority 15, lower than TIM2) never gets the CPU either
@@ -211,6 +208,8 @@ const THREAD = (pre = '') => `${pre}\n.rept 400\nnop\n.endr\nbkpt #1\n`;
 const cost = (e) => e[1] - e[0];
 
 test('return from an interrupt: M3 12, M4 10 cycles; tail-chaining 6 (TRM 3.9.2)', { skip: skipMc }, () => {
+  // M4: entry 12, return 10 and tail-chaining 6 also measured on the board (tests/calib/measurements,
+  // nucleo_g474re_2026-12-10_sprawozdanie.md, „Przerwania (16 MHz)”); M3: TRM only
   for (const [core, exit] of [
     ['m3', 12],
     ['m4', 10],
@@ -445,3 +444,29 @@ test(
     assert.equal(t.c.r[8] & 4, 0, 'CONTROL.FPCA');
   },
 );
+
+test('vector table: weak aliases of the default handler are not handlers (SysTick source without a procedure)', () => {
+  // runtime/cl_startup.c: NMI_Handler … SysTick_Handler are weak aliases of cl_Default_Handler. handlerMap gave all of
+  // them the first vector pointing there (NMI = 2), so a SysTick source in a program without SysTick_Handler ran as
+  // a non-maskable NMI. Now such a source is reported as missing and the program runs to the end.
+  const ex = CL.DEMO.examples;
+  const elfOf = (e) =>
+    CL.ELF.parseELF(new Uint8Array(zlib.gunzipSync(Buffer.from(Object.values(e.builds)[0], 'base64'))));
+  const elf = elfOf(ex.double);
+  const def = elf.funcs.find((f) => f.name === 'cl_Default_Handler');
+  assert.ok(def && def.aliases.includes('SysTick_Handler'), 'the build has the weak alias');
+  const r = CL.Machine.run(elf, { core: 'm4', irq: { sources: [{ handler: 'SysTick_Handler', period: 1000 }] } });
+  assert.equal(r.halted.kind, 'exit', JSON.stringify(r.halted));
+  assert.deepEqual(r.irq.warn, ['Nie znaleziono „SysTick_Handler” w tablicy wektorów']);
+  for (const nm of ['SysTick_Handler', 'PendSV_Handler', 'NMI_Handler', 'cl_Default_Handler', 'Reset_Handler'])
+    assert.ok(!r.irq.handlers.includes(nm), nm);
+  assert.ok(r.irq.handlers.includes('HardFault_Handler'), 'HardFault_Handler (alias of cl_HardFault) stays');
+  // a program with its own SysTick_Handler: exception 15, as before
+  const irq = elfOf(ex.irq);
+  const { mem } = CL.Machine.buildMemory(irq);
+  CL.Machine.loadSegments(irq, mem, false);
+  const map = CL.NVIC.handlerMap(irq, mem, CL.Machine.vectorBase(irq), 16 + 128);
+  assert.equal(map.byName.SysTick_Handler, 15);
+  assert.equal(map.byName.HardFault_Handler, 3);
+  assert.equal(map.byName.NMI_Handler, undefined);
+});

@@ -22,8 +22,41 @@
   let saveT = null;
   const save = () => {
     clearTimeout(saveT);
-    saveT = setTimeout(A.persist, 400);
+    saveT = setTimeout(() => {
+      saveT = null;
+      A.persist();
+    }, 400);
   };
+  /** Zapis odłożony przez save() od razu: przeładowanie albo zamknięcie karty w ciągu 400 ms od ostatniej zmiany
+   *  (np. Ctrl+S, F5 zaraz po wpisaniu kodu) nie gubi ostatnich znaków. */
+  const flushSave = () => {
+    if (!saveT) return;
+    clearTimeout(saveT);
+    saveT = null;
+    A.persist();
+  };
+  if (typeof window !== 'undefined' && window && typeof document !== 'undefined') {
+    window.addEventListener('pagehide', flushSave);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushSave();
+    });
+  }
+
+  /** Wyniki policzone dla innego kodu niż ten w edytorze: kod wariantów (pliki, rdzeń wariantu) albo testy zmienione
+   *  po uruchomieniu kompilacji. Zwraca uwagę do pokazania nad wynikami albo ''. Nazwa wariantu nie zmienia wyników. */
+  function staleNote() {
+    const r = S.results;
+    if (!r || S.running || !Array.isArray(r.variants)) return '';
+    const sig = (v) =>
+      (v.core || '') + '\u0001' + (v.files || []).map((f) => f.name + '\u0002' + f.code).join('\u0003');
+    const code =
+      r.variants.length !== S.variants.length ||
+      r.variants.some((v, i) => v.id !== S.variants[i].id || sig(v) !== sig(S.variants[i]));
+    const tests = typeof r.tests === 'string' && r.tests !== (S.tests || '');
+    if (!code && !tests) return '';
+    const what = code && tests ? 'Kod i testy zmieniły się' : code ? 'Kod zmienił się' : 'Testy zmieniły się';
+    return `<div class="callout warn stale" role="status"><b>${what} po tej kompilacji</b>, więc wyniki poniżej dotyczą poprzedniej wersji. Kliknij <button class="lnk" data-runall>Kompiluj i porównaj</button> (Ctrl+Enter), żeby je odświeżyć.</div>`;
+  }
 
   function M(key) {
     const r = S.results;
@@ -282,7 +315,11 @@
         }),
     );
     const renVar = async (i) => {
-      const n = await U.dialog('Nazwa wariantu', { input: S.variants[i].name });
+      // jedna linia bez tabulatorów, najwyżej 80 znaków (jak nazwa projektu)
+      const n = String((await U.dialog('Nazwa wariantu', { input: S.variants[i].name })) || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80);
       if (n) {
         S.variants[i].name = n;
         save();
@@ -297,7 +334,7 @@
         (s.onclick = async (e) => {
           e.stopPropagation();
           const i = +s.dataset.del;
-          if (!(await U.dialog('Usunąć wariant ' + S.variants[i].id + '?', { ok: 'Usuń' }))) return;
+          if (!(await U.dialog('Usunąć wariant ' + S.variants[i].id + '?', { ok: 'Usuń', danger: true }))) return;
           S.variants.splice(i, 1);
           S.av = 0;
           save();
@@ -337,6 +374,7 @@
             !(await U.dialog('Usunąć plik ' + vv.files[i].name + '?', {
               text: 'Plik zniknie tylko z tego wariantu.',
               ok: 'Usuń',
+              danger: true,
             }))
           )
             return;
@@ -353,8 +391,16 @@
         ok: 'Dodaj',
       });
       if (!n) return;
-      if (!/^[\w.-]+\.(c|h)$/.test(n)) {
+      if (!/\.(c|h)$/.test(n)) {
         U.toast('Nazwa musi kończyć się na .c albo .h', 'err');
+        return;
+      }
+      // nazwa trafia do poleceń kompilatora i #include: bez spacji, polskich liter i znaków specjalnych
+      if (!/^[A-Za-z0-9_][\w.-]*\.(c|h)$/.test(n)) {
+        U.toast(
+          `„${n}”: nazwa pliku może mieć tylko litery bez ogonków, cyfry, _ - i kropkę (bez spacji, nie zaczyna się od - ani kropki), np. moj_plik.c`,
+          'err',
+        );
         return;
       }
       if (H.RESERVED_RE.test(n)) {
@@ -926,8 +972,8 @@
       : !call
         ? '<span class="cfg-st warn">wybierz funkcję</span>'
         : errs
-          ? `<span class="cfg-st err">${errs} ${errs === 1 ? 'błąd' : errs < 5 ? 'błędy' : 'błędów'} do poprawienia</span>`
-          : `<span class="cfg-st ok" data-tip="Wygenerowany program pomiarowy skompiluje się z tymi ustawieniami.">✓ gotowe${warns ? ` · ${warns} ${warns === 1 ? 'uwaga' : 'uwagi'}` : ''}</span>`;
+          ? `<span class="cfg-st err">${U.pl(errs, 'błąd', 'błędy', 'błędów')} do poprawienia</span>`
+          : `<span class="cfg-st ok" data-tip="Wygenerowany program pomiarowy skompiluje się z tymi ustawieniami.">✓ gotowe${warns ? ` · ${U.pl(warns, 'uwaga', 'uwagi', 'uwag')}` : ''}</span>`;
     const inputs = call
       ? call.args.map((a, ai) => ({ a, ai })).filter(({ a }) => a.kind !== 'buf' || a.dir !== 'out')
       : [];
@@ -1468,7 +1514,7 @@
             ? { b: fx(sg) + '×', w: 'wolniej' }
             : { b: fx(1 / sg) + '×', w: 'szybciej' };
     el.innerHTML = `
-  <section class="band">
+  <section class="band">${staleNote()}
     <div class="head2"><div><h1>${nobr(esc(finding))}</h1><p class="lede">${U.pl(ms.length, 'build', 'buildy', 'buildów')}, benchmark „${esc(best.bench.name)}”, modele: ${esc([...new Set(ms.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag" title="Przykłady skompilowane wcześniej clangiem z uproszczoną biblioteką C i soft-float CortexLab (bez newlib i libgcc). Czasy programowych funkcji float/double różnią się od buildów GCC.">dane demo (clang)</span>' : ''}${tcText(S.results.toolchain)}</p><p class="jump"><button class="lnk" id="toAllT" data-tip="Tabela pod wykresami: każdy build z przejściem do Potoku, ELF, różnic względem bazowego i logu kompilacji.">Wszystkie buildy: tabela z przejściem do Potoku i ELF ↓</button></p></div>
       <div class="row">${benchPicker()}<label class="fld">Bazowy build <select id="baseSel">${ks.map((k) => `<option value="${esc(k)}"${k === S.base ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label></div></div>
     ${failPanel()}
@@ -1496,7 +1542,7 @@
           const ov = A.irqOverload(m.b);
           return ov
             ? `<tr class="fail over"><td>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td colspan="10">przeciążenie przerwaniami: ${esc(A.irqOverloadText(m.b))} <button class="lnk" data-irqsel="${esc(k)}">Przerwania</button></td></tr>`
-            : `<tr class="fail"><td>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td colspan="10">${esc(m.b.ok ? `błąd w emulatorze: ${m.b.error || 'brak wyniku'}` : m.b.error || 'błąd')} <button class="lnk" data-log="${esc(k)}">pokaż log</button></td></tr>`;
+            : `<tr class="fail"><td>${esc(m.v.id)}</td><td>${esc(m.c.label)}</td><td colspan="10">${esc(m.b.ok ? (m.b.unreadable ? m.b.error : `błąd w emulatorze: ${m.b.error || 'brak wyniku'}`) : m.b.error || 'błąd')} <button class="lnk" data-log="${esc(k)}">pokaż log</button></td></tr>`;
         }
         if (!(m.cyc > 0))
           // wykonany bez błędu, ale bez pomiaru: poza rankingiem; ELF pokaże, co zostało z mierzonego kodu
@@ -1757,7 +1803,7 @@
     return `<div class="panel failp" role="alert"><h3>${esc(head)}</h3>${shown
       .map(
         (g) =>
-          `<div class="failg"><p><b>${esc(g.m.v.id)}</b> · ${esc(where(g))}: ${esc(g.m.b.ok ? 'błąd w emulatorze' : g.m.b.error || 'błąd')} <button class="lnk" data-log="${esc(g.m.key)}">pełny log</button></p><pre class="log">${esc(g.msg)}</pre></div>`,
+          `<div class="failg"><p><b>${esc(g.m.v.id)}</b> · ${esc(where(g))}: ${esc(g.m.b.ok ? (g.m.b.unreadable ? 'nieczytelny plik ELF' : 'błąd w emulatorze') : g.m.b.error || 'błąd')} <button class="lnk" data-log="${esc(g.m.key)}">pełny log</button></p><pre class="log">${esc(g.msg)}</pre></div>`,
       )
       .join(
         '',
@@ -2173,13 +2219,13 @@
       return h;
     };
 
-    el.innerHTML = `<section class="band potok">
+    el.innerHTML = `<section class="band potok">${staleNote()}
     <div class="head2"><div><h1>Potok: ${nobr(esc(m.label))}</h1><p class="lede">${m.core.dual ? 'Model Cortex-M7: 6 etapów, dual-issue (instrukcje w parze oznaczone ∥), predykcja skoków.' : m.core.m55 ? 'Model Cortex-M55: 4 etapy (FPU i Helium: 5), pary instrukcji 16-bitowych (∥), Helium w taktach po 64 bity (wektor 128-bit = 2 takty), nakładanie się instrukcji wektorowych z różnych potoków, pętle LE/LETP bez kary po pierwszej iteracji.' : 'Model in-order ' + esc(m.core.name) + ' (' + m.core.stages + ' etapy).'} Najedź na komórkę, żeby zobaczyć, czemu instrukcja czekała.</p></div>
     <div class="row"><label class="fld">Build <select id="pkSel">${ks.map((k) => `<option value="${esc(k)}"${k === ps.key ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label>
     ${benches.length > 1 ? `<label class="fld">Benchmark <select id="pbSel">${benches.map((x, i) => `<option value="${i}"${i === ps.bench ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>` : ''}</div></div>
     <div class="panel ptarget"><h2>Co analizuję</h2>
       <div class="row"><label class="fld grow">Zakres <select id="ptSel">${groupsHtml()}</select></label>
-      ${tg.kind !== 'all' ? `<label class="fld" data-tip="${tg.kind === 'fn' ? `Które wywołanie funkcji w oknie pomiaru pokazać${callN > 1 ? ` (1–${U.fmt(callN)})` : ''}. Dalsze wywołania wymagają przeliczenia programu do tego miejsca.` : 'Które wykonanie wstawionego kodu (kolejne wejście w jego instrukcje z funkcji, do której go wstawiono) w oknie pomiaru pokazać.'}">${tg.kind === 'fn' ? 'Wywołanie nr' : 'Wykonanie nr'} <span class="row nowrap"><button class="btn sm" id="pnPrev" aria-label="Poprzednie"${ps.nth <= 1 ? ' disabled' : ''}>‹</button><input id="pnIn" type="number" min="1"${callN ? ` max="${callN}"` : ''} value="${ps.nth}"><button class="btn sm" id="pnNext" aria-label="Następne"${callN && ps.nth >= callN ? ' disabled' : ''}>›</button></span></label>` : ''}</div>
+      ${tg.kind !== 'all' ? `<div class="fld" role="group" aria-labelledby="pnLbl" data-tip="${tg.kind === 'fn' ? `Które wywołanie funkcji w oknie pomiaru pokazać${callN > 1 ? ` (1–${U.fmt(callN)})` : ''}. Dalsze wywołania wymagają przeliczenia programu do tego miejsca.` : 'Które wykonanie wstawionego kodu (kolejne wejście w jego instrukcje z funkcji, do której go wstawiono) w oknie pomiaru pokazać.'}"><span id="pnLbl">${tg.kind === 'fn' ? 'Wywołanie nr' : 'Wykonanie nr'}</span> <span class="row nowrap"><button class="btn sm" id="pnPrev" aria-label="Poprzednie"${ps.nth <= 1 ? ' disabled' : ''}>‹</button><input id="pnIn" type="number" min="1" aria-labelledby="pnLbl"${callN ? ` max="${callN}"` : ''} value="${ps.nth}"><button class="btn sm" id="pnNext" aria-label="Następne"${callN && ps.nth >= callN ? ' disabled' : ''}>›</button></span></div>` : ''}</div>
       <p class="pdesc">${desc}</p></div>
     <div id="pKpi"></div>
     <div class="panel" id="pDiagP"><div class="row between"><h2>Diagram potoku</h2><div class="row">
@@ -2690,7 +2736,7 @@
     const sec = (t, sub) =>
       `<tr class="sec"><th class="tn" colspan="${ncol + 1}">${t}${sub ? ` <small>${sub}</small>` : ''}</th></tr>`;
     const chkRows = chk.rows.map((r, i) => ({ r, i })).sort((a, b) => a.r.order - b.r.order);
-    el.innerHTML = `<section class="band">
+    el.innerHTML = `<section class="band">${staleNote()}
     <div class="head2"><div><h1>${esc(header)}</h1><p class="lede">Wyniki każdego buildu porównuję z buildem referencyjnym, a testy z pliku testy.c sprawdzam w każdym buildzie osobno.${outHead && outHead.level ? ` <button class="lnk" data-go="wyjscia">Szczegóły i podgląd wartości</button>` : ''}</p>
     ${howTo(`<p>Każdy build działa w emulatorze. Wyniki mierzonej funkcji w każdym zestawie danych są porównywane z buildem referencyjnym zawsze, bez pisania testów: liczby całkowite dokładnie, float z tolerancją ustawioną w „Co mierzymy” (pod nazwą wyjścia). Testy <code>TEST(…)</code> z pliku testy.c są dodatkiem.</p>
       <ul class="symkey"><li><b>=</b> identyczne bity</li><li><b>≈</b> różnica w tolerancji</li><li><b>≉</b> float poza tolerancją</li><li><b>≠</b> inne wartości</li><li><b>✗</b> brak wyjścia</li><li><b>—</b> build się nie skompilował albo nie wykonał</li></ul>`)}</div>
@@ -2879,5 +2925,5 @@
   }
 
   CL.Views = V;
-  CL.ViewsHelpers = { M, keysOk, save, esc, nobr, vIndex, errExcerpt, emptyState, howTo, kbPrep, KB_ROWS };
+  CL.ViewsHelpers = { M, keysOk, save, esc, nobr, vIndex, errExcerpt, emptyState, howTo, kbPrep, KB_ROWS, staleNote };
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

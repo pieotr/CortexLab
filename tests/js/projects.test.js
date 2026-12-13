@@ -114,13 +114,18 @@ test('project export and import round trip', () => {
   local.clear();
   newTab();
   S.variants[0].name = 'Eksport';
+  P.rename(P.current(), 'Mój FIR: wersja 1/2');
   const f = P.exportJson();
-  assert.match(f.name, /\.cortexlab\.json$/);
+  // nazwa pliku z nazwy projektu: litery z ogonkami zostają, spacje i znaki niedozwolone w nazwach plików → _
+  assert.equal(f.name, 'Mój_FIR_wersja_1_2.cortexlab.json');
+  const saved = JSON.parse(JSON.stringify(A.snapshot()));
   const before = P.list().length;
   P.importJson(f.text);
   assert.equal(P.list().length, before + 1);
-  assert.equal(S.variants[0].name, 'Eksport');
-  assert.notEqual(P.name(), JSON.parse(f.text).name, 'imported copy gets a unique name');
+  // the imported copy is the same project: code, tests, configurations, core model, interrupts
+  assert.deepEqual(JSON.parse(JSON.stringify(A.snapshot())), saved);
+  assert.equal(P.name(), 'Mój FIR: wersja 1/2 (2)', 'imported copy gets a unique name');
+  assert.equal(P.autoNamed(), false, 'the user’s name stays the user’s name after the round trip');
   assert.throws(() => P.importJson('{"a":1}'), /projektu CortexLab/);
 });
 
@@ -151,6 +156,76 @@ test('importing .c/.h files replaces the empty template and picks the function t
   ]);
   assert.match(S.variants[0].files[0].code, /0\.5f/);
   assert.match(S.variants[1].files[0].code, /\(void\)x/);
+});
+
+// docs/user-guide.md, „Import plików”: folder bez Debug/, Release/ i build/; pliki o nazwach plików generowanych
+// (testy.c, cl_main.c, cl_user.h, …) jako user_…, z poprawionymi #include; plik o tej samej nazwie i innym kodzie
+// jest zastępowany po potwierdzeniu
+test('importing a folder: build folders skipped, generated file names become user_…, a changed file needs a yes', async () => {
+  local.clear();
+  newTab();
+  P.create('Folder', () => A.loadEmpty());
+  const inDir = (rel, text) => ({ ...file(rel.split('/').pop(), text), webkitRelativePath: rel });
+  await P.importFiles([
+    inDir('proj/src/filtr.c', '#include "cl_user.h"\nint filtr(int x) { return 2 * x; }\n'),
+    inDir('proj/src/cl_user.h', 'int filtr(int x);\n'),
+    inDir('proj/src/testy.c', '#include "inc/cl_user.h"\nint t(void) { return 0; }\n'),
+    inDir('proj/Debug/stary.c', 'int stary(void) { return 1; }\n'),
+    inDir('proj/Release/r.c', 'int r(void) { return 1; }\n'),
+    inDir('proj/build/gen.c', 'int gen(void) { return 1; }\n'),
+  ]);
+  const files = () => Object.fromEntries(S.variants[0].files.map((f) => [f.name, f.code]));
+  assert.deepEqual(Object.keys(files()), ['filtr.c', 'user_cl_user.h', 'user_testy.c']);
+  assert.match(files()['filtr.c'], /^#include "user_cl_user\.h"\n/);
+  assert.match(files()['user_testy.c'], /^#include "inc\/user_cl_user\.h"\n/);
+  // the same name with other code: replaced only after a yes
+  const dialog = U.dialog;
+  try {
+    U.dialog = async () => false;
+    await P.importFiles([file('filtr.c', 'int filtr(int x) { return 3 * x; }\n')]);
+    assert.match(files()['filtr.c'], /2 \* x/);
+    U.dialog = async () => true;
+    await P.importFiles([file('filtr.c', 'int filtr(int x) { return 3 * x; }\n')]);
+    assert.match(files()['filtr.c'], /3 \* x/);
+  } finally {
+    U.dialog = dialog;
+  }
+});
+
+test('importing files: the message counts them with the right Polish plural (1 plik, 2 pliki, 5 plików, 22 pliki)', async () => {
+  const toasts = [];
+  const toast = U.toast;
+  U.toast = (m) => toasts.push(m);
+  try {
+    // Polish: 1 plik; 2–4, 22–24, 32–34… pliki (but 12–14 plików); the rest plików
+    const WANT = {
+      1: 'plik',
+      2: 'pliki',
+      4: 'pliki',
+      5: 'plików',
+      12: 'plików',
+      13: 'plików',
+      21: 'plików',
+      22: 'pliki',
+      24: 'pliki',
+      25: 'plików',
+    };
+    for (const [n, want] of Object.entries(WANT).map(([k, v]) => [Number(k), v])) {
+      local.clear();
+      newTab();
+      P.create('Liczba ' + n, () => A.loadEmpty());
+      toasts.length = 0;
+      await P.importFiles(
+        Array.from({ length: n }, (_, i) => file(`f${i}.c`, `int f${i}(int x) { return x + ${i}; }\n`)),
+      );
+      assert.ok(
+        toasts.some((m) => m.startsWith(`Zaimportowano ${n} ${want}`)),
+        `${n}: ${toasts.join(' | ')}`,
+      );
+    }
+  } finally {
+    U.toast = toast;
+  }
 });
 
 test('one project model: the name follows the example only when the app chose it, loading is explicit', async () => {
@@ -187,6 +262,12 @@ test('one project model: the name follows the example only when the app chose it
   assert.equal(await P.replaceCode(EX.byId('q15').title, () => A.loadExample('q15', true)), true);
   assert.notEqual(P.current(), mine);
   assert.equal(P.name(), EX.byId('q15').title);
+  assert.equal(P.autoNamed(), true);
+  // „Zmień nazwę” w projekcie nazwanym przez aplikację: od teraz to nazwa użytkownika (docs/user-guide.md, Projekt
+  // i przykład), następny przykład już jej nie zastąpi bez pytania
+  P.rename(P.current(), 'Mój q15');
+  assert.equal(P.autoNamed(), false);
+  P.rename(P.current(), EX.byId('q15').title, true);
   assert.equal(P.autoNamed(), true);
   assert.equal(P.name(mine), 'Moje filtry');
   assert.equal(P.load(mine).exId, 'irq', 'the other project keeps its code');

@@ -150,12 +150,20 @@
     ${pj.fw ? '<div class="panel" id="pjFwRes"></div>' : ''}
   </section>`;
     const scan = async () => {
-      pj.path = U.$('#pjPath').value.trim();
-      save();
+      const path = U.$('#pjPath').value.trim();
       if (scanErr) U.toastDrop(scanErr); // błąd poprzedniego skanowania nie zostaje obok nowego wyniku
       scanErr = null;
+      if (!path) {
+        scanErr = 'Wpisz ścieżkę folderu projektu albo wybierz go przyciskiem „Przeglądaj…”.';
+        U.toast(scanErr, 'err');
+        U.$('#pjPath').focus();
+        return;
+      }
       try {
-        pj.info = await R.api('/api/project/scan', { path: pj.path });
+        // ścieżka i opis projektu zmieniają się razem: po nieudanym skanowaniu zostaje poprzedni projekt z jego ścieżką
+        pj.info = await R.api('/api/project/scan', { path });
+        pj.path = path;
+        save();
         pj.files = [];
         pj.fw = null;
         if (pj.info.core && CL.Timing.CORES[pj.info.core]) {
@@ -171,6 +179,13 @@
       }
     };
     U.$('#pjScan', el).onclick = scan;
+    // Enter w polu ścieżki = Skanuj (jak w formularzu)
+    U.$('#pjPath', el).onkeydown = (e) => {
+      if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && R.helper.online) {
+        e.preventDefault();
+        scan();
+      }
+    };
     U.$('#pjBrowse', el).onclick = () =>
       browse(U.$('#pjPath').value.trim(), (p) => {
         U.$('#pjPath').value = p;
@@ -356,7 +371,7 @@
       }))
       .sort((a, b) => b.spread - a.spread)
       .slice(0, 25);
-    el.innerHTML = `<h2>Firmware: rozmiar w ${ok.length} konfiguracjach</h2>${fails.length ? `<div class="callout bad">${fails.length} buildów się nie powiodło: ${fails.map((b) => esc(lbl(b.config))).join(', ')}<pre class="log">${esc(fails[0].log.slice(0, 3000))}</pre></div>` : ''}
+    el.innerHTML = `<h2>Firmware: rozmiar w ${ok.length === 1 ? 'jednej konfiguracji' : `${ok.length} konfiguracjach`}</h2>${fails.length ? `<div class="callout bad">${fails.length === 1 ? 'Jeden build się nie powiódł' : `${U.pl(fails.length, 'build', 'buildy', 'buildów')} ${U.plw(fails.length, '', 'się nie powiodły', 'się nie powiodło')}`}: ${fails.map((b) => esc(lbl(b.config))).join(', ')}<pre class="log">${esc(fails[0].log.slice(0, 3000))}</pre></div>` : ''}
     <div class="grid2"><div><h3>Flash</h3><div id="fwF"></div></div><div><h3>RAM (.data + .bss)</h3><div id="fwR"></div></div></div>
     <h3>Funkcje, które najbardziej zmieniają rozmiar</h3><div class="scroll"><table class="tbl"><thead><tr><th>funkcja</th>${ok.map((b) => `<th class="n">${esc(lbl(b.config))}</th>`).join('')}</tr></thead><tbody>${top.map((t) => `<tr><td><code>${esc(t.n)}</code></td>${ok.map((b) => `<td class="n">${t.r[b.config] != null ? U.fmt(t.r[b.config]) : '<span class="muted">—</span>'}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     Ch.bars(
@@ -385,9 +400,21 @@
   }
   async function browse(start, pick, title) {
     const m = U.$('#modal');
-    const go = async (p) => {
+    // first: pierwsze otwarcie okna; ścieżka z pola, która nie istnieje (literówka, usunięty folder), otwiera
+    // najbliższy istniejący folder nadrzędny, a w ostateczności folder domowy, zamiast samego komunikatu o błędzie
+    const go = async (p, first) => {
       try {
-        const r = await R.api('/api/fs/list', { path: p });
+        let r = null;
+        for (let q = p; ; ) {
+          try {
+            r = await R.api('/api/fs/list', { path: q });
+            break;
+          } catch (e) {
+            const up = q.replace(/[\\/]+$/, '').replace(/[\\/][^\\/]*$/, '');
+            if (!first || e.net || !q) throw e;
+            q = up && up !== q ? up : '';
+          }
+        }
         m.innerHTML = `<div class="dlg wide" role="dialog" aria-modal="true" aria-labelledby="fsT"><h2 id="fsT">${esc(title || 'Wybierz folder projektu')}</h2><p class="muted"><code>${esc(r.path || 'dyski')}</code>${r.is_project ? ' <span class="tag">projekt CMake ze skompilowanym buildem</span>' : ''}</p><div class="flist tall">${r.parent && r.path ? `<button class="fitem" data-p="${esc(r.parent)}">⬑ ..</button>` : ''}${r.dirs.map((d) => `<button class="fitem" data-p="${esc(r.path ? r.path.replace(/[\\/]$/, '') + '/' + d : d)}">▸ ${esc(d)}</button>`).join('')}</div><div class="row end"><button class="btn" id="brC">Anuluj</button><button class="btn pri" id="brOk"${r.path ? '' : ' disabled'}>Wybierz ten folder</button></div></div>`;
         m.classList.add('show');
         U.$$('.fitem', m).forEach((b) => (b.onclick = () => go(b.dataset.p)));
@@ -400,7 +427,7 @@
         U.toast(e.message, 'err');
       }
     };
-    go(start || '');
+    go(start || '', true);
   }
 
   // =================================================================== USTAWIENIA
@@ -589,7 +616,7 @@
         (b) =>
           (b.onclick = async () => {
             const p = (st.custom_toolchains || [])[+b.dataset.tcrm];
-            if (p == null || !(await U.dialog('Usunąć ścieżkę?', { text: p, ok: 'Usuń' }))) return;
+            if (p == null || !(await U.dialog('Usunąć ścieżkę?', { text: p, ok: 'Usuń', danger: true }))) return;
             try {
               await R.api('/api/toolchains/remove', { path: p });
               await R.probe();

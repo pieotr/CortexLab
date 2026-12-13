@@ -126,7 +126,45 @@ Doszedł gotowiec q31/q15 kontra float.
 - `tools/build_demo.py` daje te same dane przy każdym uruchomieniu.
 - **Teksty**: poprawione twierdzenia w opisach instrukcji, lekcjach, dokumentacji i README. Obejmują czasy instrukcji
   zgodne z modelem, składnię Armv6-M, odwołania do TRM i RM, rozmiary enumów (GCC 1/2/4 bajty, clang 4) oraz
-  `-falign-loops` przy -O1…-O3. Testy `tests/js/v4_facts.test.js` pilnują ich zgodności z modelem.
+  `-falign-loops` przy -O1…-O3. Testy `tests/js/facts_*.test.js` pilnują ich zgodności z modelem.
+- **Druga runda weryfikacji** (przed wydaniem 4.0.0):
+  - nieczytelny plik ELF jednego buildu (np. obcięty) przerywał cały przebieg i przepadały wyniki pozostałych.
+    Teraz tylko ten build ma błąd „nieczytelny plik ELF”, a reszta ma wyniki;
+  - „Zastosuj” w Ustawieniach modelu w trakcie kompilacji: cały przebieg liczy się modelem z chwili uruchomienia,
+    a zaraz po nim wyniki są przeliczane nowym. Dwa szybkie „Zastosuj” nie zostawiają starszego wyniku;
+  - program zakończony kodem różnym od zera (`exit(N)`, `abort()`, niespełniony `assert`) dostaje ostrzeżenie
+    w wynikach i w komunikacie po przebiegu; wcześniej liczył się jak poprawne zakończenie;
+  - powrót z `main` działa jak `exit()` (C11 5.1.2.2.3): wywołuje funkcje `atexit` i funkcje
+    z `__attribute__((destructor))`; wcześniej robiło to tylko `exit()` wywołane z kodu, a destruktorów nie wywoływało
+    nic. Każdy build ma przez to ok. 40 bajtów kodu więcej na końcu programu, poza oknami pomiaru;
+  - helper, który przestał odpowiadać w trakcie przebiegu, zmienia stan na „tryb offline”; licznik postępu nie
+    pokazuje „0/0”;
+  - jednostki dobierane po zaokrągleniu: 9,996 µs to „10,0 µs”, 999,96 µs to „1,00 ms”, 999,7 Hz to „1,0 kHz”;
+    odmiana przy liczbach niecałkowitych zgadza się z pokazaną liczbą;
+  - tryb „bez potoku” nie bywa już krótszy niż czas do gotowego wyniku (VDIV, VSQRT na M4/M33/M7, F64 na M55),
+    a suma cykli klas instrukcji na M55 równa się cyklom minus przestoje;
+  - pochodzenie parametrów M4 `popPcP` i `alignP`: „pomiary” (płytka NUCLEO-G474RE), a nie „model”; opis M55
+    mówi, które czasy pochodzą z Software Optimization Guide, a które są założeniem;
+  - emulator: UNPREDICTABLE LDM/STM/PUSH.W/POP.W zatrzymuje program; LDRB/LDRH rejestrów systemowych zwracają
+    8/16 bitów; skok do obszaru urządzeń daje MemManage (na M0 HardFault) zamiast wielosekundowego zawieszenia;
+    SVC w procedurze obsługi, powrót z T=0 (INVSTATE) i niezgodny IPSR (INVPC), FPCCR.LSPACT, SLEEPONEXIT,
+    STIR z trybu nieuprzywilejowanego, SysTick z RVR=0; odporny odczyt ELF (rozszerzona numeracja sekcji,
+    uszkodzone `.debug_line`, segmenty powyżej 4 GB);
+  - harness: `char*` dostaje napis zakończony zerem, tablice o rozmiarze z parametru (VLA), enum powyżej 32 bitów,
+    `int64_t` powyżej 2^53 bez utraty dokładności, uwaga przy funkcjach z „...”, C++ `constexpr` pomijane;
+  - porównanie obciętych wyjść różnej długości mówi „inna liczba elementów”; ranking przy remisie we flashu
+    wybiera szybszy build; pary w Przeglądzie pomijają buildy z nieudanymi testami;
+  - interfejs: kod zapisuje się przy zamknięciu karty (wcześniej ginęły ostatnie znaki); zakładki z wynikami mówią,
+    że kod zmienił się po kompilacji; okna dialogowe trzymają fokus, Enter w polu nie otwiera okna drugi raz, Ctrl+Enter w oknie nie kompiluje,
+    a przy usuwaniu domyślny jest przycisk „Anuluj”; nazwy projektów i wariantów w jednej linii (do 80 znaków);
+    strefa upuszczania ELF działa z klawiatury; kontrast znaku ∥ 5,8:1;
+  - helper blokuje kolejne obejścia listy flag (`-Wl,-error-handling-script`, `-Wp,-load`, `--prefix`,
+    `--gcc-toolchain`, `-MJ`, `-mllvm -info-output-file` i podobne), także w bibliotekach i ścieżkach linkera
+    z importowanego projektu; pola żądań mają sprawdzane typy; „Pobierz GCC” przyjmuje tylko wbudowane źródło;
+    `malloc` po wyczerpaniu sterty zwraca NULL zamiast nadpisywać stos;
+  - testy JavaScript nie zostawiają już katalogów tymczasowych (ok. 30 przy każdym `npm test`);
+  - testy: pliki nazwane od tematu, oczekiwane wartości ze specyfikacji i pomiarów, mutacje kodu wykrywane przez
+    testy (aplikacja: przeżywa 14 z ok. 100 wcześniej, helper: 38 z 38 wykrytych).
 
 ## [3.1.0] - 2026-12-12
 

@@ -150,7 +150,7 @@
           ${refList.length > 1 ? `<label class="fld inl">Funkcja wzorca <select id="accFn">${refList.map((n) => `<option${n === func ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select></label>` : ''}
           ${base && base.ok && !refList.includes(expected) ? `<button class="btn sm${acc.ref.code.trim() ? '' : ' pri'}" id="accTpl">${acc.ref.code.trim() ? `Dopisz szablon ${esc(expected)}` : 'Wstaw szablon'}</button>` : ''}
           <button class="btn sm" id="accChk"${on && status.host_cc && func && base && base.ok && !RUN.running ? '' : ' disabled'}>Sprawdź kompilację</button>
-          <span class="acc-chk" id="accChkSt">${checkText(chk)}</span>
+          <span class="acc-chk" id="accChkSt">${func || RUN.running ? checkText(chk) : '<span class="muted">Brak funkcji w kodzie wzorca: wstaw szablon.</span>'}</span>
         </div>
         ${chk && chk.err ? `<pre class="log acc-log" role="alert">${esc(chk.err)}</pre>` : ''}
       </div>
@@ -179,6 +179,22 @@
         V.dokladnosc._t = setTimeout(() => {
           // lista funkcji i prototyp nadążają za kodem, bez utraty kursora (inne pola wiedzą o zmianie po render)
           const fns = AC.refFuncs(acc.ref.code);
+          // inna lista funkcji wzorca (np. pierwsza funkcja wpisana do pustego edytora): od niej zależą przyciski
+          // „Sprawdź kompilację” i „Policz rozrzut błędów”, prototyp i wybór funkcji, więc widok rysuje się od nowa,
+          // a kursor i przewinięcie edytora zostają na miejscu
+          if (fns.join('\n') !== refList.join('\n') && S.tab === 'dokladnosc' && !RUN.running) {
+            const ta = U.$('#accRefEditor');
+            const had = ta && document.activeElement === ta;
+            const pos = ta ? [ta.selectionStart, ta.selectionEnd, ta.scrollTop] : null;
+            A.render();
+            const t2 = U.$('#accRefEditor');
+            if (t2 && had) {
+              t2.focus();
+              t2.setSelectionRange(pos[0], pos[1]);
+              t2.scrollTop = pos[2];
+            }
+            return;
+          }
           const st0 = U.$('#accChkSt');
           if (st0 && S.tab === 'dokladnosc')
             st0.innerHTML = fns.length

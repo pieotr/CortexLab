@@ -2,14 +2,16 @@
 // Generator of the harness (harness.js, cparse.js) on code that used to give compile errors or wrong data:
 // names built from parameter names, return types behind macros, C arithmetic in lengths and constants, K&R and
 // other definitions the parser did not know, user globals named like libc functions, const and flexible array
-// members, C++ files, user main(), reserved file names and the test table. End to end with GCC and clang.
+// members, C++ files, user main(), reserved file names and the test table. End to end with GCC and clang: the
+// generated files compile without warnings and the emulator gives the outputs and test results worked out by hand
+// from the C code (E2E at the end of the file). The unit tests check what that cannot see: results of the parser,
+// line numbers, names the user reads, cases the end-to-end sources do not have.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { CL, load } = require('./helpers.js');
+const { CL, load, tmpDir } = require('./helpers.js');
 
 load(['app/util.js', 'app/cparse.js', 'app/harness.js']);
 const H = CL.Harness;
@@ -93,6 +95,7 @@ float x1, y1;
 int j0 = 3;
 int index(const int *a, int n, int v) { for (int i = 0; i < n; i++) if (a[i] == v) return i; return -1; }
 float gamma(float g, float x) { return g * x; }
+const float M_PI = 3.0f;
 int log2(uint32_t x) { int r = -1; while (x) { x >>= 1; r++; } return r; }
 int round(int v, int q) { return (v + q / 2) / q * q; }
 int div(int a, int b) { return a / b; }
@@ -105,6 +108,7 @@ TEST(libc) {
   EXPECT_EQ(index(a, 3, 5), 1);
   EXPECT_EQ(log2(8u) + round(7, 4) + div(9, 2) + j0, 18);
   EXPECT_NEAR(fabsf(gamma(2.0f, -1.5f)), 3.0f, 0);
+  EXPECT_NEAR(M_PI, 3.0f, 0); /* zmienna kodu, nie makro z <math.h> */
   char b[4];
   memset(b, 7, sizeof b);
   EXPECT_EQ(b[3], 7);
@@ -122,7 +126,10 @@ uint32_t csum(const uint8_t *p, int32_t n) { uint32_t s = 0; while (n--) s += *p
 const ENUM_C = `typedef enum { LOW, MID = 5, HIGH } level_t;
 typedef enum { NEG = -3, ZERO = 0, BIG = 300 } sv_t;
 void classify(const float *x, level_t *out, int n) { for (int i = 0; i < n; i++) out[i] = x[i] > 0.5f ? HIGH : x[i] > -0.5f ? MID : LOW; }
-sv_t sgn(const int *x, sv_t *out, int n) { for (int i = 0; i < n; i++) out[i] = x[i] < 0 ? NEG : x[i] > 0 ? BIG : ZERO; return out[0]; }`;
+sv_t sgn(const int *x, sv_t *out, int n) { for (int i = 0; i < n; i++) out[i] = x[i] < 0 ? NEG : x[i] > 0 ? BIG : ZERO; return out[0]; }
+typedef enum { B_NEG = -100, B_POS = 100 } sbyte_e;
+typedef enum { B_ONE = 1, B_TOP = 200 } ubyte_e;
+void bytes(sbyte_e *out_s, ubyte_e *out_u, int n) { for (int i = 0; i < n; i++) { out_s[i] = (i & 1) ? B_POS : B_NEG; out_u[i] = (i & 1) ? B_ONE : B_TOP; } }`;
 // nagłówek bez extern "C" dla plików C++ (przeciążenia tylko dla C++)
 const DSP_NOC_H = `#ifndef DSP_H
 #define DSP_H
@@ -197,8 +204,10 @@ test('names made from parameter names do not collide (x / x_p, n_v / n, state / 
   const calls = [specOf(files, 'predict'), specOf(files, 'pick')];
   const vf = H.variantFiles({ id: 'A', files }, { N: 4, seed: 1, calls, opaque: true }, '', null);
   const main = vf.files['cl_main.c'];
-  assert.match(main, /predict\(cl_0p_x, cl_0p_x_p, cl_0p_n_v, cl_0_n, cl_0p_state, cl_0p_state_init\)/);
-  assert.match(main, /pick\(cl_1_n_v, cl_1_n\)/);
+  // każdy parametr dostaje własną zmienną (sześć różnych argumentów, dwa w pick)
+  const args = (f) => new RegExp(`\\b${f}\\(([^)]*)\\)`).exec(main)[1].split(/,\s*/);
+  assert.equal(new Set(args('predict')).size, 6, args('predict').join(', '));
+  assert.equal(new Set(args('pick')).size, 2, args('pick').join(', '));
   // każda zmienna harnessu zadeklarowana raz
   const decl = [
     ...main.matchAll(/^\s*(?:static |CL_KEEP |const |volatile )*[\w ]+?[\s*]+(?:volatile\s+)?(cl_\w+)\s*(?:\[|=|;)/gm),
@@ -209,9 +218,9 @@ test('names made from parameter names do not collide (x / x_p, n_v / n, state / 
     names.filter((n, i) => names.indexOf(n) !== i),
     [],
   );
-  // nazwy wyjść dla użytkownika bez zmian
-  assert.match(main, /CL_OUTPUT\("predict → x_p", cl_0_x_p, 4, 0\);/);
-  assert.match(main, /CL_OUTPUT\("predict → state", cl_0_state, 4, 0\);/);
+  // nazwy wyjść dla użytkownika: funkcja → parametr (docs/user-guide.md, Zestawy danych: „f → y”)
+  assert.match(main, /CL_OUTPUT\("predict → x_p", \w+, 4, 0\);/);
+  assert.match(main, /CL_OUTPUT\("predict → state", \w+, 4, 0\);/);
 });
 
 test('types behind extern "C" { … } guards of a header are seen (enum parameter, typedef buffers)', () => {
@@ -281,6 +290,8 @@ void f(float *x, int n) {}`);
   assert.equal(H.evalLen('n - n/2', { n: 5 }), 3);
   assert.equal(H.evalLen('n % 3 + 010', { n: 5 }), 10);
   assert.equal(H.evalLen('(n << 2) >> 1', { n: 5 }), 10);
+  // długość z liczby zmiennoprzecinkowej: część całkowita, jak konwersja do typu całkowitego (C11 6.3.1.4)
+  assert.equal(H.evalLen('n * 0.75', { n: 5 }), 3);
   assert.ok(Number.isNaN(H.evalLen('toString', {})), 'nazwy z Object.prototype nie są stałymi');
 });
 
@@ -288,15 +299,16 @@ test('a scalar value names something cl_main.c sees: a macro yes, a parameter or
   const files = kod(`#define TAPS 8
 typedef struct { int len; } cfg_t;
 void fir(const float *x, float *y, int n, int taps) { for (int i = 0; i < n; i++) y[i] = x[i] * taps; }`);
-  for (const [v, call, bad] of [
-    ['TAPS', 'fir(cl_0_x, cl_0_y, 4, 8)', false],
-    ['n', 'fir(cl_0_x, cl_0_y, 4, 0)', true],
-    ['len', 'fir(cl_0_x, cl_0_y, 4, 0)', true],
+  // makro: jego wartość; nazwa parametru albo pola: 0 i uwaga z tą nazwą (n = N = 4)
+  for (const [v, last, bad] of [
+    ['TAPS', ['4', '8'], false],
+    ['n', ['4', '0'], true],
+    ['len', ['4', '0'], true],
   ]) {
     const s = specOf(files, 'fir');
     argOf(s, 'taps').value = v;
     const vf = H.variantFiles({ id: 'A', files }, { N: 4, seed: 1, calls: [s] }, '', null);
-    assert.ok(vf.files['cl_main.c'].includes(call), `${v}: ${call}`);
+    assert.deepEqual(/\bfir\(([^)]*)\)/.exec(vf.files['cl_main.c'])[1].split(/,\s*/).slice(2), last, v);
     assert.equal(
       vf.problems.some((p) => p.includes(`„${v}”`)),
       bad,
@@ -348,105 +360,76 @@ int after(int v) { return v; }`);
 });
 
 test('testy.c includes <math.h> and <string.h> only for tests that use them, not for user names', () => {
+  // docs/user-guide.md (Testy jednostkowe): <math.h> i <string.h> tylko wtedy, gdy testy ich używają; index i log2
+  // w testach to funkcje kodu, nie biblioteki C. Że kod z y1, log2, index kompiluje się razem z <math.h>: E2E „libc”.
   const files = kod(GLOBALS_C);
   const calls = [specOf(files, 'acc')];
   const pre = (tests) =>
     H.variantFiles({ id: 'A', files }, { N: 4, calls }, tests, null).files['testy.c'].split('#line')[0];
   const plain = pre('TEST(a) { int v[3] = { 5, 6, 7 }; EXPECT_EQ(index(v, 3, 7), 2); EXPECT_EQ(log2(16u), 4); }');
   assert.doesNotMatch(plain, /<math\.h>|<string\.h>/);
-  // y1 i log2 z kodu są też w <math.h> (log2 także jako makro): tam pod inną nazwą
-  assert.match(
-    pre('TEST(b) { EXPECT_NEAR(fabsf(-2.0f), 2.0f, 1e-6f); }'),
-    /#define log2 cl_libc_log2\n#define y1 cl_libc_y1\n#include <math\.h>\n#undef log2\n#undef y1\n#include "cl_user\.h"/,
-  );
-  assert.match(
-    pre('TEST(c) { EXPECT_EQ((int)strlen("ab"), 2); }'),
-    /#define index cl_libc_index\n#include <string\.h>\n#undef index\n#include "cl_user\.h"/,
-  );
+  const m = pre('TEST(b) { EXPECT_NEAR(fabsf(-2.0f), 2.0f, 1e-6f); }');
+  assert.match(m, /#include <math\.h>/);
+  assert.doesNotMatch(m, /<string\.h>/);
+  const st = pre('TEST(c) { EXPECT_EQ((int)strlen("ab"), 2); }');
+  assert.match(st, /#include <string\.h>/);
+  assert.doesNotMatch(st, /<math\.h>/);
   assert.doesNotMatch(pre('TEST(d) { /* sqrtf */ EXPECT_EQ(1, 1); }'), /<math\.h>/, 'komentarz się nie liczy');
-  // kod bez nazw z biblioteki C: zwykłe #include jak dotąd
+  // kod bez nazw z biblioteki C: nic nie zmienia nazw
   const k = kod('void acc(const float *in, int n) { (void)in; (void)n; }');
   const t = H.variantFiles({ id: 'A', files: k }, { N: 4, calls: [specOf(k, 'acc')] }, 'TEST(e) { sqrtf(2); }', null);
-  assert.match(t.files['testy.c'], /^#include "cl_harness\.h"\n#include <math\.h>\n#include "cl_user\.h"\n/);
+  assert.match(t.files['testy.c'], /#include <math\.h>/);
+  assert.doesNotMatch(t.files['testy.c'], /cl_libc_/);
 });
 
-test('C library names in the code: every generated file includes the header with those names changed', () => {
-  // a.c dołącza <math.h> i <string.h>, b.c ma globalne y1, własne index, round i zmienną M_PI (każdy plik osobno jest
-  // poprawny); testy same dołączają <stdlib.h>, a kod ma div
-  const files = [
-    {
-      name: 'a.c',
-      code: '#include <math.h>\n#include <string.h>\nfloat mag(const float *v, int n) { return sqrtf(v[0] * n); }',
-    },
-    {
-      name: 'b.c',
-      code: `${GLOBALS_C}\nint round(int v, int q) { return v / q * q; }\nconst float M_PI = 3.0f;\nint div(int a, int b) { return a / b; }`,
-    },
-  ];
-  const vf = H.variantFiles(
-    { id: 'A', files },
-    { N: 4, calls: [specOf(files, 'mag'), specOf(files, 'acc')] },
-    '#include <stdlib.h>\nTEST(t) { EXPECT_EQ(div(9, 2), 4); }',
-    null,
-  );
-  const hdr = vf.files['cl_user.h'];
-  const block = hdr.split('/* z pliku')[0];
-  assert.match(
-    block,
-    /^#include <stddef\.h>\n\/\* CortexLab: <math\.h> bez nazw, które ma też kod \(M_PI, log2, round, y1\) \*\//m,
-  );
-  assert.match(
-    block,
-    /#define log2 cl_libc_log2\n#define round cl_libc_round\n#define y1 cl_libc_y1\n#include <math\.h>\n/,
-  );
-  assert.doesNotMatch(block, /#define M_PI/, 'makro z nagłówka: tylko #undef po nim');
-  assert.match(block, /#include <math\.h>\n#undef M_PI\n#undef log2\n#undef round\n#undef y1\n/);
-  assert.match(block, /#define index cl_libc_index\n#include <string\.h>\n#undef index\n/);
-  assert.doesNotMatch(block, /stdlib/, 'cl_user.h nie dołącza <stdlib.h>');
-  assert.match(hdr, /\/\* z pliku a\.c \*\/\n#include <math\.h>\n#include <string\.h>\n/, 'dołączenia kodu zostają');
-  // testy.c: <stdlib.h> z testów najpierw, bez div (ich #include niczego już nie dodaje)
-  assert.match(vf.files['testy.c'], /#define div cl_libc_div\n#include <stdlib\.h>\n#undef div\n#include "cl_user\.h"/);
-  // nagłówek wariantu z <math.h> też się liczy, a bez kolizji nic się nie zmienia
+test('C library names in the code: also a <math.h> that only a variant header includes gets them renamed', () => {
+  // Kod z y1, index, round, log2, M_PI, div w jednym pliku, <math.h> i <string.h> w drugim, testy z <stdlib.h>:
+  // E2E „libc” (GCC i clang, bez ostrzeżeń, testy przechodzą). Tu przypadek, którego E2E nie ma: <math.h>
+  // przychodzi przez nagłówek wariantu, a y1 jest zmienną w innym pliku.
   const viaHdr = [
     { name: 'm.h', code: '#pragma once\n#include <math.h>\nfloat mag(const float *v, int n);' },
     { name: 'a.c', code: '#include "m.h"\nfloat mag(const float *v, int n) { return sqrtf(v[0] * n); }' },
     { name: 'b.c', code: 'float y1;' },
   ];
   assert.match(H.userHeader(viaHdr), /#define y1 cl_libc_y1\n#include <math\.h>\n#undef y1\n/);
-  assert.doesNotMatch(H.userHeader(viaHdr.slice(0, 2)), /cl_libc_/);
+  assert.doesNotMatch(H.userHeader(viaHdr.slice(0, 2)), /cl_libc_/, 'bez kolizji nic się nie zmienia');
 });
 
-test('const members: filled and returned through memcpy; flexible array members are skipped', () => {
+test('const members: no assignment to them; flexible array members are not filled', () => {
+  // Że pola const dostają wartości (memcpy) i wynik ze strukturą z polem const wraca: E2E „consts” (gain = 2.0f z CSV
+  // daje y = 1, 3, 5, 7; make → 4 i 2.0f; use → 6). Przypisanie do pola const nie kompiluje się (C11 6.5.16p2),
+  // a zapis do tablicy elastycznej wyszedłby poza obiekt, czego E2E nie zobaczy.
   const files = kod(CONST_C);
   const calls = ['scale', 'upd', 'psum', 'make', 'use'].map((n) => specOf(files, n));
-  const vf = H.variantFiles({ id: 'A', files }, { N: 4, seed: 1, calls, opaque: true }, '', null);
-  const main = vf.files['cl_main.c'];
-  assert.doesNotMatch(main, /cl_0_cfg\[cl_i\]\.gain = |\.id = /, 'bez przypisania do pola const');
-  assert.match(main, /__builtin_memcpy\(\(void \*\)&cl_0_cfg\[cl_i\]\.gain, &cl_x, sizeof cl_x\);/);
-  assert.match(main, /__builtin_memcpy\(\(void \*\)&cl_1_items\[cl_i\]\.id, &cl_x, sizeof cl_x\);/);
-  assert.match(main, /cl_2_p\[cl_i\]\.gain = /, 'zwykłe pole jak dotąd');
-  assert.match(main, /\{ item_t cl_t = make\([^;]*\); __builtin_memcpy\(\(void \*\)&cl_ret, &cl_t, sizeof cl_t\); \}/);
-  assert.match(main, /item_t cl_4o_it = \{ 0 \};/);
-  assert.doesNotMatch(main, /\.data/, 'tablica elastyczna nie jest wypełniana');
+  const main = H.variantFiles({ id: 'A', files }, { N: 4, seed: 1, calls, opaque: true }, '', null).files['cl_main.c'];
+  assert.doesNotMatch(main, /\.data\b/, 'tablica elastyczna nie jest wypełniana');
+  assert.doesNotMatch(main, /\.id = /, 'item_t.id (const): bez przypisania');
 });
 
 test('own typedefs: q31_t keeps the user type, uint32_t comes from <stdint.h> and the file gets no harness include', () => {
+  // bufor typu użytkownika (q31_t = int): int32_t to w newlib GCC long, więc int32_t * zamiast q31_t * to niezgodne
+  // wskaźniki (błąd w GCC 14) — E2E tego przypadku nie ma
   const q = kod(`typedef int q31_t;
 typedef short q15_t;
 q31_t qdot(const q31_t *a, const q15_t *b, int n) { long long s = 0; for (int i = 0; i < n; i++) s += (long long)a[i] * b[i]; return (q31_t)(s >> 15); }`);
   const qv = H.variantFiles({ id: 'A', files: q }, { N: 4, seed: 1, calls: [specOf(q, 'qdot')] }, '', null);
-  assert.match(qv.files['cl_main.c'], /CL_KEEP q31_t cl_0_a\[4\]/);
-  assert.match(qv.files['cl_main.c'], /CL_KEEP q15_t cl_0_b\[4\]/);
+  assert.match(qv.files['cl_main.c'], /\bq31_t \w+\[4\]/);
+  assert.match(qv.files['cl_main.c'], /\bq15_t \w+\[4\]/);
+  // własne typedef uint8_t/uint32_t i własny main(): plik bez cl_harness.h (jego <stdint.h> dałby drugi typedef),
+  // kod od linii 1 bez zmian (#line, C11 6.10.4: błędy kompilatora wskazują linie pliku użytkownika); main pod inną
+  // nazwą i kompilacja: E2E „own”
   const own = kod(OWN_C);
   const ov = H.variantFiles({ id: 'A', files: own }, { N: 4, seed: 1, calls: [specOf(own, 'csum')] }, '', null);
-  assert.equal(ov.files['kod.c'], `#define main cl_user_main\n#line 1 "kod.c"\n${OWN_C}`);
+  assert.ok(ov.files['kod.c'].endsWith(`\n#line 1 "kod.c"\n${OWN_C}`), ov.files['kod.c']);
+  assert.doesNotMatch(ov.files['kod.c'], /cl_harness\.h/);
   assert.doesNotMatch(ov.files['cl_user.h'], /typedef unsigned/);
-  assert.match(ov.files['cl_user.h'], /pominięto typedef uint8_t/);
   assert.match(ov.files['cl_user.h'], /^uint32_t csum\(const uint8_t \*p, uint32_t n\);$/m);
   assert.doesNotMatch(ov.files['cl_user.h'], /\bmain\b/);
 });
 
-test('C++: functions C code calls get extern "C" (also the earlier declaration); overloads stay C++', () => {
+test('C++: line numbers of the file stay; overloads are not declared for C', () => {
+  // extern "C" dla funkcji, które woła C (mierzona, z testów, wcześniejsza deklaracja), static i przeciążenia bez
+  // zmian: kompilacja i linkowanie w E2E „cpp” (inaczej brak symbolu albo błąd g++)
   const files = [{ name: 'kod.cpp', code: CPP }];
   const calls = [specOf(files, 'dot'), specOf(files, 'already')];
   const vf = H.variantFiles(
@@ -456,21 +439,14 @@ test('C++: functions C code calls get extern "C" (also the earlier declaration);
     null,
   );
   const cpp = vf.files['kod.cpp'];
-  assert.equal(cpp.split('\n')[1], '#line 1 "kod.cpp"', 'numery linii bez zmian');
-  assert.match(cpp, /^extern "C" float dot\(const float \*a, const float \*b, int n\);$/m);
-  assert.match(cpp, /^extern "C" float dot\(const float \*a, const float \*b, int n\) \{/m);
-  assert.match(cpp, /^extern "C" float norm2\(/m, 'funkcja z testów');
-  assert.match(cpp, /^static float sq\(/m);
-  assert.match(cpp, /^int over\(int v\)/m);
-  assert.match(cpp, /^extern "C" int already\(/m);
-  assert.doesNotMatch(cpp, /extern "C" extern "C"/);
-  const hdr = vf.files['cl_user.h'];
-  assert.match(hdr, /^float dot\(const float \*a, const float \*b, int n\);$/m);
-  assert.match(hdr, /^int already\(int v\);$/m);
-  assert.doesNotMatch(hdr, /\bover\b/, 'przeciążeń nie da się zadeklarować w C');
+  const body = cpp.split('#line 1 "kod.cpp"\n')[1];
+  assert.equal(body.split('\n').length, CPP.split('\n').length, 'numery linii bez zmian');
+  assert.doesNotMatch(vf.files['cl_user.h'], /\bover\b/, 'przeciążeń nie da się zadeklarować w C');
 });
 
-test('own <stdint.h> typedefs in a header: cl_user.h copies it without them, the file gets cl_harness.h only if it uses it', () => {
+test('own <stdint.h> typedefs in a header: the file gets cl_harness.h only if it uses it, the header stays as it is', () => {
+  // kompilacja z takim nagłówkiem (GCC: uint32_t to unsigned long, clang: int32_t to int) i plik, który używa
+  // CL_NOINLINE: E2E „stdint”
   const files = [
     { name: 'csum.c', code: CSUM_C },
     { name: 'types.h', code: TYPES_H },
@@ -481,127 +457,37 @@ test('own <stdint.h> typedefs in a header: cl_user.h copies it without them, the
     '#include "types.h"\nTEST(a) {}',
     null,
   );
-  assert.equal(vf.files['csum.c'], `#line 1 "csum.c"\n${CSUM_C}`);
+  assert.ok(vf.files['csum.c'].endsWith(`#line 1 "csum.c"\n${CSUM_C}`));
+  assert.doesNotMatch(vf.files['csum.c'], /cl_harness\.h/);
   assert.equal(vf.files['types.h'], TYPES_H, 'nagłówek bez zmian');
-  const hdr = vf.files['cl_user.h'];
-  assert.doesNotMatch(hdr, /#include "types\.h"|^typedef/m);
-  assert.match(hdr, /types\.h: bez własnych typedef nazw z <stdint\.h>/);
-  assert.match(hdr, /^uint32_t csum\(const uint8_t \*p, int32_t n\);$/m);
-  assert.match(vf.files['testy.c'], /\/\* #include "types\.h" — już w cl_user\.h \*\//);
-  // kod używa cl_harness.h (CL_NOINLINE): jest, a typy kodu mają w <stdint.h> inną nazwę
-  const use = [{ name: 'csum.c', code: CSUM_C.replace('uint32_t csum', 'CL_NOINLINE uint32_t csum') }, files[1]];
-  const uv = H.variantFiles({ id: 'A', files: use }, { N: 4, calls: [specOf(use, 'csum')] }, '', null);
-  assert.match(
-    uv.files['csum.c'],
-    /^#define int32_t cl_std_int32_t\n#define uint32_t cl_std_uint32_t\n#define uint8_t cl_std_uint8_t\n#include "cl_harness\.h"\n#undef int32_t\n#undef uint32_t\n#undef uint8_t\n#line 1 "csum\.c"\n/,
-  );
+  assert.doesNotMatch(vf.files['cl_user.h'], /^typedef/m);
+  assert.match(vf.files['cl_user.h'], /^uint32_t csum\(const uint8_t \*p, int32_t n\);$/m);
 });
 
-test('enum buffers go out as elements of the type the compiler chose (CL_ENUM_T), not as bytes', () => {
-  const files = kod(ENUM_C);
-  const calls = [specOf(files, 'classify'), specOf(files, 'sgn')];
-  assert.ok(argOf(calls[0], 'out')._enum);
-  const main = H.variantFiles({ id: 'A', files }, { N: 4, sets: 2, calls }, '', null).files['cl_main.c'];
-  assert.match(main, /^#define CL_ENUM_T\(T\) \(sizeof\(T\) == 1 \? \(\(T\)-1 < 0 \? CL_T_I8 : CL_T_U8\) : \\$/m);
-  assert.match(main, /CL_OUTPUT\(cl_on_0_0\[cl_s\], cl_0_out, 4, CL_ENUM_T\(level_t\)\);/);
-  assert.match(main, /CL_OUTPUT\(cl_on_1_1\[cl_s\], cl_1_out, 4, CL_ENUM_T\(sv_t\)\);/);
-  assert.match(
-    main,
-    /\{ int32_t cl_out = cl_ret; CL_OUTPUT\(cl_on_1_0\[cl_s\], &cl_out, 1, 1\); \}/,
-    'wynik enum: i32',
-  );
-  const o = H.observed(calls[0]).find((x) => x.label === 'out');
-  assert.equal(o.tol.kind, 'exact');
+test('enum buffers and structures with an enum are compared exactly', () => {
+  // docs/user-guide.md (Wyjścia): liczby całkowite domyślnie „dokładnie”, struktury bajt po bajcie; enumy element po
+  // elemencie w typie, który wybrał kompilator (GCC 1/2/4/8 bajtów ze znakiem albo bez, clang 4) — wartości w E2E
+  // „enum” (także signed char i unsigned char), „enum64” i „recenum”, GCC i clang
+  const e = kod(ENUM_C);
+  const classify = specOf(e, 'classify');
+  assert.ok(argOf(classify, 'out')._enum);
+  assert.equal(H.observed(classify).find((x) => x.label === 'out').tol.kind, 'exact');
+  const r = kod(REC_ENUM_C);
+  const o = H.observed(specOf(r, 'chans'))[0];
+  assert.deepEqual([o.type, o.bytes, o.tol.kind], ['u8', true, 'exact']);
+  // bez enumów nic z tego w cl_main.c
   const plain = kod('void f(const float *x, float *y, int n) { for (int i = 0; i < n; i++) y[i] = x[i]; }');
   const pm = H.variantFiles({ id: 'A', files: plain }, { N: 4, calls: [specOf(plain, 'f')] }, '', null);
-  assert.doesNotMatch(pm.files['cl_main.c'], /CL_ENUM_T/);
+  assert.doesNotMatch(pm.files['cl_main.c'], /CL_ENUM_T|cl_put/);
 });
 
-test('enums with 8 bytes go out as i64/u64; type codes of the runtime match the emulator', () => {
-  const files = kod(ENUM64_C);
-  const main = H.variantFiles(
-    { id: 'A', files },
-    { N: 4, calls: [specOf(files, 'fill64'), specOf(files, 'fillu')] },
-    '',
-    null,
-  ).files['cl_main.c'];
-  assert.match(
-    main,
-    /^ {2}sizeof\(T\) == 8 \? \(\(T\)-1 < 0 \? CL_T_I64 : CL_T_U64\) : \(\(T\)-1 < 0 \? CL_T_I32 : CL_T_U32\)\)$/m,
-  );
-  assert.match(main, /CL_OUTPUT\("fill64 → out", cl_0_out, 4, CL_ENUM_T\(s64_e\)\);/);
-  // CL_T_… z cl_harness.h: ten sam numer co typ wyjścia w emulatorze (machine.js)
+test('type codes of CL_OUTPUT in the runtime are the ones the emulator reads', () => {
+  // cl_harness.h (C) i machine.js (emulator) to dwie osobne tabele: muszą się zgadzać, inaczej wyjście i8 byłoby
+  // czytane jako u8 itd.; wyjścia i64/u64 enumów z 8 bajtami: E2E „enum64”
   const h = fs.readFileSync(path.join(__dirname, '..', '..', 'runtime', 'cl_harness.h'), 'utf8');
   const codes = [...h.matchAll(/^#define CL_T_(\w+) +(\d+)$/gm)].map((m) => [m[1].toLowerCase(), Number(m[2])]);
-  assert.equal(codes.length, 10);
+  assert.deepEqual(codes.map((c) => c[0]).sort(), ['f32', 'f64', 'i16', 'i32', 'i64', 'i8', 'u16', 'u32', 'u64', 'u8']);
   for (const [t, n] of codes) assert.equal(CL.Machine.OUT_TYPES[n], t, `CL_T_${t.toUpperCase()}`);
-});
-
-test('structures with an enum member go out member by member (layout of the compiler), others as masked bytes', () => {
-  const files = kod(REC_ENUM_C);
-  const calls = ['chans', 'pick', 'units', 'plain'].map((n) => specOf(files, n));
-  assert.deepEqual(argOf(calls[0], 'out')._pack, [
-    { k: 'raw', path: 'id' },
-    { k: 'enum', path: 'm', dims: 0 },
-    { k: 'raw', path: 'g' },
-  ]);
-  assert.ok(calls[1]._retPack, 'wynik: struktura z enumem');
-  assert.equal(argOf(calls[3], 'out')._pack, undefined, 'bez enuma: bajty z maską jak dotąd');
-  const pack = argOf(calls[2], 'res')._pack;
-  assert.deepEqual(
-    pack.map((x) => [x.k, x.path, x.dims || 0]),
-    [
-      ['raw', 'v', 0],
-      ['rec', 'ch', 1],
-      ['enum', 'p', 2],
-      ['rec', 'in', 0],
-      ['bits', 'flag', 0],
-      ['bits', 'bm', 0],
-      ['raw', 'tail', 0],
-    ],
-    'wskaźnik name pominięty, tablica tablic enumów (typedef) ma 2 wymiary',
-  );
-  const main = H.variantFiles({ id: 'A', files }, { N: 4, sets: 2, calls }, '', null).files['cl_main.c'];
-  assert.match(
-    main,
-    /^static __attribute__\(\(unused\)\) size_t cl_put_e\(uint8_t \*d, size_t n, int64_t x, size_t k\)$/m,
-  );
-  // bufor na pola: rozmiar z sizeof pól (enum 4 bajty, 8 gdy enum ma 8), bez wypełnienia
-  assert.match(
-    main,
-    /^static uint8_t cl_0pk_out\[4 \* \(sizeof cl_0_out\[0\]\.id \+ \(sizeof cl_0_out\[0\]\.m == 8 \? 8 : 4\) \+ sizeof cl_0_out\[0\]\.g\)\];$/m,
-  );
-  assert.match(
-    main,
-    /^static uint8_t cl_1pr\[sizeof \(\*\(ch_t \*\)0\)\.id \+ \(sizeof \(\*\(ch_t \*\)0\)\.m == 8 \? 8 : 4\) \+ /m,
-  );
-  assert.match(
-    main,
-    /cl_n = cl_put_e\(cl_pk, cl_n, \(int64_t\)cl_0_out\[cl_i\]\.m, sizeof cl_0_out\[cl_i\]\.m == 8 \? 8 : 4\);/,
-  );
-  assert.match(main, /CL_OUTPUT\(cl_on_0_0\[cl_s\], cl_0pk_out, sizeof cl_0pk_out, 7\);/);
-  // wynik i wynik funkcji z pętli zestawów: pola z cl_ret
-  assert.match(main, /cl_n = cl_put\(cl_pk, cl_n, \(const void \*\)&cl_ret\.g, sizeof cl_ret\.g\);/);
-  assert.match(main, /CL_OUTPUT\(cl_on_1_0\[cl_s\], cl_1pr, sizeof cl_1pr, 7\);/);
-  // tablica struktur, tablica wielowymiarowa enumów, zagnieżdżona struktura, pola bitowe
-  assert.match(
-    main,
-    /for \(size_t cl_k0 = 0; cl_k0 < sizeof cl_2_res\[cl_i\]\.ch \/ sizeof cl_2_res\[cl_i\]\.ch\[0\]; cl_k0\+\+\) \{\n\s+cl_n = cl_put\(cl_pk, cl_n, \(const void \*\)&cl_2_res\[cl_i\]\.ch\[cl_k0\]\.id,/,
-  );
-  assert.match(main, /\(int64_t\)\(\(__typeof__\(&cl_2_res\[cl_i\]\.p\[0\]\[0\]\)\)cl_2_res\[cl_i\]\.p\)\[cl_k0\]/);
-  assert.match(main, /cl_put_e\(cl_pk, cl_n, \(int64_t\)cl_2_res\[cl_i\]\.in\.a, /);
-  assert.match(main, /cl_put_e\(cl_pk, cl_n, \(int64_t\)cl_2_res\[cl_i\]\.bm, 4\);/);
-  assert.doesNotMatch(main, /cl_2_res\[cl_i\]\.name/, 'adres zależy od buildu');
-  // struktura bez enuma: maska wypełnienia i bajty struktury jak dotąd
-  assert.match(main, /cl_mask\(cl_3_out, sizeof cl_3_out, &cl_m, sizeof cl_m\);/);
-  assert.match(main, /CL_OUTPUT\(cl_on_3_0\[cl_s\], cl_3_out, sizeof cl_3_out, 7\);/);
-  // wyjście dalej jedno, bajtowe i porównywane dokładnie
-  const o = H.observed(calls[0])[0];
-  assert.deepEqual([o.type, o.bytes, o.tol.kind], ['u8', true, 'exact']);
-  // bez struktur z enumem nic z tego w cl_main.c
-  const pf = kod(REC_ENUM_C);
-  const pm = H.variantFiles({ id: 'A', files: pf }, { N: 4, calls: [specOf(pf, 'plain')] }, '', null);
-  assert.doesNotMatch(pm.files['cl_main.c'], /cl_put/);
 });
 
 test('built-in names from the code: no GCC -Wbuiltin-declaration-mismatch, no clang -Wincompatible-library-redeclaration in cl_user.h and the tests that declare them', () => {
@@ -613,6 +499,10 @@ test('built-in names from the code: no GCC -Wbuiltin-declaration-mismatch, no cl
     'static int y0(int v) { return v + 1; }\nTEST(t) { EXPECT_EQ(y0(1), 2); EXPECT_NEAR(sqrtf(4.0f), 2.0f, 0); }',
     null,
   );
+  // CortexLab kompiluje clangiem z -ffreestanding (bez funkcji wbudowanych), więc E2E nie zobaczy braku pragmy clang;
+  // bez tej opcji (harness na płytce) clang --target=arm-none-eabi ostrzega -Wincompatible-library-redeclaration
+  // przy int log2(uint32_t), GCC -Wbuiltin-declaration-mismatch (sprawdzone kompilatorami). __clang__ przed
+  // __GNUC__, bo clang definiuje też __GNUC__.
   const hdr = vf.files['cl_user.h'];
   const CL1 = '#if defined\\(__clang__\\)\n';
   const G = '#elif defined\\(__GNUC__\\)\n';
@@ -642,29 +532,7 @@ test('built-in names from the code: no GCC -Wbuiltin-declaration-mismatch, no cl
   assert.doesNotMatch(kv.files['cl_user.h'] + kv.files['testy.c'], /pragma (GCC|clang)/);
 });
 
-test('own <stdint.h> typedefs in a header only the tests include: testy.c sees <stdint.h> types under other names', () => {
-  const files = [
-    { name: 'kod.c', code: '#include <stdint.h>\nuint32_t mix(uint32_t a, uint32_t b) { return a * 3u + b; }' },
-    { name: 'types2.h', code: TYPES2_H },
-  ];
-  const tests = '#include "types2.h"\nTEST(t) { uint32_t a = TWO; EXPECT_EQ(mix(a, 5), 11); }';
-  const vf = H.variantFiles({ id: 'A', files }, { N: 4, calls: [specOf(files, 'mix')] }, tests, null);
-  assert.match(
-    vf.files['testy.c'],
-    /^\/\* CortexLab: int32_t, uint32_t, uint8_t z testów — w <stdint\.h> pod inną nazwą \*\/\n#define int32_t cl_std_int32_t\n#define uint32_t cl_std_uint32_t\n#define uint8_t cl_std_uint8_t\n#include "cl_harness\.h"\n#include "cl_user\.h"\n#undef int32_t\n#undef uint32_t\n#undef uint8_t\n/,
-  );
-  assert.doesNotMatch(vf.files['cl_user.h'], /types2/, 'kod nie dołącza types2.h');
-  // nagłówek, który jest w cl_user.h (kod go dołącza): w testach komentarz, bez zmian nazw
-  const both = [
-    { name: 'kod.c', code: '#include "types2.h"\nuint32_t mix(uint32_t a, uint32_t b) { return a * 3u + b; }' },
-    files[1],
-  ];
-  const bv = H.variantFiles({ id: 'A', files: both }, { N: 4, calls: [specOf(both, 'mix')] }, tests, null);
-  assert.match(bv.files['testy.c'], /^#include "cl_harness\.h"\n#include "cl_user\.h"\n/);
-  assert.match(bv.files['testy.c'], /\/\* #include "types2\.h" — już w cl_user\.h \*\//);
-});
-
-test('C++ with a header without extern "C": its declarations of functions C calls get CL_EXTERN_C', () => {
+test('C++ with a header without extern "C": line numbers stay, guarded and C++-only headers are left alone', () => {
   const files = [
     { name: 'a.cpp', code: SCALE_CPP },
     { name: 'b.cpp', code: SUM_CPP },
@@ -676,17 +544,11 @@ test('C++ with a header without extern "C": its declarations of functions C call
     '#include "dsp.h"\nTEST(t) { EXPECT_EQ(over(2), 2); }',
     null,
   );
-  const h = vf.files['dsp.h'];
-  const [pre, body] = h.split('#line 1 "dsp.h"\n');
-  assert.match(pre, /#ifdef __cplusplus\n#define CL_EXTERN_C extern "C"\n#else\n#define CL_EXTERN_C extern\n#endif/);
+  // CL_EXTERN_C przy deklaracjach w nagłówku i extern "C" w plikach .cpp: kompilacja i link w E2E „cpphdr”;
+  // tu numery linii nagłówka (#line, C11 6.10.4) i przeciążenia, które zostają w C++
+  const body = vf.files['dsp.h'].split('#line 1 "dsp.h"\n')[1];
   assert.equal(body.split('\n').length, DSP_NOC_H.split('\n').length, 'numery linii bez zmian');
-  assert.match(body, /^CL_EXTERN_C void scale\(const real_t \*x, real_t \*y, int n, mode_t m\);$/m);
-  assert.match(body, /^CL_EXTERN_C float sum\(const real_t \*x, int n\);$/m, 'extern zamienione');
   assert.match(body, /^int over\(int v\);$/m, 'przeciążenia zostają w C++');
-  assert.match(vf.files['a.cpp'], /^extern "C" void scale\(/m);
-  assert.match(vf.files['b.cpp'], /^extern "C" float sum\(/m);
-  // cl_user.h (C) dołącza nagłówek, bo prototypy z plików C++ używają jego typów
-  assert.match(vf.files['cl_user.h'], /\/\* z pliku a\.cpp \*\/\n#include "dsp\.h"\nvoid scale\(/);
   // nagłówek z extern "C" { … } i nagłówek tylko dla C++ zostają bez zmian (ten drugi nie trafia do cl_user.h)
   const guarded = [
     { name: 'a.cpp', code: DSP_C },
@@ -746,29 +608,39 @@ test('user files with names of generated files are built as user_…, with their
   assert.ok(vf.problems.some((p) => /testy\.c → user_testy\.c/.test(p)));
 });
 
-test('the test table lives in testy.c: weak entries, tests left out by #if are skipped, not a link error', () => {
+test('the test table lives in testy.c: tests left out by #if are skipped, not a link error', () => {
+  // docs/user-guide.md (Testy jednostkowe): tabela w testy.c, test z #if 0 pominięty, ręczny harness woła
+  // cl_run_tests(cl_test_list, cl_test_count) i widzi testy dopisane później; link i uruchomienie: E2E „own”
   const files = kod('int helper(int v) { return v + 1; }');
   const tests = 'TEST(a) { EXPECT_EQ(helper(1), 2); }\n#if 0\nTEST(b) { EXPECT_EQ(1, 2); }\n#endif\nTEST(a) {}\n';
   const vf = H.variantFiles({ id: 'A', files }, { N: 4, calls: [specOf(files, 'helper')] }, tests, null);
   assert.deepEqual(vf.tests, ['a', 'b']);
-  const t = vf.files['testy.c'];
-  assert.match(t, /void cl_test_b\(void\) __attribute__\(\(weak\)\);/);
-  assert.match(
-    t,
-    /const cl_test_t cl_test_list\[\] = \{\n {2}\{ "a", cl_test_a \},\n {2}\{ "b", cl_test_b \}\n\};\nconst int cl_test_count = 2;\n#line 1 "testy\.c"\n/,
-  );
+  assert.match(vf.files['testy.c'], /\bcl_test_list\b/);
   const main = vf.files['cl_main.c'];
-  assert.match(main, /extern const cl_test_t cl_test_list\[\];/);
   assert.match(main, /cl_run_tests\(cl_test_list, cl_test_count\);/);
   assert.doesNotMatch(main, /cl_test_a/, 'ręczny harness z cl_main.c widzi testy dopisane później');
   const none = H.variantFiles({ id: 'A', files }, { N: 4, calls: [] }, '', null).files['testy.c'];
-  assert.match(none, /const cl_test_t cl_test_list\[1\] = \{ \{ 0, 0 \} \};\nconst int cl_test_count = 0;/);
+  assert.match(none, /const int cl_test_count = 0;/);
+});
+
+test('outputs of data sets 2, 3… are named „f → y [zestaw 2]”…, set 1 keeps the plain name', () => {
+  // docs/user-guide.md (Zestawy danych): wyjścia „f → y”, „f → y [zestaw 2]”…
+  const files = kod('void f(const float *x, float *y, int n) { for (int i = 0; i < n; i++) y[i] = x[i]; }');
+  const vf = H.variantFiles({ id: 'A', files }, { N: 4, seed: 1, sets: 3, calls: [specOf(files, 'f')] }, '', null);
+  const main = vf.files['cl_main.c'];
+  for (const name of ['f → y', 'f → y [zestaw 2]', 'f → y [zestaw 3]']) assert.ok(main.includes(`"${name}"`), name);
+  assert.doesNotMatch(main, /zestaw 1\]|zestaw 4\]/);
+  // ta sama nazwa czytana z powrotem (porównanie wyjść zestawami)
+  assert.deepEqual(H.parseOutName('f → y [zestaw 3]'), { base: 'f → y', set: 2, ref: false });
+  assert.deepEqual(H.parseOutName('f → y'), { base: 'f → y', set: 0, ref: false });
 });
 
 test('impulse: first sample at the top of the range, the rest at 0 (or the bottom when 0 is outside)', () => {
-  assert.deepEqual(H.genData('impulse', 4, 'u8', 1, 0, '', null), [126, 0, 0, 0]);
-  assert.deepEqual(H.genData('impulse', 3, 'i16', 1, 0, '', null), [16383, 0, 0]);
+  assert.deepEqual(H.genData('impulse', 4, 'u8', 1, 0, '', [0, 200]), [200, 0, 0, 0]);
   assert.deepEqual(H.genData('impulse', 3, 'u16', 1, 0, '', [10, 20]), [20, 10, 10]);
+  assert.deepEqual(H.genData('impulse', 3, 'f32', 1, 0, '', [-2, 2]), [2, 0, 0]);
+  // zakres domyślny int16_t: połowa zakresu typu (docs/user-guide.md, Wejścia): 32767 / 2 → 16383
+  assert.deepEqual(H.genData('impulse', 3, 'i16', 1, 0, '', null), [16383, 0, 0]);
 });
 
 // ---------------------------------------------------------------- end to end: cortexlab.build (GCC, clang) + emulator
@@ -965,7 +837,8 @@ const E2E = [
     passed: ['csum'],
   },
   {
-    // enumy: GCC 1 albo 2 bajty (-fshort-enums), clang 4; te same wartości elementów
+    // enumy: GCC 1 albo 2 bajty (-fshort-enums), clang 4; te same wartości elementów, także ze znakiem i bez znaku
+    // w 1 bajcie (sbyte_e w GCC to signed char, ubyte_e unsigned char: odczyt z innym znakiem dałby 156 i -56)
     id: 'enum',
     files: kod(ENUM_C),
     calls(files) {
@@ -973,9 +846,15 @@ const E2E = [
       setArg(c, 'x', { fill: 'const', value: '0' });
       const s = specOf(files, 'sgn');
       setArg(s, 'x', { fill: 'csv', csv: '-5, 0, 7, -1' });
-      return [c, s];
+      return [c, s, specOf(files, 'bytes')];
     },
-    out: { 'classify → out': [5, 5, 5, 5], 'sgn → out': [-3, 0, 300, -3], 'sgn → wynik': [-3] },
+    out: {
+      'classify → out': [5, 5, 5, 5],
+      'sgn → out': [-3, 0, 300, -3],
+      'sgn → wynik': [-3],
+      'bytes → out_s': [-100, 100, -100, 100],
+      'bytes → out_u': [200, 1, 200, 1],
+    },
   },
   {
     // C++: nagłówek bez extern "C" (deklaracje mierzonych funkcji) dołączany przez oba pliki .cpp
@@ -1062,7 +941,7 @@ test(
       { id: 'm4_O2', core: 'm4', opt: 'O2', lto: false, fpu: 'hard' },
       { id: 'm0_Oz_lto', core: 'm0', opt: 'Oz', lto: true, fpu: 'soft' },
     ];
-    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-harness-gen-'));
+    const work = tmpDir('cl-harness-gen-');
     const r = spawnSync('python3', ['-c', BUILD_PY, ROOT], {
       input: JSON.stringify({ variants, configs }),
       env: Object.assign({}, process.env, { CORTEXLAB_WORK: work }),

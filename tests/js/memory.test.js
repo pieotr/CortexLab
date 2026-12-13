@@ -47,7 +47,7 @@ test('STM32G4 flash without ART: 64-bit reads, 6 cycles per 8 bytes of straight 
     per((n) => run(at(rep('adds r0, #1', n)), NOART), 16, 32),
     1.5,
   );
-  // 32-bit: D vmul_subn 2.75, vfma_x4 12 per 4 (the 3-cycle VFMA chain hides the fetch)
+  // ADD.W: 4 bytes, 6 cycles per 8 bytes = 3 (D add32 3; A: 1)
   assert.equal(
     per((n) => run(at(rep('add.w r0, r0, #1', n)), NOART), 16, 32),
     3,
@@ -110,12 +110,14 @@ test('STM32G4 ART data cache: 8 lines of 4 × 64 bits (XC: ldr_flash_s32)', { sk
   const walk = (n, stride, passes) =>
     run(Array(n * passes).fill(one), G4(), (ins, i) => ({ ea: 0x08020000 + stride * (i % n) }));
   const second = (n, stride) => (walk(n, stride, 2) - walk(n, stride, 1)) / n;
-  // 8 lines fit: the second walk hits
-  assert.ok(second(8, 32) <= 1.5, `8 lines: ${second(8, 32)}`);
-  // 20 lines of 32 B do not (LRU): every load reads the flash again (board 6.44 per load, model 5)
-  assert.ok(second(20, 32) >= 4, `20 lines: ${second(20, 32)}`);
+  // 8 lines fit (RM0440 3.3.3: 8 lines of the D-cache): the second walk hits, a pipelined LDR 1 cycle (TRM M4 3.3.3)
+  assert.equal(second(8, 32), 1, '8 lines');
+  // 9 lines of 32 B do not (LRU): every load reads the flash again, at least the read time ws + 1 = 5 (RM0440 3.3.3,
+  // 4 WS); the board gives 6.44 per load (XC ldr_flash_s32), docs/timing-model.md lists the difference
+  assert.ok(second(9, 32) >= 5, `9 lines: ${second(9, 32)}`);
+  assert.ok(second(20, 32) >= 5, `20 lines: ${second(20, 32)}`);
   // 20 words in 3 lines: hits
-  assert.ok(second(20, 4) <= 1.5, `stride 4: ${second(20, 4)}`);
+  assert.equal(second(20, 4), 1, 'stride 4');
 });
 
 test('STM32G4 bus matrix: back-to-back accesses to another slave (X16 groups i, m)', { skip }, () => {
@@ -137,12 +139,17 @@ test('STM32G4 bus matrix: back-to-back accesses to another slave (X16 groups i, 
     per((n) => run(at(rep('ldr r0, [r3]\nldr r1, [r2, #24]', n)), ideal, s2), 8, 16),
     4,
   );
-  // the PPB is not on the bus matrix (G: la_*): no penalty (X16 str_ppb_str 4 is not modelled: 2)
+});
+
+test('STM32G4: a store to the PPB, then an access to SRAM1 (X16 str_ppb_str, str_ppb_ldr)', { skip }, () => {
+  // Expected values are the board's. The model gives 2 for both (it treats the PPB as off the bus matrix, no penalty):
+  // a known difference listed in docs/timing-model.md ("zapis do PPB i zaraz dostęp do SRAM1 +2"), so this test fails
+  // until timing.js models it. r3 = 0xE000_E460 (NVIC_IPR24) as on the board.
+  const ideal = { model: 'ideal', swPen: 1 };
   const ppb = (ins) => ({ ea: ins.ops.includes('r3') ? 0xe000e460 : 0x20007db8 });
-  assert.equal(
-    per((n) => run(at(rep('str r0, [r3]\nstr r1, [r2, #24]', n)), ideal, ppb), 8, 16),
-    2,
-  );
+  const pair = (asm) => per((n) => run(at(rep(asm, n)), ideal, ppb), 8, 16);
+  assert.equal(pair('str r0, [r3]\nstr r1, [r2, #24]'), 4, 'str_ppb_str');
+  assert.equal(pair('str r0, [r3]\nldr r1, [r2, #24]'), 4, 'str_ppb_ldr');
 });
 
 test('memory model parameters: defaults keep the generic model, G4 values are sourced', () => {

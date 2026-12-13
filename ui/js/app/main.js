@@ -383,7 +383,17 @@
   }
 
   let runGen = null, // codeGen kodu, który kompiluje bieżący przebieg
-    queuedRun = null; // opcje przebiegu dla kodu wczytanego w trakcie (ruszy po bieżącym)
+    queuedRun = null, // opcje przebiegu dla kodu wczytanego w trakcie (ruszy po bieżącym)
+    reanalyzeAfterRun = false; // „Zastosuj” w Ustawieniach w trakcie kompilacji: przeliczenie po niej
+  /** Koniec przebiegu: przeliczenie modelem zmienionym w trakcie kompilacji, potem przebieg z kolejki (ten i tak
+   *  użyje nowego modelu, więc wtedy przeliczenia nie ma). */
+  function afterRun() {
+    if (reanalyzeAfterRun) {
+      reanalyzeAfterRun = false;
+      if (!queuedRun) reanalyze().then((ok) => ok && render());
+    }
+    runQueued();
+  }
   function runQueued() {
     if (!queuedRun) return;
     const o = queuedRun;
@@ -482,7 +492,8 @@
       let res = null;
       if (R.helper.online && !opts.demo) {
         res = await R.buildFragment(vs, cfgs, S.toolchain, (j) => {
-          S.progress = { phase: 'build', done: j.done, total: j.total, log: j.log };
+          // zanim helper policzy buildy, zadanie ma total 0: zostaje liczba z chwili uruchomienia (bez „0/0”)
+          S.progress = { phase: 'build', done: j.done, total: j.total || S.progress.total, log: j.log };
           renderRunbar();
         });
       } else {
@@ -492,7 +503,7 @@
           S.progress = null;
           renderRunbar();
           showOffline();
-          runQueued();
+          afterRun();
           return;
         }
       }
@@ -510,12 +521,18 @@
       console.error(e);
       S.runError = e.message;
       U.toast('Błąd: ' + e.message, 'err');
+      // helper przestał odpowiadać: nagłówek i przyciski według nowego sprawdzenia, a nie zielona kropka sprzed chwili
+      if (e && e.net)
+        R.probe().then(() => {
+          renderStatus();
+          renderRunbar();
+        });
     }
     S.running = false;
     S.progress = null;
     renderRunbar();
     render();
-    runQueued();
+    afterRun();
   }
   CL.App.runAll = runAll;
   CL.App.runLabel = runLabel;
@@ -527,10 +544,14 @@
     const over = r.order.filter((k) => irqOverload(r.builds.get(k)));
     const bad = r.order.filter((k) => r.builds.get(k).error && !over.includes(k));
     const failed = bad.length;
-    // błąd kompilacji (!ok) i błąd w emulatorze (skompilowany program przerwał pracę, np. HardFault) to różne problemy
+    // błąd kompilacji (!ok), nieczytelny plik ELF i błąd w emulatorze (skompilowany program przerwał pracę, np.
+    // HardFault) to różne problemy
+    const isElf = (k) => r.builds.get(k).ok && r.builds.get(k).unreadable;
     const nComp = bad.filter((k) => !r.builds.get(k).ok).length,
-      nEmu = failed - nComp;
-    const emuErr = nEmu ? r.builds.get(bad.find((k) => r.builds.get(k).ok)).error : '';
+      nElf = bad.filter(isElf).length,
+      nEmu = failed - nComp - nElf;
+    const emuErr = nEmu ? r.builds.get(bad.find((k) => r.builds.get(k).ok && !isElf(k))).error : '';
+    const elfErr = nElf ? r.builds.get(bad.find(isElf)).error : '';
     const overMsg = over.length
       ? `Przeciążenie przerwaniami w ${over.length === 1 ? 'buildzie' : `${over.length} buildach`} ${over.map(buildLabel).join(', ')} — program główny nie kończy pracy (przyczyna w zakładce Przerwania).`
       : '';
@@ -541,6 +562,11 @@
       return b.run && !b.error && !(x && x.cycles > 0);
     }).length;
     const measMsg = noMeas ? ` Bez pomiaru benchmarku: ${noMeas} (szczegóły w zakładce Przegląd).` : '';
+    // program zakończony kodem ≠ 0 (exit, abort, assert): wyniki są, ale program zgłosił porażkę
+    const warned = r.order.filter((k) => r.builds.get(k).warn && !r.builds.get(k).error);
+    const exitMsg = warned.length
+      ? ` ${warned.length === 1 ? buildLabel(warned[0]) : `${warned.length} buildów, np. ${buildLabel(warned[0])}`}: ${r.builds.get(warned[0]).warn}`
+      : '';
     const builds = (n) => U.pl(n, 'build', 'buildy', 'buildów');
     const toOverview = S.tab !== 'przeglad' ? { label: 'Wnioski', run: () => setTab('przeglad') } : null;
     // pierwszy błąd kompilatora w powiadomieniu i przycisk, który przewija do panelu błędów (zakładka Kod)
@@ -560,24 +586,28 @@
           },
         }
       : toOverview;
-    if (!failed && !over.length && !noMeas) U.toast(`Gotowe: ${builds(total)}`, 'ok', toOverview);
-    else if (!failed) U.toast(`Gotowe: ${builds(total)}.${overMsg ? ' ' + overMsg : ''}${measMsg}`, 'warn', toOverview);
+    if (!failed && !over.length && !noMeas && !exitMsg) U.toast(`Gotowe: ${builds(total)}`, 'ok', toOverview);
+    else if (!failed)
+      U.toast(`Gotowe: ${builds(total)}.${overMsg ? ' ' + overMsg : ''}${measMsg}${exitMsg}`, 'warn', toOverview);
     else if (failed === total)
       U.toast(
-        !nEmu
+        nComp === total
           ? `${total === 1 ? 'Build' : `Żaden z ${total} buildów`} się nie skompilował.${where}`
-          : !nComp
+          : nEmu === total
             ? `${total === 1 ? 'Build' : `Żaden z ${total} buildów`} nie dał wyniku: program przerwał pracę w emulatorze (${emuErr}). Szczegóły w zakładce Porównanie.`
-            : `Żaden z ${total} buildów się nie udał: błąd kompilacji ${nComp}, błąd w emulatorze ${nEmu} (zakładka Porównanie).${where}`,
+            : nElf === total
+              ? `${total === 1 ? 'Build' : `Żaden z ${total} buildów`} nie dał wyniku: ${elfErr}. Skompiluj jeszcze raz.`
+              : `Żaden z ${total} buildów się nie udał: ${[nComp ? `błąd kompilacji ${nComp}` : '', nElf ? `nieczytelny plik ELF ${nElf}` : '', nEmu ? `błąd w emulatorze ${nEmu}` : ''].filter(Boolean).join(', ')} (zakładka Porównanie).${where}`,
         'err',
         showErr,
       );
     else {
       const parts = [];
       if (nComp) parts.push(`${nComp} z błędem kompilacji`);
+      if (nElf) parts.push(`${nElf} z nieczytelnym plikiem ELF`);
       if (nEmu) parts.push(`${nEmu} z błędem w emulatorze (zakładka Porównanie)`);
       U.toast(
-        `Gotowe: ${total - failed} z ${total} buildów. ${parts.join(', ')}.${where}${overMsg ? ' ' + overMsg : ''}${measMsg}`,
+        `Gotowe: ${total - failed} z ${total} buildów. ${parts.join(', ')}.${where}${overMsg ? ' ' + overMsg : ''}${measMsg}${exitMsg}`,
         'err',
         showErr,
       );
@@ -646,7 +676,15 @@
         entries.map(async ({ b, entry, v }) => {
           if (b.ok && b.bytes) {
             const cfg = Object.assign({}, cfgs.find((c) => c.id === b.config) || {}, v.core ? { core: v.core } : {});
-            Object.assign(entry, await analyzeOneAsync(b.bytes, cfg));
+            try {
+              Object.assign(entry, await analyzeOneAsync(b.bytes, cfg));
+            } catch (e) {
+              if (e && e.cancelled) throw e;
+              // np. obcięty plik: błąd tego buildu, reszta przebiegu zostaje; bez bajtów zakładka ELF go nie otwiera
+              entry.error = unreadable(e);
+              entry.unreadable = true;
+              entry.bytes = null;
+            }
           } else entry.error = b.stage === 'link' ? 'Błąd linkowania' : 'Błąd kompilacji';
           S.progress.done++;
           renderRunbar();
@@ -742,8 +780,13 @@
       lazyFp: S.irq.lazyFp,
     };
   }
+  /** Kopia modelu rdzenia na jeden przebieg: Ustawienia zmieniają S.coreModels w miejscu, a buildy jednego przebiegu
+   *  liczą się jednym modelem (zadania w kolejce puli dostają model z chwili uruchomienia, nie z chwili wysłania). */
+  function modelNow(id) {
+    return JSON.parse(JSON.stringify(coreFor(id)));
+  }
   function analyzeOne(bytes, cfg) {
-    const core = coreFor(cfg.core || 'm4');
+    const core = modelNow(cfg.core || 'm4');
     const io = irqOpts();
     if (io)
       io.sources.forEach((x) => {
@@ -766,10 +809,15 @@
     }
     return r;
   }
+  /** Komunikat dla pliku ELF, którego nie da się odczytać (wyjątek parsera; komunikaty elf.js mówią już, co jest nie tak). */
+  function unreadable(e) {
+    const msg = String((e && e.message) || e);
+    return /ELF/.test(msg) ? msg : 'Nie da się odczytać pliku ELF: ' + msg;
+  }
   /** analyzeOne w puli wątków (R.analyzeAsync): ten sam wynik, bez blokowania strony na czas emulacji. */
   async function analyzeOneAsync(bytes, cfg) {
     if (!R.analyzeAsync) return analyzeOne(bytes, cfg);
-    const core = coreFor(cfg.core || 'm4');
+    const core = modelNow(cfg.core || 'm4');
     const io = irqOpts();
     if (io)
       io.sources.forEach((x) => {
@@ -798,10 +846,18 @@
 
   /** Ponowna emulacja wszystkich buildów (zmiana modelu rdzenia, pamięci, przerwań). false = przerwana, bo w trakcie
    *  wczytano inne wyniki albo inny kod (przykład, projekt): stare wyniki nie są wtedy już nic warte. */
+  let reGen = 0; // numer ostatniego przeliczenia
   async function reanalyze() {
+    if (S.running) {
+      // kompilacja trwa: jej buildy liczą się modelem z chwili uruchomienia, nowym przeliczę je zaraz po niej
+      reanalyzeAfterRun = true;
+      U.toast('Przeliczę wyniki nowym modelem rdzenia po zakończeniu kompilacji', 'ok');
+      return false;
+    }
     const res = S.results;
     if (!res) return false;
-    const gen = codeGen;
+    const gen = codeGen,
+      my = ++reGen; // kolejne „Zastosuj” przed końcem tego przeliczenia: wygrywa nowsze
     const gone = () => S.results !== res || gen !== codeGen;
     const fresh = new Map();
     try {
@@ -814,7 +870,12 @@
             res.configs.find((c) => c.id === b.config) || {},
             b.core ? { core: b.core } : {},
           );
-          fresh.set(k, await analyzeOneAsync(b.bytes, cfg));
+          try {
+            fresh.set(k, await analyzeOneAsync(b.bytes, cfg));
+          } catch (e) {
+            if (e && e.cancelled) throw e;
+            fresh.set(k, { run: null, error: unreadable(e), unreadable: true, bytes: null });
+          }
           if (gone()) R.analyzeStop();
         }),
       );
@@ -822,7 +883,7 @@
       if (e && e.cancelled) return false;
       throw e;
     }
-    if (gone()) return false;
+    if (gone() || my !== reGen) return false;
     // wszystkie buildy naraz: widok nie pokazuje mieszanki starych i nowych wyników
     for (const [k, r] of fresh) Object.assign(res.builds.get(k), r);
     // nowy przebieg emulatora: pamięci wniosków, wyjść i wpisów zakładki ELF są związane ze stamp

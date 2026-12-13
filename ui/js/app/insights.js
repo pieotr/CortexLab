@@ -27,6 +27,11 @@
     mispredict: 'Błędna predykcja skoku (M7/M55). Uprość warunki w pętli albo zamień je na arytmetykę.',
     irq: 'Wejście i wyjście z przerwania. Rzadziej przerywaj albo skróć procedury obsługi.',
     pair: 'Instrukcje nie tworzą par (dual-issue na M7). Przeplataj ALU z odczytami pamięci.',
+    // Cortex-M55 (Helium): takty dwóch instrukcji nakładają się tylko w różnych potokach (SOG 4.1)
+    vpipe:
+      'Instrukcja Helium czeka na swój potok: poprzednia instrukcja wektorowa zajmuje ten sam (np. dwa VLDR albo dwa VMLA z rzędu). Przeplataj odczyty (VLDR) z obliczeniami (VMUL, VADD), żeby ich takty się nakładały.',
+    vec: 'Instrukcja czeka na wynik poprzedniej instrukcji wektorowej albo FPU (rejestr Q, S lub D). Wstaw między nie niezależną pracę: kilka akumulatorów albo rozwinięcie pętli.',
+    vpr: 'Instrukcja z predykacją (blok VPT/VPST) czeka na predykat VPR policzony tuż przed nią (VCMP, VCTP). Policz porównanie wcześniej albo wstaw między nie niezależną instrukcję.',
   };
   /** Model pamięci STM32G4 (preset z Ustawień: flash 64-bit z ART i jednostką pobierania). */
   function g4Mem(core) {
@@ -40,10 +45,21 @@
     const c = (m && m.core) || {};
     return c.id === 'm4' || c.id === 'm33' || g4Mem(c);
   }
-  /** Porada dla przestoju z liczbami i odnośnikami właściwymi dla rdzenia buildu (bez rdzenia: ogólna). */
-  function adviceFor(k, core) {
+  /** Porada dla przestoju z liczbami i odnośnikami właściwymi dla rdzenia buildu (bez rdzenia: ogólna). b: pomiar
+   *  (benchmark z cyklami według klas instrukcji), gdy porada ma zależeć od tego, co naprawdę się wykonało. */
+  function adviceFor(k, core, b) {
     const c = core || {};
     const cyk = (n) => U.pl(n, 'cykl', 'cykle', 'cykli');
+    const cl = b && b.classes;
+    // FPU zajmują nie tylko VDIV i VSQRT: na M4F i M33 każda VFMA/VMLA (3 cykle), na M7 i M55 działania na double.
+    // Bez dzielenia i pierwiastka w pomiarze porada o odwrotności nie ma zastosowania.
+    if (k === 'fpu-busy' && cl && !(cl.fpdiv > 0)) {
+      if (c.fpMacOcc > 1 && cl.fpmac > 0)
+        return `FPU zajęte przez VFMA/VMLA (${U.esc(c.short || c.id)}: każda zajmuje FPU przez ${cyk(c.fpMacOcc)}), więc następna instrukcja FPU, także VLDR, czeka. Dzielenia ani pierwiastka w pomiarze nie ma. Przy kilku niezależnych akumulatorach pomaga <code>-ffp-contract=off</code>: kompilator liczy wtedy VMUL i VADD, które zajmują FPU po 1 cyklu (wynik może różnić się na ostatnich bitach). Przy jednym akumulatorze ta opcja spowalnia, bo każde VADD czeka na poprzednią sumę.`;
+      if (c.hasDP && Math.max(c.dpAddOcc || 1, c.dpMulOcc || 1, c.dpMacOcc || 1) > 1)
+        return `FPU zajęte poprzednią instrukcją FPU. Dzielenia ani pierwiastka w pomiarze nie ma. Na ${U.esc(c.short || c.id)} działania na double zajmują FPU dłużej niż na float (VADD.F64 ${cyk(c.dpAddOcc || 1)}, VMUL.F64 ${cyk(c.dpMulOcc || 1)}, VFMA.F64 ${cyk(c.dpMacOcc || 1)}): jeśli kod liczy na double, a wystarczy float, licz na float.`;
+      return 'FPU zajęte poprzednią instrukcją FPU (np. przesłaniem VMOV między rejestrami rdzenia i FPU). Dzielenia ani pierwiastka w pomiarze nie ma.';
+    }
     if (k === 'fpu-busy' && c.fpDivOcc > 0) {
       const d = c.fpDivOcc,
         q = c.fpSqrtOcc > 0 ? c.fpSqrtOcc : d;
@@ -120,7 +136,7 @@
     m4: {
       level: 'pomiary',
       cls: 'good',
-      text: 'Parametry sprawdzone na NUCLEO-G474RE (Cortex-M4F r0p1): 91 z 91 przypadków pojedynczych instrukcji, 294 z 349 sekwencji, 171 ze 178 pomiarów przerwań, 2622 z 2622 testów wyników instrukcji. Kernele w C z gcc co do 1–11 cykli (170 MHz: 1–13); funkcje CMSIS-DSP model zaniża o 1,3–4,4 % przy 16 MHz i 1,8–4,1 % przy 170 MHz (preset pamięci STM32G4), kernele FPU z clangiem o 2,7–7,4 % (32-bitowe instrukcje pod 4n+2).',
+      text: 'Parametry sprawdzone na NUCLEO-G474RE (Cortex-M4F r0p1): 91 z 91 przypadków pojedynczych instrukcji, 294 z 349 sekwencji, 171 ze 178 pomiarów przerwań, 2622 z 2622 testów wyników instrukcji. Kernele w C z gcc co do 1–11 cykli (170 MHz: 1–13); zmiennoprzecinkowe funkcje CMSIS-DSP model zaniża o 1,3–4,4 % przy 16 MHz i 1,8–4,1 % przy 170 MHz (preset pamięci STM32G4), kernele FPU z clangiem o 2,7–7,4 % (32-bitowe instrukcje pod 4n+2).',
     },
     m33: {
       level: 'jak M4',
@@ -135,7 +151,7 @@
     m55: {
       level: 'dokumentacja',
       cls: 'warn',
-      text: 'Wszystkie parametry (także Helium, MVE) z Arm Cortex-M55 Software Optimization Guide. Nie sprawdzono ich na płytce.',
+      text: 'Czasy instrukcji (także Helium, MVE) z Arm Cortex-M55 Software Optimization Guide; koszty przerwań i instrukcji systemowych, których SOG nie podaje, to założenia modelu. Nie sprawdzono ich na płytce.',
     },
     m3: { level: 'dokumentacja', cls: 'warn', text: 'Parametry z TRM Cortex-M3. Nie sprawdzono ich na płytce.' },
     m0: { level: 'dokumentacja', cls: 'warn', text: 'Parametry z TRM Cortex-M0. Nie sprawdzono ich na płytce.' },
@@ -148,14 +164,15 @@
     for (const v of Object.values(P)) out[v in out ? v : 'other']++;
     return out;
   }
-  /** Opis źródeł parametrów (kolejność i kolory paska w Analizie). „Pomiary” na M4 to NUCLEO-G474RE, M33 przejmuje je
-   *  z M4, na innych rdzeniach to niezależne pomiary z publikacji. */
+  /** Opis źródeł parametrów (kolejność i kolory paska w Analizie). „Pomiary” na M4 to NUCLEO-G474RE; na M33 tylko koszt
+   *  skoku z pętli opóźniającej modm mierzonej na M33 (timing.js, PROVENANCE), na innych rdzeniach niezależne pomiary
+   *  z publikacji. */
   function provenanceLegend(coreId) {
     const meas =
       coreId === 'm4'
         ? 'zmierzone na NUCLEO-G474RE'
         : coreId === 'm33'
-          ? 'zmierzone na M4 (NUCLEO-G474RE)'
+          ? 'zmierzone na M33 (pętla opóźniająca modm)'
           : 'niezależne pomiary (publikacje)';
     return [
       ['meas', meas, 'var(--good)'],
@@ -255,7 +272,8 @@
     const fl = (m) => (m.flash != null ? m.flash : Infinity);
     const byT = list.slice().sort((a, b) => time(a) - time(b) || fl(a) - fl(b));
     const sized = list.filter((m) => m.flash != null);
-    const bySz = sized.slice().sort((a, b) => a.flash - b.flash);
+    // przy równym flashu najmniejszy jest szybszy z nich (wolniejszy leży poza frontem Pareto)
+    const bySz = sized.slice().sort((a, b) => a.flash - b.flash || time(a) - time(b));
     const pareto = list.filter(
       (m) =>
         !list.some(
@@ -300,7 +318,7 @@
         color: REASON_COLOR(k),
         cyc: v,
         pct: (100 * v) / tot,
-        advice: adviceFor(k, core),
+        advice: adviceFor(k, core, b),
       })),
       ipc: b.ins / tot,
     };
@@ -872,9 +890,11 @@
               : pl(fail.length, 'build się nie udał', 'buildy się nie udały', 'buildów się nie udało'),
           text: !ne
             ? `Błąd kompilacji albo linkowania${line ? ` (${U.esc(lab(fc.key))}): <code>${U.esc(line)}</code>` : ''}. Wszystkie komunikaty są w zakładce Kod, na górze prawej kolumny.`
-            : !nc
-              ? `Kod się skompilował, ale program zakończył się błędem w emulatorze${fail[0].error ? ` (np. ${U.esc(lab(fail[0].key))}: ${U.esc(fail[0].error)})` : ''}. Szczegóły w zakładce Porównanie.`
-              : `Błąd kompilacji: ${nc}, błąd w emulatorze: ${ne}. Szczegóły i logi w zakładce Porównanie.`,
+            : !nc && fail.every((b) => b.unreadable)
+              ? `Kod się skompilował, ale pliku ELF nie da się odczytać (np. ${U.esc(lab(fail[0].key))}: ${U.esc(fail[0].error)}). Skompiluj jeszcze raz.`
+              : !nc
+                ? `Kod się skompilował, ale program zakończył się błędem w emulatorze${fail[0].error ? ` (np. ${U.esc(lab(fail[0].key))}: ${U.esc(fail[0].error)})` : ''}. Szczegóły w zakładce Porównanie.`
+                : `Błąd kompilacji: ${nc}, błąd w emulatorze: ${ne}. Szczegóły i logi w zakładce Porównanie.`,
           tab: !ne ? 'kod' : 'porownanie',
         });
     }
@@ -966,7 +986,10 @@
         (rk.smallest && rk.smallest !== f
           ? ` Najmniejszy: ${U.esc(rk.smallest.label)}, ${U.fmtB(rk.smallest.flash)} flash.`
           : '') +
-        (wrong.has(f.key) ? ` Uwaga: w najszybszym buildzie ${wrong.get(f.key)}, więc jego czas nic nie znaczy.` : '');
+        (wrong.has(f.key) ? ` Uwaga: w najszybszym buildzie ${wrong.get(f.key)}, więc jego czas nic nie znaczy.` : '') +
+        (rk.smallest && rk.smallest !== f && wrong.has(rk.smallest.key)
+          ? ` Uwaga: w najmniejszym buildzie ${wrong.get(rk.smallest.key)}, więc jego rozmiar nic nie znaczy.`
+          : '');
       // różnica do 5 % to remis: nie ma „najszybszego” (przy równym czasie ranking bierze mniejszy flash)
       out.push(
         x > 1.05
@@ -993,7 +1016,15 @@
     }
     // warianty i konfiguracje
     if (list.length > 1) {
-      const pr = pairs(list);
+      // build, w którym testy nie przechodzą, liczy coś innego (np. -flto usunął kod), więc jego czas nie mówi nic
+      // o wariancie ani o opcji; gdy testy nie przechodzą nigdzie albo zostaje jeden build, pary biorą wszystkie
+      const okT = list.filter((m) => !tBad.includes(m));
+      const pList = tBad.length && okT.length > 1 ? okT : list;
+      const skipped = list.length - pList.length;
+      const skipTxt = skipped
+        ? ` Bez ${pl(skipped, 'buildu', 'buildów', 'buildów')}, w ${skipped > 1 ? 'których' : 'którym'} testy nie przechodzą.`
+        : '';
+      const pr = pairs(pList);
       for (const v of pr.variants) {
         const faster = v.geo >= 1;
         const g = faster ? v.geo : 1 / v.geo;
@@ -1005,7 +1036,7 @@
           id: 'var-' + v.b,
           level: -1,
           title: `Wariant ${v.b} ${faster ? 'szybszy' : 'wolniejszy'} od ${v.a}: średnio ${fmtX(g)}×`,
-          text: `Ta sama konfiguracja, inny kod: ${v.wins} z ${v.ratios.length} ${U.plw(v.ratios.length, 'pary', 'par', 'par')} na korzyść ${v.b}. Czas ${slow} / czas ${fast} w parach od ${fmtX(lo)}× do ${fmtX(hi)}×, średnia geometryczna ${fmtX(g)}×.`,
+          text: `Ta sama konfiguracja, inny kod: ${v.wins} z ${v.ratios.length} ${U.plw(v.ratios.length, 'pary', 'par', 'par')} na korzyść ${v.b}. Czas ${slow} / czas ${fast} w parach od ${fmtX(lo)}× do ${fmtX(hi)}×, średnia geometryczna ${fmtX(g)}×.${skipTxt}`,
           tab: 'porownanie',
         });
       }
@@ -1031,7 +1062,7 @@
           id: 'cfg',
           level: 0,
           title: 'Co dają opcje kompilatora',
-          text: cf.join('; ') + '. Pary buildów różniące się tylko tą opcją.',
+          text: cf.join('; ') + '. Pary buildów różniące się tylko tą opcją.' + skipTxt,
           tab: 'porownanie',
         });
       // mniejszy o co najmniej 1 % flash: mniejsze różnice to szum (harness i biblioteki są wspólne)
@@ -1049,7 +1080,7 @@
             dx > 1.005
               ? `Najmniejszy build jest ${fmtX(dx)}× wolniejszy od najszybszego`
               : 'Najmniejszy build jest prawie tak szybki jak najszybszy',
-          text: `${U.esc(rk.smallest.label)}: ${sa} flash zamiast ${sb} (−${U.fmt(100 * gain, gain < 0.1 ? 1 : 0)} %). Kompromis wskazują buildy z frontu Pareto w rankingu.`,
+          text: `${U.esc(rk.smallest.label)}: ${sa} flash zamiast ${sb} (−${U.fmt(100 * gain, gain < 0.1 ? 1 : 0)} %).${wrong.has(rk.smallest.key) ? ` Uwaga: w tym buildzie ${wrong.get(rk.smallest.key)}, więc jego rozmiar nic nie znaczy (kod, który liczy źle, bywa mniejszy, bo kompilator usunął jego część).` : ''} Kompromis wskazują buildy z frontu Pareto w rankingu.`,
           tab: 'porownanie',
         });
       }

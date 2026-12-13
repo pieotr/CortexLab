@@ -130,10 +130,9 @@ test(
       const A16 = EA.analyze(elf, { core, iters: 16 });
       const main = fnOf(A16, 'main');
       const site = main.calls.find((c) => c.name === 'dot');
-      if (site && main.siteIncl.has(site.addr)) {
-        const r = main.siteIncl.get(site.addr) / dynOf(run, 'dot').incl;
-        assert.ok(r > 0.85 && r < 1.15, `${tag} dot(a, b, 256) z main przy rozmiarze 16: ${r.toFixed(2)}`);
-      }
+      assert.ok(site && main.siteIncl.has(site.addr), `${tag}: wywołanie dot w main`);
+      const r16 = main.siteIncl.get(site.addr) / dynOf(run, 'dot').incl;
+      assert.ok(r16 > 0.85 && r16 < 1.15, `${tag} dot(a, b, 256) z main przy rozmiarze 16: ${r16.toFixed(2)}`);
       n++;
     }
     assert.ok(n >= 6, `zbudowano ${n} wariantów`);
@@ -375,12 +374,13 @@ test(
       // the error and Payne-Hanek paths are taken rarely; their loops (sizes from the exponent) are data, not N
       const r = siteRatio(A, run, 'wave');
       assert.ok(r > 0.5 && r < 2, `${coreId} wave: ${r.toFixed(2)}`);
+      // newlib sinf reaches it through __ieee754_rem_pio2f
       const k = fnOf(A, '__kernel_rem_pio2f');
-      if (k)
-        assert.ok(
-          k.loops.every((L) => !L.trips || L.trips.kind !== 'n'),
-          `${coreId} __kernel_rem_pio2f`,
-        );
+      assert.ok(k, `${coreId}: __kernel_rem_pio2f w programie`);
+      assert.ok(
+        k.loops.every((L) => !L.trips || L.trips.kind !== 'n'),
+        `${coreId} __kernel_rem_pio2f`,
+      );
     }
   },
 );
@@ -431,8 +431,8 @@ test(
         // the emulator's inclusive time of a recursive function counts its outermost activation only (nested ones are
         // inside it), so it is part of the run (summing every activation gave 226 220 of 28 064 cycles on m0 -O0)
         const dF = dynOf(run, 'fib');
-        if (dF && dF.calls)
-          assert.ok(dF.incl > 0 && dF.incl < run.cycles, `${tag}: incl fib ${dF.incl} < ${run.cycles}`);
+        assert.ok(dF && dF.calls, `${tag}: fib w profilu`);
+        assert.ok(dF.incl > 0 && dF.incl < run.cycles, `${tag}: incl fib ${dF.incl} < ${run.cycles}`);
         // cube alone: n unknown (the assumed size) in all three loops: N² for the outer two, the third counted once
         const cube = fnOf(A, 'cube');
         const live = cube.loops.filter((L) => L.trips && L.trips.entry > 0);

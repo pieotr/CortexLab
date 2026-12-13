@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from cortexlab import build, toolchains
+from cortexlab import build, jobs, toolchains
 from cortexlab.paths import APP_DIR
 
 FIRMWARE = APP_DIR / "tests" / "firmware" / "src"
@@ -28,18 +28,21 @@ class Build(unittest.TestCase):
     def test_lto_on_m0(self):
         self.build("t_int.c", {"id": "b", "core": "m0", "opt": "O3", "lto": True})
 
-    def test_m55_startup_enables_loop_branch_cache(self):
-        # SCB->CCR (0xE000ED14) |= LOB: tylko na Armv8.1-M, także z GCC (bez __ARM_ARCH_8_1M_MAIN__) i soft-float
+    def test_m55_startup_defines_lob(self):
+        # SCB->CCR (0xE000ED14) |= LOB: only on Armv8.1-M, also with GCC (no __ARM_ARCH_8_1M_MAIN__) and soft-float
         for cfg in (
             {"id": "l1", "core": "m55", "opt": "O2", "fpu": "hard"},
             {"id": "l2", "core": "m55", "opt": "O1", "fpu": "soft"},
         ):
             res = self.build("t_unit.c", cfg)
             self.assertIn("-DCL_LOB=1", next(c for c in res["cmds"] if "cl_startup.c" in c))
+
+    def test_m55_startup_enables_loop_branch_cache(self):
+        """The Reset_Handler code itself: ORR #(1 << 19) (CCR.LOB, Armv8.1-M ARM D1.2.4) stored to 0xE000ED14."""
         tc = next((t for t in AVAILABLE if t["kind"] == "gcc"), None)
         objdump = tc and Path(tc["path"]).with_name(Path(tc["path"]).name.replace("gcc", "objdump"))
         if not objdump or not objdump.exists():
-            return
+            self.skipTest("no GCC with arm-none-eabi-objdump next to it")
         with tempfile.TemporaryDirectory() as tmp:
             for core, want in (("m55", True), ("m33", False), ("m4", False)):
                 cfg = {"id": "l" + core, "core": core, "opt": "O2", "fpu": "hard"}
@@ -49,16 +52,12 @@ class Build(unittest.TestCase):
                     [str(objdump), "-d", "--disassemble=Reset_Handler", res["elf"]], capture_output=True, text=True
                 ).stdout
                 orr = re.search(r"orr\.w\s+(r\d+), \1, #524288", dis)  # bit 19 (LOB)
-                lob = orr and re.search(r"\bstr(\.w)?\s.*(0xd14|0xe000ed14)", dis)  # do CCR
+                lob = orr and re.search(r"\bstr(\.w)?\s.*(0xd14|0xe000ed14)", dis)  # to CCR
                 self.assertEqual(bool(lob), want, core + "\n" + dis[:1500])
 
     def test_cmsis_dependencies_are_linked(self):
         res = self.build("t_cmsis.c", {"id": "c", "core": "m7", "opt": "O2", "fpu": "hard"})
         self.assertIn("[CMSIS-DSP] dołączono", res["log"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class Startup(unittest.TestCase):
@@ -211,3 +210,45 @@ class SourceNames(unittest.TestCase):
     def test_names_for_the_same_file_are_an_error(self):
         with self.assertRaisesRegex(RuntimeError, "tego samego pliku"):
             self.fragment({"a b.c": "", "a_b.c": ""})
+
+
+class FragmentBuild(unittest.TestCase):
+    """Folder names of variants and configurations, and cancelling a comparison that is still building."""
+
+    def run_fragment(self, req: dict, job=None, build_bench=None):
+        job = job or jobs.Job("fragment")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fake = build_bench or (lambda tc, cfg, sources, out_dir, include_dirs=(): {"ok": False, "log": ""})
+        with (
+            mock.patch.object(build, "get_toolchain", return_value={"kind": "gcc", "banner": "gcc", "source": "x"}),
+            mock.patch.object(build, "build_bench", side_effect=fake),
+            mock.patch.object(build, "WORK_DIR", Path(tmp.name)),
+        ):
+            return build.fragment_build(job, req)
+
+    def test_variant_ids_that_meet_in_one_folder_are_an_error(self):
+        req = {"variants": [{"id": "a b", "files": {}}, {"id": "a_b", "files": {}}], "configs": [{"id": "c"}]}
+        with self.assertRaisesRegex(RuntimeError, "Identyfikatory wariantów"):
+            self.run_fragment(req)
+        req = {"variants": [{"id": "A", "files": {}}], "configs": [{"id": "O2/x"}, {"id": "O2:x"}]}
+        with self.assertRaisesRegex(RuntimeError, "Identyfikatory konfiguracji"):
+            self.run_fragment(req)
+
+    def test_cancel_skips_builds_that_have_not_started(self):
+        job = jobs.Job("fragment")
+        started = []
+
+        def slow(tc, cfg, sources, out_dir, include_dirs=()):
+            started.append(cfg["id"])
+            job.cancel = True
+            return {"ok": False, "log": ""}
+
+        configs = [{"id": f"c{i}"} for i in range(40)]
+        with self.assertRaisesRegex(RuntimeError, "Przerwano"):
+            self.run_fragment({"variants": [{"id": "A", "files": {}}], "configs": configs}, job, slow)
+        self.assertLess(len(started), 40)
+
+
+if __name__ == "__main__":
+    unittest.main()

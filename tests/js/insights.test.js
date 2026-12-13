@@ -1,7 +1,8 @@
 'use strict';
-// CortexLab 3.0 analysis engine (ui/js/app/insights.js): bottlenecks, instruction mix, hot functions, soft-float,
-// loops, branch-target alignment (static attribution must equal the what-if experiment), clock/flash sweep, pairwise
-// comparisons of builds, and the command palette search (ui/js/app/shell.js).
+// Analysis engine (ui/js/app/insights.js): bottlenecks, instruction mix, hot functions, soft-float, loops,
+// branch-target alignment (static attribution must equal the what-if experiment), clock/flash sweep, pairwise
+// comparisons of builds, ranking and findings (order, thresholds, wording, escaping); also the command palette search
+// (ui/js/app/shell.js) and one version number in every file.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const zlib = require('zlib');
@@ -16,6 +17,7 @@ load([
   'app/pipeline.js',
   'app/elfan.js',
   'app/insights.js',
+  'app/examples.js',
   'demo_data.js',
 ]);
 const R = CL.Runner,
@@ -55,11 +57,20 @@ test('bottlenecks: execution plus stalls add up to the cycles of the benchmark',
   assert.equal(st, bn.stall);
   assert.ok(bn.list.length > 0, 'O0 code waits for loads');
   for (let i = 1; i < bn.list.length; i++) assert.ok(bn.list[i - 1].cyc >= bn.list[i].cyc, 'sorted by cycles');
-  for (const r of bn.list) assert.ok(r.label && r.color, r.key);
-  assert.ok(
-    bn.list.some((r) => r.advice),
-    'each common reason has advice',
-  );
+  // docs/user-guide.md (Analiza → Gdzie idą cykle): „przy każdej przyczynie porada”
+  for (const r of bn.list) assert.ok(r.label && r.color && r.advice, r.key);
+});
+
+test('bottlenecks: every stall reason the Cortex-M55 model reports in the examples has advice', () => {
+  // user guide: „przestoje potoku według przyczyny, przy każdej przyczynie porada”; Helium (vpipe, vec, vpr) też
+  const none = [];
+  for (const [ex, e] of Object.entries(CL.DEMO.examples))
+    for (const key of Object.keys(e.builds)) {
+      if (!/m55/.test(key)) continue;
+      const m = mk(ex, key, 'm55');
+      for (const r of I.bottlenecks(m.bench, m.core).list) if (!r.advice) none.push(`${ex} ${key}: ${r.key}`);
+    }
+  assert.deepEqual(none, []);
 });
 
 test('mix: groups cover every instruction class, cycles equal the execution cycles of the classes', () => {
@@ -113,7 +124,13 @@ test('loops: iterations and cycles per iteration of the dot product loop', () =>
   assert.ok(lp.length >= 1);
   const main = lp[0];
   assert.equal(main.fn, 'dot_f32');
-  assert.ok(main.iters >= 60 && main.iters <= 64, `iterations ${main.iters}`);
+  // N = 256 elementów; kompilator rozwinął pętlę: tyle iteracji, ile wynosi N przez liczbę VMUL w ciele pętli
+  const mem = CL.Machine.buildMemory(m.b.elf).mem;
+  CL.Machine.loadSegments(m.b.elf, mem, true);
+  const body = CL.Thumb.disasm(mem, main.head, main.end + 2, null, CL.Thumb.isaOf(m.core));
+  const muls = body.filter((i) => /^vmul\.f32/.test(CL.Thumb.insText(i))).length;
+  assert.ok(muls >= 1);
+  assert.equal(main.iters * muls, CL.Examples.byId('dot').bench.N, `${main.iters} iterations × ${muls} VMUL`);
   assert.ok(main.pct > 80, 'the loop is most of the time');
   assert.ok(main.perIter > 10 && main.perIter < 40, `cycles/iteration ${main.perIter}`);
   assert.ok(
@@ -152,9 +169,23 @@ test('alignment: the static attribution equals the gain of the alignP = 0 experi
 test('clock and flash sweep: STM32G4 wait states, ART helps, RAM is the floor', async () => {
   assert.deepEqual([16, 34, 35, 68, 69, 102, 136, 137, 170].map(I.g4ws), [0, 0, 1, 1, 2, 2, 3, 4, 4]);
   const m = mk('fir', 'A|O2');
+  const core0 = JSON.stringify(m.core);
   const steps = [];
   const pts = await I.sweep(m, (i, n) => steps.push([i, n]));
-  assert.equal(pts.length, 8);
+  // user guide: 16, 34, 68, 102, 136 i 170 MHz z ART, przy 170 MHz także bez ART i z kodem w pamięci bez opóźnień
+  assert.deepEqual(
+    pts.map((p) => [p.f, p.art, p.model]),
+    [
+      [16, true, 'flash'],
+      [34, true, 'flash'],
+      [68, true, 'flash'],
+      [102, true, 'flash'],
+      [136, true, 'flash'],
+      [170, true, 'flash'],
+      [170, false, 'flash'],
+      [170, true, 'ideal'],
+    ],
+  );
   assert.equal(steps.length, 8);
   assert.ok(
     pts.every((p) => !p.error && p.cyc > 0),
@@ -171,10 +202,10 @@ test('clock and flash sweep: STM32G4 wait states, ART helps, RAM is the floor', 
   assert.ok(noArt.cyc > hi.cyc, 'without ART the flash costs more');
   assert.ok(ram.cyc <= hi.cyc, 'code in RAM: no fetch stalls');
   assert.ok(hi.us < z.us, '170 MHz still faster in time than 16 MHz');
-  assert.equal(m.core.clockMHz, 168, 'the build model is not modified');
+  assert.equal(JSON.stringify(m.core), core0, 'the build model is not modified');
 });
 
-test('pairs: variant B of the dot product is faster than A in every configuration', () => {
+test('pairs: variant B of the dot product against A per configuration; a difference under 0.5 % is not a win', () => {
   const cfg = (opt, lto) => ({ opt, lto, fpu: 'hard', flags: '', core: 'm4' });
   const list = [
     mk('dot', 'A|O2', 'm4', { c: cfg('O2', false) }),
@@ -189,6 +220,14 @@ test('pairs: variant B of the dot product is faster than A in every configuratio
   assert.equal(v.a, 'A');
   assert.equal(v.b, 'B');
   assert.equal(v.ratios.length, 2);
+  // krotności z cykli par (ten sam rdzeń i zegar): czas A / czas B
+  const cy = (k) => list.find((m) => m.key === k).cyc;
+  assert.deepEqual(v.ratios.slice().sort(), [cy('A|O2') / cy('B|O2'), cy('A|O2_lto') / cy('B|O2_lto')].sort());
+  // -O2: B (4 akumulatory) wyraźnie szybszy; -O2 -flto: różnica 0,2 %, to nie jest para na korzyść B
+  assert.ok(cy('A|O2') / cy('B|O2') > 1.1, `-O2: ${cy('A|O2') / cy('B|O2')}`);
+  assert.ok(Math.abs(cy('A|O2_lto') / cy('B|O2_lto') - 1) < 0.005, `-flto: ${cy('A|O2_lto') / cy('B|O2_lto')}`);
+  assert.equal(v.wins, 1);
+  assert.ok(Math.abs(v.geo - Math.sqrt(v.ratios[0] * v.ratios[1])) < 1e-12, 'geometric mean');
   assert.ok(v.geo > 1, `B faster: ${v.geo}`);
   assert.ok(pr.lto && pr.lto.n === 2);
   assert.ok(pr.os && pr.os.n === 1 && pr.os.geo > 1, '-O2 faster than -Os');
@@ -236,8 +275,9 @@ test('outside the model: 32-bit memory and FPU instructions at 4n+2, per functio
   const m = mk('cm_biquad', 'A|O2');
   const f = I.fetch42(m);
   assert.ok(f && f.n42 > 0, 'the biquad loop has VLDR/VSTR/VMUL at 4n+2');
-  assert.equal(f.hi, Math.round(f.rate * f.n42));
-  assert.ok(f.rate > 0 && f.rate <= 0.5);
+  // user guide: górna granica „do 0,3 cyklu na wykonanie”
+  assert.equal(f.rate, 0.3);
+  assert.equal(f.hi, Math.round(0.3 * f.n42));
   assert.equal(
     f.fns.reduce((a, x) => a + x.n42, 0),
     f.n42,
@@ -367,4 +407,195 @@ test('findings: a range of cycles takes the plural of its last number (100…122
   } finally {
     Object.assign(CL, saved);
   }
+});
+
+// ---------------------------------------------------------------- wnioski: kolejność, progi, kierunek, escapowanie
+// Oczekiwania z docs/user-guide.md (Przegląd → Wnioski: „od najważniejszych: nieudane buildy, niezaliczone testy…;
+// potem najszybszy build, porównania wariantów kodu…, wpływ opcji… i kompromis rozmiar–czas”; Ranking: front Pareto
+// to buildy, od których żaden inny nie jest jednocześnie szybszy i mniejszy; przy różnych rdzeniach liczy się czas)
+// i z ręcznie dobranych czasów (krotności policzone w komentarzach).
+let fStamp = 1000;
+/** Wnioski dla buildów ms (obiekty jak z mk) i buildów nieudanych bad ({key, ok, error}). */
+function findingsOf(ms, bad = []) {
+  const saved = { S: CL.S, VH: CL.ViewsHelpers, App: CL.App, Outputs: CL.Outputs };
+  try {
+    const order = [...bad.map((b) => b.key), ...ms.map((m) => m.key)];
+    const builds = new Map([...bad.map((b) => [b.key, b]), ...ms.map((m) => [m.key, m.b])]);
+    CL.S = { results: { stamp: ++fStamp, order, builds }, benchIdx: 0 };
+    CL.ViewsHelpers = { keysOk: () => ms.map((m) => m.key), M: (k) => ms.find((m) => m.key === k) };
+    CL.App = { irqOverload: () => null };
+    CL.Outputs = null;
+    return I.findings();
+  } finally {
+    Object.assign(CL, saved);
+  }
+}
+const plain = (h) =>
+  h
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+const cfgOf = (opt, lto, fpu = 'hard') => ({ opt, lto, fpu, flags: '', core: 'm4' });
+
+test('findings: failed builds come first with the Polish plural, then the fastest build, then compiler options', () => {
+  const bad = (n) => Array.from({ length: n }, (_, i) => ({ key: 'X|c' + i, ok: false, error: 'kompilacja' }));
+  const a = mk('dot', 'A|O2', 'm4', { c: cfgOf('O2', false) });
+  const s = mk('dot', 'A|Os', 'm4', { c: cfgOf('Os', false) });
+  const title = (n) => findingsOf([a, s], bad(n)).find((f) => f.id === 'fail').title;
+  assert.equal(title(1), '1 build się nie skompilował');
+  assert.equal(title(2), '2 buildy się nie skompilowały');
+  assert.equal(title(5), '5 buildów się nie skompilowało');
+  assert.equal(title(22), '22 buildy się nie skompilowały');
+  const ids = findingsOf([a, s], bad(2)).map((f) => f.id);
+  assert.ok(ids.indexOf('fail') < ids.indexOf('best') && ids.indexOf('best') < ids.indexOf('cfg'), ids.join(' '));
+  // niezaliczone testy (błąd) przed najszybszym buildem (dobra wiadomość)
+  const t = mk('dot', 'A|O2', 'm4', { key: 'B|O2', v: { id: 'B' }, tPass: 1, tTot: 3 });
+  const ids2 = findingsOf([a, t]).map((f) => f.id);
+  assert.ok(ids2.indexOf('tests') < ids2.indexOf('best'), ids2.join(' '));
+});
+
+test('findings: the fastest build is named only when the times clearly differ; labels in the text are escaped', () => {
+  const a = mk('dot', 'A|O2', 'm4', { label: 'A <i>x</i>' });
+  // 1 % różnicy: remis
+  const near = mk('dot', 'A|O2', 'm4', { key: 'A|O2b', label: 'A2', cyc: Math.round(a.cyc * 1.01) });
+  assert.equal(findingsOf([a, near]).find((f) => f.id === 'best').title, 'Wszystkie buildy mają prawie ten sam czas');
+  // 1,3× dłużej: najszybszy ma nazwę; tytuł jest tekstem (escapuje go widok), treść to HTML
+  const slow = mk('dot', 'A|O2', 'm4', {
+    key: 'A|O2c',
+    label: 'B <b>&</b>',
+    cyc: Math.round(a.cyc * 1.3),
+    tPass: 1,
+    tTot: 2,
+  });
+  const f = findingsOf([a, slow]);
+  const best = f.find((x) => x.id === 'best');
+  assert.equal(best.title, 'Najszybszy: A <i>x</i>');
+  assert.match(best.text, /B &lt;b&gt;&amp;&lt;\/b&gt;/);
+  assert.match(plain(best.text), /1,30× więcej czasu/);
+  assert.doesNotMatch(best.text, /<b>&<\/b>|<i>x<\/i>/);
+  const tests = f.find((x) => x.id === 'tests');
+  assert.match(tests.text, /^Np\. B &lt;b&gt;&amp;&lt;\/b&gt;: przechodzi 1 z 2 testów/);
+  // build odniesienia (bez wybranego bazowego: pierwszy na liście) nie jest najszybszy: zdanie porównuje z nim
+  // i podaje najwolniejszy; obie nazwy jako tekst
+  const other = findingsOf([slow, a]).find((x) => x.id === 'best');
+  assert.match(plain(other.text), /1,30× szybciej niż bazowy B <b>&<\/b>\. Najwolniejszy: B <b>&<\/b>, 1,30× dłużej\./);
+  assert.doesNotMatch(other.text, /<b>&<\/b>/);
+});
+
+test('findings: compiler options and the size trade-off name the direction of the measured times', () => {
+  // czasy ustawione ręcznie: -O2 1000 cykli, pozostałe jako krotność
+  const o2 = mk('dot', 'A|O2', 'm4', { c: cfgOf('O2', false), cyc: 1000, flash: 1000 });
+  const with_ = (lto, os, osFlash) => [
+    o2,
+    mk('dot', 'A|O2', 'm4', { key: 'A|lto', c: cfgOf('O2', true), cyc: 1000 * lto, flash: 1000 }),
+    mk('dot', 'A|O2', 'm4', { key: 'A|Os', c: cfgOf('Os', false), cyc: 1000 * os, flash: osFlash }),
+  ];
+  // -flto: 0,8 czasu = 1,25× szybciej; -Os: 1,5× dłużej, o 30 % mniejszy
+  let f = findingsOf(with_(0.8, 1.5, 700));
+  let cfg = plain(f.find((x) => x.id === 'cfg').text);
+  assert.match(cfg, /-flto przyspiesza średnio 1,25× \(1 para\)/);
+  assert.match(cfg, /-O2 zamiast -Os: 1,50× szybciej/);
+  const size = f.find((x) => x.id === 'size');
+  // najszybszy jest build z -flto (800 cykli): -Os trwa 1500 / 800 = 1,875 ≈ 1,88× dłużej
+  assert.equal(size.title, 'Najmniejszy build jest 1,88× wolniejszy od najszybszego');
+  assert.match(plain(size.text), /700 B flash zamiast 1000 B \(−30 %\)/);
+  // odwrotnie: -flto 1,25× dłużej, -Os dwa razy szybszy; flash mniejszy o 0,5 % to szum, bez wniosku o rozmiarze
+  f = findingsOf(with_(1.25, 0.5, 995));
+  cfg = plain(f.find((x) => x.id === 'cfg').text);
+  assert.match(cfg, /-flto spowalnia średnio 1,25×/);
+  assert.match(cfg, /-O2 zamiast -Os: 2,00× wolniej/);
+  assert.ok(!f.some((x) => x.id === 'size'));
+  // FPU kontra soft-float: krotność z cykli obu buildów
+  const hard = mk('dot', 'A|O2', 'm4', { c: cfgOf('O2', false) });
+  const soft = mk('dot', 'A|O2_soft', 'm4', { c: cfgOf('O2', false, 'soft') });
+  const r = soft.cyc / hard.cyc;
+  assert.ok(r > 1.5, `soft-float ${r}× dłużej`);
+  cfg = plain(findingsOf([hard, soft]).find((x) => x.id === 'cfg').text);
+  assert.match(cfg, new RegExp(`FPU zamiast soft-float: ${I.fmtX(r).replace(/[.]/g, '\\.')}× szybciej`));
+});
+
+test('findings: soft-float advice depends on the core, a dominant stall is named with its share', () => {
+  const sfFind = (m) => findingsOf([m]).find((x) => x.id === 'softfp');
+  const m0 = mk('dot', 'A|m0_O2', 'm0', { c: { opt: 'O2', lto: false, fpu: 'soft', flags: '', core: 'm0' } });
+  const f0 = sfFind(m0);
+  assert.equal(f0.level, 1, 'most of the time in library float: a warning');
+  assert.match(plain(f0.text), /Rdzeń nie ma FPU: rozważ arytmetykę stałoprzecinkową/);
+  // konfiguracja soft-float na rdzeniu z FPU: results_ui.test.js („soft-float finding…”)
+  // przestój: 40 % cykli → wniosek z nazwą przyczyny; 5 % → brak wniosku
+  const st = (share) => {
+    const m = mk('dot', 'A|O2');
+    m.bench = Object.assign({}, m.bench, { reasons: { load: Math.round(share * m.bench.cycles) } });
+    return findingsOf([m]).find((x) => x.id === 'stall');
+  };
+  const s40 = st(0.4);
+  assert.equal(s40.title, '40 % cykli to przestoje: dane z pamięci');
+  assert.equal(s40.level, 1);
+  assert.equal(st(0.05), undefined);
+});
+
+test('ranking: time across clocks, Pareto front without dominated builds, empty measurements left out', () => {
+  const b = (key, cyc, flash, mhz = 100, core = 'm4') => ({ key, cyc, flash, mhz, core: { id: core } });
+  const a = b('a', 100, 1000), // 1 µs
+    s = b('s', 200, 500), // 2 µs, najmniejszy
+    c = b('c', 300, 600), // wolniejszy i większy od s
+    e = b('e', 200, 700), // tyle samo czasu co s, większy
+    z = b('z', 0, 10); // pusty pomiar
+  const rk = I.ranking([a, s, c, e, z]);
+  assert.equal(rk.fastest, a);
+  assert.equal(rk.smallest, s);
+  assert.deepEqual(rk.pareto.map((m) => m.key).sort(), ['a', 's']);
+  assert.ok(!rk.byTime.includes(z), '0 cycles: not in the ranking');
+  // równy czas: najszybszy ma mniejszy flash
+  assert.equal(I.ranking([a, b('a2', 100, 900)]).fastest.key, 'a2');
+  // różne zegary: 300 cykli przy 600 MHz (0,5 µs) jest szybsze niż 100 cykli przy 100 MHz (1 µs)
+  const fast = b('m7', 300, 2000, 600, 'm7');
+  const rk2 = I.ranking([a, fast]);
+  assert.equal(rk2.fastest, fast);
+  assert.equal(rk2.mixedCores, true);
+});
+
+// Przegląd przy przerwaniu bez procedury obsługi; porady zgodne z modelem czasu
+test('builds stopped in Default_Handler: the headline names the interrupt configuration, not an emulator failure', () => {
+  const saved = { S: CL.S, VH: CL.ViewsHelpers, App: CL.App };
+  const msg =
+    'Przerwanie bez procedury obsługi (Default_Handler): SysTick_Handler. Dodaj tę procedurę w kodzie albo usuń źródło w zakładce Przerwania.';
+  const b = (key, error) => ({ key, variant: key[0], config: key.slice(2), ok: true, error, run: null });
+  try {
+    const set = (builds) => {
+      CL.S = {
+        results: {
+          stamp: Math.random(),
+          order: builds.map((x) => x.key),
+          builds: new Map(builds.map((x) => [x.key, x])),
+        },
+        benchIdx: 0,
+      };
+      CL.ViewsHelpers = { keysOk: () => [], M: (k) => ({ key: k, label: k, ok: false }) };
+      CL.App = {};
+    };
+    set([b('A|m4', msg), b('B|m4', msg)]);
+    assert.match(I.whyEmpty().title, /^Przerwanie bez procedury obsługi/);
+    const f = I.findings().find((x) => x.id === 'fail');
+    assert.equal(f.title, 'Przerwanie bez procedury obsługi (2 buildy)');
+    assert.equal(f.tab, 'przerwania');
+    assert.match(f.text, /SysTick_Handler/);
+    // inny błąd w emulatorze: dawny opis
+    set([b('A|m4', msg), b('B|m4', 'HardFault (kod 1)')]);
+    assert.equal(I.whyEmpty().title, 'Wszystkie buildy przerwały pracę w emulatorze');
+    assert.match(I.findings().find((x) => x.id === 'fail').title, /przerwały pracę w emulatorze/);
+  } finally {
+    Object.assign(CL, { S: saved.S, ViewsHelpers: saved.VH, App: saved.App });
+  }
+});
+
+test('advice follows the timing model: load stalls on M4 are PPB reads, VFMA chains on M4F, newlib names', () => {
+  const C = CL.Timing.CORES;
+  assert.match(I.adviceFor('load', C.m4), /PPB/);
+  assert.doesNotMatch(I.adviceFor('load', C.m7), /PPB/, 'M7 ma opóźnienie wyniku LDR');
+  assert.match(I.adviceFor('fpu', C.m4), /nie przyspieszy/);
+  assert.doesNotMatch(I.adviceFor('fpu', C.m7), /nie przyspieszy/);
+  for (const n of ['_mprec_log10', '_init_signal', '__sigtramp', 'sysconf', '__register_exitproc'])
+    assert.equal((CL.ElfAn.classifyName([n]) || {}).sub, 'libc', n);
+  assert.equal(CL.ElfAn.classifyName(['sysconfig']), null);
 });

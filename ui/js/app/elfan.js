@@ -153,8 +153,13 @@
     { re: LIBC_RE, cat: 'lib', sub: 'libc', why: 'nazwa funkcji biblioteki C' },
   ];
 
+  /** Path with forward slashes and without "./" segments: the demo ELFs hide the build folder behind "./././." of
+   *  the same length, which the lists would show as "./app.c" ("./././/x" is the relative path "x"). */
   function normPath(p) {
-    return String(p || '').replace(/\\/g, '/');
+    return String(p || '')
+      .replace(/\\/g, '/')
+      .replace(/^(?:\.\/)+\/*/, '')
+      .replace(/\/(?:\.\/)+/g, '/');
   }
   function baseFile(p) {
     return normPath(p).split('/').pop();
@@ -4529,7 +4534,7 @@
         rule: 'build-O0',
         kind: 'cykle i rozmiar',
         impact: 'duży',
-        title: `${files.length} ${files.length === 1 ? 'plik skompilowany' : files.length < 5 ? 'pliki skompilowane' : 'plików skompilowanych'} bez optymalizacji (-O0)`,
+        title: `${files.length} ${plural(files.length, 'plik skompilowany', 'pliki skompilowane', 'plików skompilowanych')} bez optymalizacji (-O0)`,
         why: `Kompilator zapisał w informacjach debug opcję <code>-O0</code> dla ${esc(files.slice(0, 6).join(', '))}${files.length > 6 ? ' i innych' : ''} (${KB(sz)} kodu). Kod z <code>-O0</code> jest zwykle 2–5× wolniejszy i 1,5–2,5× większy niż z <code>-Os</code>. To typowe dla konfiguracji Debug w CubeIDE: do pomiarów używaj Release (<code>-O2</code>/<code>-Os</code>), a do debugowania <code>-Og</code>.`,
         fn: o0[0].name,
         addr: o0[0].addr,

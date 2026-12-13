@@ -1,3 +1,6 @@
+"""tools/build_demo.py: demo data without local paths, the same bytes on every regeneration."""
+
+import base64
 import importlib.util
 import unittest
 from pathlib import Path
@@ -30,6 +33,20 @@ class Anonymize(unittest.TestCase):
             p = build_demo.neutral_prefix(n)
             self.assertEqual(len(p), n)
             self.assertTrue(set(p) <= set(b"./"))
+
+
+class Reproducible(unittest.TestCase):
+    """Two regenerations of ui/js/demo_data.js give the same bytes."""
+
+    def test_gzip_has_no_time_stamp(self):
+        packed = base64.b64decode(build_demo.pack(b"\x7fELF" * 100))
+        self.assertEqual(packed[:2], b"\x1f\x8b")  # gzip member (RFC 1952, 2.3.1)
+        self.assertEqual(packed[4:8], b"\0\0\0\0")  # MTIME = 0: no time stamp
+        self.assertEqual(build_demo.pack(b"abc"), build_demo.pack(b"abc"))
+
+    def test_job_folder_is_named_after_the_example(self):
+        self.assertEqual(build_demo.demo_job("fir q15").id, "demo_fir_q15")
+        self.assertEqual(build_demo.demo_job("fir q15").id, build_demo.demo_job("fir q15").id)
 
 
 if __name__ == "__main__":

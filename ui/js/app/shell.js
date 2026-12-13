@@ -259,7 +259,7 @@
     const all = items();
     pal = { all, list: [], i: 0, ret: document.activeElement };
     box.hidden = false;
-    box.innerHTML = `<div class="cmdk-back" data-cmdk-close></div><div class="cmdk-box"><div class="cmdk-in">${icon('search')}<input id="cmdkQ" type="search" autocomplete="off" spellcheck="false" placeholder="Zakładka, przykład, build, instrukcja (np. smlad), funkcja CMSIS (np. arm_fir_f32), polecenie…" aria-label="Szukaj" aria-controls="cmdkList" aria-activedescendant=""><kbd>Esc</kbd></div><ul id="cmdkList" role="listbox" aria-label="Wyniki"></ul><div class="cmdk-foot"><span><kbd>↑</kbd><kbd>↓</kbd> wybór</span><span><kbd>Enter</kbd> otwórz</span><span>${all.length} pozycji: zakładki, polecenia, przykłady, buildy, ${CL.ISA ? CL.ISA.list.length : 0} grup instrukcji, ${CL.CMSIS_CATALOG ? CL.CMSIS_CATALOG.funcs.length : 0} funkcji CMSIS-DSP</span></div></div>`;
+    box.innerHTML = `<div class="cmdk-back" data-cmdk-close></div><div class="cmdk-box"><div class="cmdk-in">${icon('search')}<input id="cmdkQ" type="search" autocomplete="off" spellcheck="false" placeholder="Zakładka, przykład, build, instrukcja (np. smlad), funkcja CMSIS (np. arm_fir_f32), polecenie…" aria-label="Szukaj" aria-controls="cmdkList" aria-activedescendant=""><kbd>Esc</kbd></div><ul id="cmdkList" role="listbox" aria-label="Wyniki" tabindex="-1"></ul><div class="cmdk-foot"><span><kbd>↑</kbd><kbd>↓</kbd> wybór</span><span><kbd>Enter</kbd> otwórz</span><span>${all.length} pozycji: zakładki, polecenia, przykłady, buildy, ${CL.ISA ? CL.ISA.list.length : 0} grup instrukcji, ${CL.CMSIS_CATALOG ? CL.CMSIS_CATALOG.funcs.length : 0} funkcji CMSIS-DSP</span></div></div>`;
     const q = U.$('#cmdkQ');
     const upd = () => {
       pal.list = CL.Shell.search(all, q.value, 40);
@@ -278,8 +278,16 @@
         pick(pal.i);
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        // tylko paleta: Esc nie idzie dalej do obsługi okien w main.js
+        e.stopPropagation();
         closePalette();
       }
+    });
+    // paleta jest oknem modalnym: Tab i Shift+Tab zostają w polu wyszukiwania (wyniki wybiera się strzałkami)
+    box.addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab') return;
+      e.preventDefault();
+      q.focus();
     });
     box.addEventListener('click', (e) => {
       if (e.target.closest('[data-cmdk-close]')) closePalette();
@@ -389,21 +397,24 @@
     document.addEventListener('keydown', (e) => {
       const tag = (e.target && e.target.tagName) || '';
       const typing = /INPUT|TEXTAREA|SELECT/.test(tag) || (e.target && e.target.isContentEditable);
+      // otwarte okno czeka na odpowiedź: skróty nie podmieniają go innym oknem ani nie zmieniają zakładki pod nim
+      const md = U.$('#modal');
+      const dlg = !!(md && md.classList.contains('show'));
       if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
         e.preventDefault();
         if (pal) closePalette();
-        else palette();
+        else if (!dlg) palette();
       } else if ((e.ctrlKey || e.metaKey) && (e.key === 'b' || e.key === 'B') && !typing) {
         e.preventDefault();
         setMini(!document.body.classList.contains('nav-mini'));
-      } else if (e.altKey && !e.ctrlKey && /^[1-9]$/.test(e.key)) {
+      } else if (e.altKey && !e.ctrlKey && /^[1-9]$/.test(e.key) && !dlg && !pal) {
         const bs = U.$$('.tabs button[data-tab]');
         const b = bs[+e.key - 1];
         if (b) {
           e.preventDefault();
           A.setTab(b.dataset.tab);
         }
-      } else if (e.key === '?' && !typing && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key === '?' && !typing && !e.ctrlKey && !e.metaKey && !dlg && !pal) {
         e.preventDefault();
         shortcuts();
       }

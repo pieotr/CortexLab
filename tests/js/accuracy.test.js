@@ -1,6 +1,7 @@
 'use strict';
 // Tryb dokładności (CL.Acc): plan argumentów z „Co mierzymy”, harness ARM pętli iteracji, program wzorca na komputer,
-// deterministyczne dane iteracji, pętla emulatora (Machine.loop, BKPT 0x70/0x71) i widok zakładki Dokładność.
+// deterministyczne dane iteracji, pętla emulatora (Machine.loop, BKPT 0x70/0x71) i histogram (CL.Charts.hist).
+// Widok zakładki: accuracy_ui.test.js.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -242,12 +243,14 @@ test(
       const ins = A.refBlock({ base: P, impl: P, refIn: 'quant', seed: 5, from: 0, count: N });
       const f1 = new Int32Array(N);
       const err = []; // błąd dokładny w LSB (różnica liczb całkowitych: bez zaokrągleń w double)
+      const ref = []; // dokładny wynik wzorca w LSB
       for (let i = 0; i < N; i++) {
         let s = 0;
         for (let k = 0; k < 256; k++)
           s += Math.round(ins[i * 513 + k] * 32768) * Math.round(ins[i * 513 + 256 + k] * 32768);
         f1[i] = (s | 0) + (i === 7 ? 1 : 0); // zawinięcie jak int32 na rdzeniu
         err.push(f1[i] - s);
+        ref.push(s);
       }
       fs.writeFileSync(path.join(dir, 'in_0.bin'), new Uint8Array(ins.buffer));
       fs.writeFileSync(path.join(dir, 'f1_0.bin'), new Uint8Array(f1.buffer));
@@ -257,7 +260,7 @@ test(
       );
       const out = execFileSync(exe, ['run', path.join(dir, 'd.txt')], { encoding: 'utf8' });
       const res = JSON.parse(out.split('@@CLACC@@')[1]);
-      const [n, bad, mean, , mn, imn, mx, imx, sabs, se2] = res.impls[0].el[0];
+      const [n, bad, mean, m2, mn, imn, mx, imx, sabs, se2, sr2] = res.impls[0].el[0];
       assert.deepEqual([n, bad], [N, 0]);
       // błąd w wartościach (LSB × 2^−30): przepełnienie daje wielokrotności 4, iteracja 7 ma dodatkowe +1 LSB
       const lsb = 2 ** -30;
@@ -270,13 +273,20 @@ test(
       near(mean, (err.reduce((x, y) => x + y, 0) / N) * lsb, 'mean');
       near(sabs, err.reduce((x, y) => x + Math.abs(y), 0) * lsb, 'sum |e|');
       near(se2, err.reduce((x, y) => x + y * y, 0) * lsb * lsb, 'sum e²');
+      const avg = err.reduce((x, y) => x + y, 0) / N;
+      near(m2, err.reduce((x, y) => x + (y - avg) ** 2, 0) * lsb * lsb, 'sum (e − mean)²');
+      near(sr2, ref.reduce((x, y) => x + y * y, 0) * lsb * lsb, 'sum f0² (SNR)');
       assert.ok(err.includes(1), 'iteration 7 without overflow has exactly +1 LSB');
-      const h = res.impls[0].hist[0];
-      assert.equal(h.length, 6);
-      assert.equal(
-        h.reduce((x, y) => x + y, 0),
-        N,
-      );
+      // histogram −1e-8 … 1e-8, 4 przedziały, potem „poniżej” i „powyżej” (opis w cl_acc_host.h)
+      const want = [0, 0, 0, 0, 0, 0];
+      for (const e of err) {
+        const v = e * lsb;
+        if (v < -1e-8) want[4]++;
+        else if (v > 1e-8) want[5]++;
+        else want[Math.min(3, Math.floor(((v + 1e-8) / 2e-8) * 4))]++;
+      }
+      assert.ok(want[4] > 0 && want[5] > 0 && want[2] > 0, `the data cover both tails: ${want}`);
+      assert.deepEqual(res.impls[0].hist[0], want);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -419,6 +429,8 @@ test(
 );
 
 test('settings: migrate keeps valid values and repairs the rest', () => {
+  // user guide: „liczbę iteracji (do 10 mln)”
+  assert.equal(A.MAX_ITERS, 10000000);
   const a = A.migrate({ iters: 1e9, refIn: 'x', units: 'val', call: -3, impls: 'A|O2', ref: { code: 'x' } });
   assert.equal(a.iters, A.MAX_ITERS);
   assert.equal(a.refIn, 'quant');
@@ -426,8 +438,14 @@ test('settings: migrate keeps valid values and repairs the rest', () => {
   assert.equal(a.call, 0);
   assert.equal(a.impls, null);
   assert.deepEqual(a.ref, { func: '', code: 'x' });
+  // plik projektu z ręczną zmianą: klucze implementacji to tylko napisy
+  assert.deepEqual(A.migrate({ impls: ['A|O2', 5, null, { k: 1 }] }).impls, ['A|O2']);
   assert.equal(A.migrate(null).iters, A.DEF_ITERS);
   assert.equal(A.clampIters('abc'), A.DEF_ITERS);
+  // jedna iteracja to jedno wywołanie (user guide): mniej niż jedna nie ma sensu, ułamek zaokrąglony
+  assert.equal(A.clampIters(0), 1);
+  assert.equal(A.clampIters(-5), 1);
+  assert.equal(A.clampIters(2.6), 3);
   assert.equal(A.fmtName('i16', 15), 'Q15');
   assert.equal(A.fmtName('i32', 30), 'Q1.30');
   assert.equal(A.fmtName('i32', 0), 'liczba całkowita');

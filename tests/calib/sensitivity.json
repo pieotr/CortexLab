@@ -603,8 +603,7 @@
    "agu": 3
   },
   "aguPenalty=2": {
-   "agu": 5,
-   "ldrh_wb2": 3
+   "agu": 5
   },
   "ldAguPenalty=1": {
    "ldr_ldr_dep": 4
@@ -640,6 +639,7 @@
    "ldr_ldr_dep": 2,
    "ldr_alu_ldr": 3,
    "dual_ldr_ldr": 0,
+   "ldrh_wb2": 1,
    "vldr_x4": 0,
    "ldr_vldr": 0
   },
@@ -891,8 +891,7 @@
    "agu": 3
   },
   "aguPenalty=2": {
-   "agu": 5,
-   "ldrh_wb2": 3
+   "agu": 5
   },
   "ldAguPenalty=1": {
    "ldr_ldr_dep": 4
@@ -928,6 +927,7 @@
    "ldr_ldr_dep": 2,
    "ldr_alu_ldr": 3,
    "dual_ldr_ldr": 0,
+   "ldrh_wb2": 1,
    "vldr_x4": 0,
    "ldr_vldr": 0
   },

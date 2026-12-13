@@ -553,7 +553,7 @@
             r.s + Math.max(1, r.ex),
             'flush',
             '',
-            `<b>Skok wykonany</b><br>${r.bp} ${r.bp === 1 ? 'cykl' : r.bp < 5 ? 'cykle' : 'cykli'} na ponowne napełnienie potoku`,
+            `<b>Skok wykonany</b><br>${U.pl(r.bp, 'cykl', 'cykle', 'cykli')} na ponowne napełnienie potoku`,
             r.bp,
           );
         const lf = lineAt(r.a);

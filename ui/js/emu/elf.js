@@ -7,14 +7,25 @@
     SHF_EXEC = 4,
     SHF_COMPRESSED = 0x800;
   const SHT_SYMTAB = 2,
-    SHT_NOBITS = 8;
+    SHT_NOBITS = 8,
+    SHT_SYMTAB_SHNDX = 18;
+  const SHN_XINDEX = 0xffff;
 
-  function cstrAt(u8, off) {
+  const UTF8 = new TextDecoder();
+  /** End of the NUL-terminated string at off (index of the NUL, or the end of u8). */
+  function cstrEnd(u8, off) {
     let e = off;
     while (e < u8.length && u8[e]) e++;
-    return new TextDecoder().decode(u8.subarray(off, e));
+    return e;
   }
+  function cstrAt(u8, off) {
+    return UTF8.decode(u8.subarray(off, cstrEnd(u8, off)));
+  }
+  /** Bytes taken by the NUL-terminated string at off, with its NUL. Counted on the raw bytes: a name that is not
+   *  UTF-8 (a path in a Windows code page, e.g. "ł" = 0xB3 in CP1250) decodes to U+FFFD, which is 3 bytes long. */
+  const cstrLen = (u8, off) => cstrEnd(u8, off) - off + 1;
   const broken = (what) => new Error('Uszkodzony plik ELF: ' + what);
+  const MAX_REGION = 0x20000000; // one 512 MB region of the Cortex-M memory map
 
   function parseELF(buf) {
     const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -35,11 +46,18 @@
       eflags = dv.getUint32(36, true);
     const phentsize = dv.getUint16(42, true),
       phnum = dv.getUint16(44, true),
-      shentsize = dv.getUint16(46, true),
-      shnum = dv.getUint16(48, true),
+      shentsize = dv.getUint16(46, true);
+    let shnum = dv.getUint16(48, true),
       shstrndx = dv.getUint16(50, true);
     if (phnum && (phentsize < 32 || phoff + phnum * phentsize > u8.length))
       throw broken('nagłówki programu wychodzą poza plik (plik ucięty?)');
+    // extended section numbering (gABI, "Sections"): 0xff00 sections or more keep e_shnum = 0 and the real count in
+    // sh_size of section 0, and e_shstrndx = SHN_XINDEX with the real index in its sh_link
+    if (shoff && (!shnum || shstrndx === SHN_XINDEX)) {
+      if (shentsize < 40 || shoff + 40 > u8.length) throw broken('tablica sekcji wychodzi poza plik (plik ucięty?)');
+      if (!shnum) shnum = dv.getUint32(shoff + 20, true);
+      if (shstrndx === SHN_XINDEX) shstrndx = dv.getUint32(shoff + 24, true);
+    }
     if (shnum && (shentsize < 40 || shoff + shnum * shentsize > u8.length))
       throw broken('tablica sekcji wychodzi poza plik (plik ucięty?)');
     const warnings = [];
@@ -78,11 +96,14 @@
       throw broken('segment programu wychodzi poza plik (plik ucięty?)');
     // a loadable segment or an allocated section bigger than a whole 512 MB region of the Cortex-M memory map (or
     // past 4 GB) cannot be real: without this check the emulator would try to allocate gigabytes for it
-    const MAX_REGION = 0x20000000;
     if (
-      segments.some((p) => p.type === 1 && (p.memsz > MAX_REGION || p.vaddr + p.memsz > 2 ** 32 || p.filesz > p.memsz))
+      segments.some(
+        (p) =>
+          p.type === 1 &&
+          (p.memsz > MAX_REGION || p.vaddr + p.memsz > 2 ** 32 || p.paddr + p.filesz > 2 ** 32 || p.filesz > p.memsz),
+      )
     )
-      throw broken('segment programu ma niemożliwy rozmiar lub adres (p_memsz, p_vaddr)');
+      throw broken('segment programu ma niemożliwy rozmiar lub adres (p_memsz, p_vaddr, p_paddr)');
     if (shstrndx && shstrndx < sections.length && sections[shstrndx].offset < u8.length) {
       const ss = sections[shstrndx];
       for (const s of sections) s.name = s.nameOff < ss.size ? cstrAt(u8, ss.offset + s.nameOff) : '';
@@ -117,6 +138,8 @@
       if (!symtab.link || !strtab || strtab.type !== 3)
         throw broken('tablica symboli nie wskazuje tablicy nazw (sh_link=' + symtab.link + ')');
       const n = Math.floor(symtab.size / 16);
+      // st_shndx = SHN_XINDEX: the section index is in the SHT_SYMTAB_SHNDX section of this table (gABI, "Symbol Table")
+      const shx = sections.find((s) => s.type === SHT_SYMTAB_SHNDX && s.link === symtab.idx);
       // STT_FILE names the source of the local symbols that follow it (globals come after all locals)
       let curFile = '';
       for (let i = 1; i < n; i++) {
@@ -124,8 +147,9 @@
         const name = cstrAt(u8, strtab.offset + dv.getUint32(o, true));
         const value = dv.getUint32(o + 4, true),
           size = dv.getUint32(o + 8, true),
-          info = u8[o + 12],
-          shndx = dv.getUint16(o + 14, true);
+          info = u8[o + 12];
+        let shndx = dv.getUint16(o + 14, true);
+        if (shndx === SHN_XINDEX && shx && 4 * i + 4 <= shx.size) shndx = dv.getUint32(shx.offset + 4 * i, true);
         const type = info & 15,
           bind = info >>> 4;
         if (type === 4) {
@@ -154,7 +178,7 @@
       }
     }
     mapping.sort((a, b) => a.addr - b.addr);
-    const funcs = funcSymbols(symbols, mapping, sections);
+    const funcs = funcSymbols(symbols, mapping, sections, warnings);
     // dedupe aliases (same address)
     const fdedup = [];
     for (const f of funcs) {
@@ -208,9 +232,31 @@
    * its section, or the section end, without the data ($d) at its end. One inside a sized function is left out.
    * The symbol itself keeps st_size 0: the function is a copy with sizeGuess set.
    */
-  function funcSymbols(symbols, mapping, sections) {
-    const isFn = (s) => s.type === 2 && s.shndx > 0 && s.shndx < 0xff00;
-    const sized = symbols.filter((s) => isFn(s) && s.size > 0).sort((a, b) => a.addr - b.addr);
+  function funcSymbols(symbols, mapping, sections, warnings) {
+    // a section index past the table is a reserved one (SHN_ABS, SHN_COMMON) or a damaged entry
+    const isFn = (s) => s.type === 2 && s.shndx > 0 && s.shndx < sections.length;
+    // st_size reaching past the end of the function's section (a damaged symbol table, e.g. 0xffffffff) is cut to
+    // the section, and a function larger than its whole section is left out: the emulator keeps a table entry for
+    // every halfword of every function, so one such symbol took gigabytes and minutes
+    let cut = 0;
+    const sized = [];
+    for (const s of symbols) {
+      if (!isFn(s) || !(s.size > 0)) continue;
+      const sec = sections[s.shndx];
+      const end = sec.addr + sec.size;
+      if (s.addr >= sec.addr && s.addr < end && s.addr + s.size > end) {
+        sized.push(Object.assign({}, s, { size: end - s.addr }));
+        cut++;
+      } else if (s.size > sec.size || (sec.flags & SHF_ALLOC && (s.addr < sec.addr || s.addr >= end))) cut++;
+      else sized.push(s);
+    }
+    sized.sort((a, b) => a.addr - b.addr);
+    if (cut && warnings)
+      warnings.push(
+        'tablica symboli jest uszkodzona: funkcje większe niż ich sekcja albo spoza niej (' +
+          cut +
+          ') są przycięte do sekcji albo pominięte',
+      );
     const bare = symbols.filter((s) => isFn(s) && !s.size);
     if (!bare.length) return sized;
     // last index i with key(arr[i]) <= v, or -1
@@ -332,7 +378,9 @@
   let FIXED = null;
   /** Unpacks a zlib stream into exactly `size` bytes; throws on a malformed stream. */
   function inflate(src, size) {
-    if (size > 1 << 30) throw new Error('za duża sekcja');
+    // deflate packs at most 258 bytes into 2 bits (1032:1, RFC 1951 3.2.5): a larger declared size is damaged, and
+    // the output buffer is not allocated for it
+    if (size > 1 << 30 || size > src.length * 1032 + 1024) throw new Error('za duża sekcja');
     if ((src[0] & 15) !== 8 || ((src[0] << 8) | src[1]) % 31 || src[1] & 0x20) throw new Error('to nie jest zlib');
     const out = new Uint8Array(size),
       n = src.length;
@@ -479,7 +527,7 @@
             // one (4, 5: NTBS; 32 Tag_compatibility: ULEB128 flag + NTBS vendor), above 32 odd = NTBS, even = ULEB128
             const ntbs = () => {
               const str = cstrAt(b, p);
-              p += new TextEncoder().encode(str).length + 1;
+              p += cstrLen(b, p);
               return str;
             };
             const ul = () => {
@@ -562,7 +610,7 @@
     };
     const str = () => {
       const s = cstrAt(dl, p);
-      p += new TextEncoder().encode(s).length + 1;
+      p += cstrLen(dl, p);
       return s;
     };
     // Code removed by the linker (--gc-sections) keeps its line sequences: GNU ld moves them to address 0, lld to 0
@@ -587,213 +635,264 @@
       }
       return i;
     };
-    while (p < dl.length) {
+    // a unit this reader cannot follow (damaged header, unknown form, DWARF64) is skipped: the other units keep
+    // their lines, and a warning says that some are missing
+    let bad = 0,
+      why = '';
+    while (p + 4 <= dl.length) {
       const unitOff = p;
       const ulen = dv.getUint32(p, true);
       p += 4;
-      if (ulen === 0xffffffff) throw new Error('DWARF64 nieobsługiwany');
-      const unitEnd = Math.min(dl.length, p + ulen); // a damaged length must not run the loop below past the section
-      const ver = dv.getUint16(p, true);
-      p += 2;
-      if (ver >= 5) {
-        p += 2;
-      }
-      const hlen = dv.getUint32(p, true);
-      p += 4;
-      const progStart = p + hlen;
-      const minInst = dl[p++];
-      if (ver >= 4) p++;
-      const defStmt = dl[p++];
-      const lineBase = (dl[p++] << 24) >> 24;
-      const lineRange = dl[p++];
-      if (!lineRange) {
-        p = unitEnd; // damaged header (line_range 0): skip this unit
+      if (ulen === 0xffffffff) {
+        // DWARF64 (DWARF 5, 7.4): 64-bit unit length follows
+        bad++;
+        why = why || 'DWARF64';
+        if (p + 8 > dl.length) break;
+        p += 8 + dv.getUint32(p, true) + dv.getUint32(p + 4, true) * 2 ** 32;
         continue;
       }
-      const opBase = dl[p++];
-      const stdLen = [];
-      for (let i = 1; i < opBase; i++) stdLen[i] = dl[p++];
-      const dirs = [],
-        fnames = [];
-      if (ver < 5) {
-        dirs.push('');
-        while (dl[p]) dirs.push(str());
-        p++;
-        fnames.push(null);
-        while (dl[p]) {
-          const nm = str();
-          const di = uleb();
-          uleb();
-          uleb();
-          fnames.push({ name: nm, dir: dirs[di] || '' });
+      const unitEnd = Math.min(dl.length, p + ulen); // a damaged length must not run the loop below past the section
+      const rows0 = rows.length;
+      try {
+        const ver = dv.getUint16(p, true);
+        p += 2;
+        if (ver >= 5) {
+          p += 2;
         }
-        p++;
-      } else {
-        const readEntries = () => {
-          const fc = dl[p++];
-          const fmt = [];
-          for (let i = 0; i < fc; i++) fmt.push([uleb(), uleb()]);
-          const cnt = uleb();
-          // every entry takes at least one byte: a larger count is a damaged header, not a reason to loop for ages
-          if (cnt > dl.length - p || (!fc && cnt)) throw new Error('Uszkodzony nagłówek .debug_line');
-          const out = [];
-          for (let i = 0; i < cnt; i++) {
-            const e = {};
-            for (const [ct, form] of fmt) {
-              let v;
-              switch (form) {
-                case 0x08:
-                  v = str();
-                  break;
-                case 0x1f: {
-                  const off = dv.getUint32(p, true);
-                  p += 4;
-                  v = lstr ? cstrAt(lstr, off) : '';
-                  break;
-                }
-                case 0x0e: {
-                  const off = dv.getUint32(p, true);
-                  p += 4;
-                  v = dstr ? cstrAt(dstr, off) : '';
-                  break;
-                }
-                case 0x0f:
-                  v = uleb();
-                  break;
-                case 0x0b:
-                  v = dl[p];
-                  p += 1;
-                  break;
-                case 0x05:
-                  v = dv.getUint16(p, true);
-                  p += 2;
-                  break;
-                case 0x06:
-                  v = dv.getUint32(p, true);
-                  p += 4;
-                  break;
-                case 0x07:
-                  p += 8;
-                  v = 0;
-                  break;
-                case 0x1e:
-                  p += 16;
-                  v = 0;
-                  break;
-                case 0x09: {
-                  const l = uleb();
-                  p += l;
-                  v = 0;
-                  break;
-                }
-                default:
-                  throw new Error('Nieznany DW_FORM 0x' + form.toString(16));
-              }
-              if (ct === 1) e.name = v;
-              else if (ct === 2) e.dir = v;
-            }
-            out.push(e);
-          }
-          return out;
-        };
-        const d = readEntries();
-        for (const x of d) dirs.push(x.name || '');
-        const f = readEntries();
-        for (const x of f) fnames.push({ name: x.name, dir: dirs[x.dir || 0] || '' });
-      }
-      const fidx = fnames.map((f) =>
-        f
-          ? addFile(
-              f.name.startsWith('/') || /^[A-Za-z]:/.test(f.name) ? f.name : f.dir ? f.dir + '/' + f.name : f.name,
-            )
-          : -1,
-      );
-      if (ver >= 5 && fidx[0] >= 0) unitFile.set(unitOff, files[fidx[0]]);
-      p = progStart;
-      // DWARF 5 numbers files from 0, but the file register still starts at 1 (DWARF 5, 6.2.2, Table 6.4);
-      // clang (LTO) emits rows in file 1 without DW_LNS_set_file, and file 0 is then another source
-      let addr = 0,
-        file = 1,
-        line = 1,
-        isStmt = defStmt;
-      let seqLo = -1; // address of the first row of the current sequence
-      const emit = () => {
-        if (seqLo < 0) seqLo = addr;
-        rows.push([addr >>> 0, fidx[file] !== undefined ? fidx[file] : -1, line, unitOff]);
-      };
-      let seqStart = rows.length; // first row of the current sequence
-      while (p < unitEnd) {
-        const op = dl[p++];
-        if (op >= opBase) {
-          const adj = op - opBase;
-          addr += Math.floor(adj / lineRange) * minInst;
-          line += lineBase + (adj % lineRange);
-          emit();
+        const hlen = dv.getUint32(p, true);
+        p += 4;
+        const progStart = p + hlen;
+        const minInst = dl[p++];
+        if (ver >= 4) p++;
+        const defStmt = dl[p++];
+        const lineBase = (dl[p++] << 24) >> 24;
+        const lineRange = dl[p++];
+        if (!lineRange) {
+          p = unitEnd; // damaged header (line_range 0): skip this unit
           continue;
         }
-        switch (op) {
-          case 0: {
-            const len = uleb();
-            const sub = dl[p];
-            const next = p + len;
-            p++;
-            if (sub === 1) {
-              // A row at the end address of a sequence describes no instruction (GCC emits one before
-              // DW_LNE_end_sequence): the address belongs to the code that follows, e.g. a library function
-              // without line info, so drop it.
-              while (rows.length > seqStart && rows[rows.length - 1][0] === addr >>> 0) rows.pop();
-              if (removed(seqLo < 0 ? addr : seqLo, addr)) rows.length = seqStart;
-              else rows.push([addr >>> 0, -2, 0, unitOff]);
-              seqStart = rows.length;
-              seqLo = -1;
-              addr = 0;
-              file = 1;
-              line = 1;
-              isStmt = defStmt;
-            } else if (sub === 2) {
-              addr = dv.getUint32(p, true);
-            }
-            p = next;
-            break;
+        const opBase = dl[p++];
+        const stdLen = [];
+        for (let i = 1; i < opBase; i++) stdLen[i] = dl[p++];
+        const dirs = [],
+          fnames = [];
+        if (ver < 5) {
+          dirs.push('');
+          while (dl[p]) dirs.push(str());
+          p++;
+          fnames.push(null);
+          while (dl[p]) {
+            const nm = str();
+            const di = uleb();
+            uleb();
+            uleb();
+            fnames.push({ name: nm, dir: dirs[di] || '' });
           }
-          case 1:
-            emit();
-            break;
-          case 2:
-            addr += uleb() * minInst;
-            break;
-          case 3:
-            line += sleb();
-            break;
-          case 4:
-            file = uleb();
-            break;
-          case 5:
-            uleb();
-            break;
-          case 6:
-            isStmt = !isStmt;
-            break;
-          case 7:
-            break;
-          case 8:
-            addr += Math.floor((255 - opBase) / lineRange) * minInst;
-            break;
-          case 9:
-            addr += dv.getUint16(p, true);
-            p += 2;
-            break;
-          case 10:
-          case 11:
-            break;
-          case 12:
-            uleb();
-            break;
-          default:
-            for (let i = 0; i < (stdLen[op] || 0); i++) uleb();
+          p++;
+        } else {
+          const readEntries = () => {
+            const fc = dl[p++];
+            const fmt = [];
+            for (let i = 0; i < fc; i++) fmt.push([uleb(), uleb()]);
+            const cnt = uleb();
+            // every entry takes at least one byte: a larger count is a damaged header, not a reason to loop for ages
+            if (cnt > dl.length - p || (!fc && cnt)) throw new Error('Uszkodzony nagłówek .debug_line');
+            const out = [];
+            for (let i = 0; i < cnt; i++) {
+              const e = {};
+              for (const [ct, form] of fmt) {
+                let v;
+                switch (form) {
+                  case 0x08:
+                    v = str();
+                    break;
+                  case 0x1f: {
+                    const off = dv.getUint32(p, true);
+                    p += 4;
+                    v = lstr ? cstrAt(lstr, off) : '';
+                    break;
+                  }
+                  case 0x0e: {
+                    const off = dv.getUint32(p, true);
+                    p += 4;
+                    v = dstr ? cstrAt(dstr, off) : '';
+                    break;
+                  }
+                  case 0x0f:
+                    v = uleb();
+                    break;
+                  case 0x0b:
+                    v = dl[p];
+                    p += 1;
+                    break;
+                  case 0x05:
+                    v = dv.getUint16(p, true);
+                    p += 2;
+                    break;
+                  case 0x06:
+                    v = dv.getUint32(p, true);
+                    p += 4;
+                    break;
+                  case 0x07:
+                    p += 8;
+                    v = 0;
+                    break;
+                  case 0x1e:
+                    p += 16;
+                    v = 0;
+                    break;
+                  case 0x09: {
+                    const l = uleb();
+                    p += l;
+                    v = 0;
+                    break;
+                  }
+                  // DW_FORM_strx1…4, strx, strp_sup (DWARF 5, 7.5.6): string from another table, skipped (no name)
+                  case 0x25:
+                  case 0x26:
+                  case 0x27:
+                  case 0x28:
+                    p += form - 0x24;
+                    v = '';
+                    break;
+                  case 0x1a:
+                    uleb();
+                    v = '';
+                    break;
+                  case 0x1d:
+                    p += 4;
+                    v = '';
+                    break;
+                  default:
+                    throw new Error('Nieznany DW_FORM 0x' + form.toString(16));
+                }
+                // DW_LNCT_path is a string (DWARF 5, 6.2.4.1); another form gives a file without a name, not a TypeError
+                if (ct === 1) e.name = typeof v === 'string' ? v : '';
+                else if (ct === 2) e.dir = v;
+              }
+              out.push(e);
+            }
+            return out;
+          };
+          const d = readEntries();
+          for (const x of d) dirs.push(x.name || '');
+          const f = readEntries();
+          for (const x of f)
+            fnames.push({ name: x.name || '', dir: dirs[typeof x.dir === 'number' ? x.dir : 0] || '' });
         }
+        const fidx = fnames.map((f) =>
+          f
+            ? addFile(
+                f.name.startsWith('/') || /^[A-Za-z]:/.test(f.name) ? f.name : f.dir ? f.dir + '/' + f.name : f.name,
+              )
+            : -1,
+        );
+        if (ver >= 5 && fidx[0] >= 0) unitFile.set(unitOff, files[fidx[0]]);
+        p = progStart;
+        // DWARF 5 numbers files from 0, but the file register still starts at 1 (DWARF 5, 6.2.2, Table 6.4);
+        // clang (LTO) emits rows in file 1 without DW_LNS_set_file, and file 0 is then another source
+        let addr = 0,
+          file = 1,
+          line = 1,
+          isStmt = defStmt;
+        let seqLo = -1; // address of the first row of the current sequence
+        const emit = () => {
+          if (seqLo < 0) seqLo = addr;
+          rows.push([addr >>> 0, fidx[file] !== undefined ? fidx[file] : -1, line, unitOff]);
+        };
+        let seqStart = rows.length; // first row of the current sequence
+        while (p < unitEnd) {
+          const op = dl[p++];
+          if (op >= opBase) {
+            const adj = op - opBase;
+            addr += Math.floor(adj / lineRange) * minInst;
+            line += lineBase + (adj % lineRange);
+            emit();
+            continue;
+          }
+          switch (op) {
+            case 0: {
+              const len = uleb();
+              const sub = dl[p];
+              const next = p + len;
+              p++;
+              if (sub === 1) {
+                // A row at the end address of a sequence describes no instruction (GCC emits one before
+                // DW_LNE_end_sequence): the address belongs to the code that follows, e.g. a library function
+                // without line info, so drop it.
+                while (rows.length > seqStart && rows[rows.length - 1][0] === addr >>> 0) rows.pop();
+                if (removed(seqLo < 0 ? addr : seqLo, addr)) rows.length = seqStart;
+                else rows.push([addr >>> 0, -2, 0, unitOff]);
+                seqStart = rows.length;
+                seqLo = -1;
+                addr = 0;
+                file = 1;
+                line = 1;
+                isStmt = defStmt;
+              } else if (sub === 2) {
+                addr = dv.getUint32(p, true);
+              }
+              p = next;
+              break;
+            }
+            case 1:
+              emit();
+              break;
+            case 2:
+              addr += uleb() * minInst;
+              break;
+            case 3:
+              line += sleb();
+              break;
+            case 4:
+              file = uleb();
+              break;
+            case 5:
+              uleb();
+              break;
+            case 6:
+              isStmt = !isStmt;
+              break;
+            case 7:
+              break;
+            case 8:
+              addr += Math.floor((255 - opBase) / lineRange) * minInst;
+              break;
+            case 9:
+              addr += dv.getUint16(p, true);
+              p += 2;
+              break;
+            case 10:
+            case 11:
+              break;
+            case 12:
+              uleb();
+              break;
+            default:
+              for (let i = 0; i < (stdLen[op] || 0); i++) uleb();
+          }
+        }
+      } catch (e) {
+        rows.length = rows0;
+        bad++;
+        why = why || (e instanceof RangeError ? 'ucięta jednostka' : String(e.message || e));
       }
       p = unitEnd;
+    }
+    if (bad) {
+      elf.lineError = why;
+      elf.warnings.push(
+        'części numerów linii (.debug_line, ' +
+          bad +
+          (bad === 1
+            ? ' jednostka'
+            : bad % 10 >= 2 && bad % 10 <= 4 && (bad % 100 < 12 || bad % 100 > 14)
+              ? ' jednostki'
+              : ' jednostek') +
+          ') nie umiem odczytać (' +
+          why +
+          '): funkcje z tych plików nie mają przypisanych linii kodu C',
+      );
     }
     // sort rows by address, keep end_sequence markers to split
     rows.sort((a, b) => a[0] - b[0] || (b[1] === -2) - (a[1] === -2));
@@ -927,7 +1026,7 @@
               return 0;
             case 0x08: {
               const s = cstrAt(di, at.p);
-              at.p += new TextEncoder().encode(s).length + 1;
+              at.p += cstrLen(di, at.p);
               return s;
             }
             case 0x09:

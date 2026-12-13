@@ -20,10 +20,25 @@ function have(cmd) {
 }
 const HAVE_LLVM_MC = have('llvm-mc') && have('llvm-objcopy');
 
+const tmpDirs = [];
+/** A new temporary directory, removed when the test process ends. */
+function tmpDir(prefix) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  if (!tmpDirs.length) {
+    const clean = () => {
+      for (const x of tmpDirs.splice(0)) fs.rmSync(x, { recursive: true, force: true });
+    };
+    process.on('exit', clean); // node --test: one process per file
+    globalThis.addEventListener?.('unload', clean); // deno test: one process for all files, no 'exit' event
+  }
+  tmpDirs.push(d);
+  return d;
+}
+
 let tmp = null;
 /** Assemble Thumb code with llvm-mc; returns the decoded instruction list. */
 function assemble(asm, triple) {
-  tmp = tmp || fs.mkdtempSync(path.join(os.tmpdir(), 'cl-test-'));
+  tmp = tmp || tmpDir('cl-test-');
   const src = path.join(tmp, 'a.s');
   const obj = path.join(tmp, 'a.o');
   const bin = path.join(tmp, 'a.bin');
@@ -61,4 +76,4 @@ function loop(asm, coreId) {
   return CL.Timing.staticLoop(assemble(asm, CORE_TRIPLE[coreId]), CL.Timing.CORES[coreId], 4).perIter;
 }
 
-module.exports = { CL, load, UI_JS, HAVE_LLVM_MC, assemble, straight, steady, loop };
+module.exports = { CL, load, UI_JS, HAVE_LLVM_MC, tmpDir, assemble, straight, steady, loop };

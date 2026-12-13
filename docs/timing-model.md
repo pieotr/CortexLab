@@ -255,12 +255,22 @@ Każdy pomiar daje cztery liczby:
 
 | Tryb | Definicja w modelu |
 |---|---|
-| bez potoku | suma (liczba etapów − 1 + cykle wykonania) każdej instrukcji: instrukcja przechodzi wszystkie etapy, zanim ruszy następna |
-| potok zimny | pierwsze wykonanie: pusty potok, zimny predyktor (M7, skoki wstecz M55), pusta pamięć pętli `LE` (M55), puste ART/cache |
-| potok rozgrzany | kolejne wykonania (opcja „Powtórzenia” ≥ 2) |
-| ideał | suma minimalnych czasów wykonania bez przestojów i kar za skoki (M7: pełne parowanie) |
+| bez potoku | suma (liczba etapów − 1 + cykle wykonania) każdej instrukcji (M55: 4 etapy dla instrukcji całkowitych, 5 dla FPU i Helium), ale nie mniej niż czas do gotowego wyniku, plus czekanie na pobranie kodu z pamięci (wait-state'y, chybienia cache) i cykle wejścia i wyjścia z przerwań: instrukcja przechodzi wszystkie etapy, zanim ruszy następna. Cykle wykonania obejmują zajętość jednostki: VDIV.F32 na M4 to 14 cykli (TRM), VMUL.F64 na M55 20 (SOG) |
+| potok zimny | pierwszy pomiar: pusty potok, zimny predyktor (M7, skoki wstecz M55), pusta pamięć pętli `LE` (M55), puste ART/cache |
+| potok rozgrzany | najszybszy z kolejnych pomiarów tego samego wywołania (opcja „Powtórzenia” ≥ 2) |
+| ideał | suma minimalnych czasów wykonania bez przestojów i kar za skoki (M7: pełne parowanie, M55: pary instrukcji 16-bitowych i nakładanie taktów Helium) plus cykle przerwań |
 
-Wykorzystanie potoku = ideał / rozgrzany, CPI = cykle / instrukcje.
+„Bez potoku”, „ideał”, wykorzystanie potoku (ideał / cykle), CPI (cykle / instrukcje) i zysk z potoku (bez potoku /
+cykle) pochodzą z tego samego pomiaru co cykle benchmarku: z rozgrzanego, gdy są powtórzenia, bez nich z jedynego
+(zimnego) pomiaru, a przy pomiarach o różnej liczbie instrukcji z pomiaru z medianą cykli.
+
+Dzięki temu „bez potoku” nigdy nie wychodzi mniej niż cykle z potokiem, także przy łańcuchach zależnych instrukcji
+o długim czasie (VDIV, VSQRT, działania na double). Test: `tests/js/timing_accounting.test.js`.
+
+„Rodzaje instrukcji” w Analizie to cykle wykonania bez przestojów i kar za skoki, więc na rdzeniach wykonujących jedną
+instrukcję naraz ich suma to cykle − przestoje. Na M55 liczy się to, o ile instrukcja przesuwa zegar: druga instrukcja
+pary 16-bitowej 0, instrukcja Helium, której takt nakłada się na następną, 1, VLDM i VSTM cały transfer. M7 wykonuje do
+dwóch instrukcji w cyklu i liczy zajętość każdej z nich, więc tam suma bywa większa niż czas (Analiza ma o tym notkę).
 
 ## Pamięć
 

@@ -1,6 +1,6 @@
 'use strict';
-// UI/UX of the pipeline view: the time axis fitted to the available width, the trace sent between threads
-// (TraceBuf.pack/unpack for the Web Worker) and the demo source lines of CMSIS-DSP and the runtime (R.demoSrc).
+// Zakładka Potok (widok): oś czasu dopasowana do szerokości, ślad przesyłany między wątkami (TraceBuf.pack/unpack
+// dla Web Workera, traceSpanAsync bez workera) i linie źródeł CMSIS-DSP w danych demo (R.demoSrc) dla kolumny C.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const zlib = require('zlib');
@@ -93,7 +93,7 @@ test('trace between threads: TraceBuf.pack/unpack keeps every row, also interrup
   }
 });
 
-test('demo data: CMSIS-DSP and runtime source lines for the pipeline C column', () => {
+test('demo data: CMSIS-DSP source lines for the pipeline C column are real lines of the shipped files', () => {
   const src = CL.DEMO.src;
   assert.ok(src && Object.keys(src).length > 5, 'tools/build_demo.py ships the used lines');
   const fft = Object.keys(src).find((k) => /CMSIS-DSP\/Source\/.*arm_cfft_f32\.c$/.test(k));

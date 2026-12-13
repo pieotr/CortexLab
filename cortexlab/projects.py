@@ -16,6 +16,7 @@ import json
 import re
 from pathlib import Path
 
+from . import validate
 from .build import build_bench, cxx_link, is_cxx, make_stubs
 from .cores import CPU_TO_CORE
 from .flags import OPT_RE, cpu_flags, drop_unsafe_flags, filter_project_flags, opt_flags
@@ -482,6 +483,7 @@ def _finish(root: Path, info: dict) -> dict:
 
 def scan_project(path: str) -> dict:
     """Recognise the project in ``path`` and describe how it is built."""
+    path = validate.path({"path": path}, "folder projektu")
     root = Path(path).expanduser().resolve()
     if not root.exists():
         raise RuntimeError(f"Folder nie istnieje: {root}")
@@ -534,7 +536,15 @@ def _link_project(
     if tc["kind"] == "clang":
         flags = ["--target=arm-none-eabi", "-fuse-ld=lld"] + flags
     build_dir = Path(info["build_dir"])
-    libs = [a if a.startswith("-") or Path(a).is_absolute() else str((build_dir / a).resolve()) for a in link["libs"]]
+
+    # LINK_LIBRARIES and LINK_PATH of build.ninja are flags from the project too: the same filter as LINK_FLAGS
+    # (no -B, -fplugin, @file, -Wl,--plugin; the map file is ours)
+    def safe(args: list[str]) -> list[str]:
+        return [a for a in drop_unsafe_flags(args) if not a.startswith("-Wl,-Map")]
+
+    libs = [
+        a if a.startswith("-") or Path(a).is_absolute() else str((build_dir / a).resolve()) for a in safe(link["libs"])
+    ]
     driver, cxx_libs = tc["path"], []
     if tc["kind"] == "gcc" and any(is_cxx(s["file"]) for s in info["sources"]):
         driver, cxx_libs = cxx_link(tc)  # C++ firmware: the project itself links with g++
@@ -547,7 +557,7 @@ def _link_project(
         "-o",
         str(elf),
         f"-Wl,-Map={out_dir / 'firmware.map'}",
-        *link["link_path"],
+        *safe(link["link_path"]),
         *libs,
         *cxx_libs,
     ]
@@ -555,9 +565,25 @@ def _link_project(
     return code, out, elf
 
 
+def _project_configs(req: dict) -> list[dict]:
+    """Configurations of a project request, checked (identifiers become folder names)."""
+    configs = validate.items(req, "configs", "konfiguracji")
+    seen: set[str] = set()
+    for cfg in configs:
+        ident = validate.ident(cfg.get("id"), "konfiguracji")
+        if ident in seen:
+            raise validate.RequestError(
+                f"Dwie konfiguracje mają ten sam identyfikator „{ident}” (te same opcje). Usuń jedną z nich."
+            )
+        seen.add(ident)
+        validate.optional_text(cfg, "flags", f"konfiguracji „{ident}”")
+    return configs
+
+
 def project_build(job: Job, req: dict) -> dict:
     """Build the whole firmware once per configuration (size comparison)."""
-    info = scan_project(req["path"])
+    configs = _project_configs(req)
+    info = scan_project(validate.path(req, "folder projektu"))
     if req.get("use_project_compiler"):
         tc = {
             "kind": "gcc",
@@ -569,14 +595,14 @@ def project_build(job: Job, req: dict) -> dict:
     else:
         tc = get_toolchain(req.get("toolchain"))
     root = WORK_DIR / "jobs" / job.id
-    job.total = len(req["configs"]) * (len(info["sources"]) + 1)
+    job.total = len(configs) * (len(info["sources"]) + 1)
     job.add_log(f"Projekt: {info['root']} ({len(info['sources'])} plików)")
     results = []
-    for cfg in req["configs"]:
+    for cfg in configs:
         if job.cancel:
             raise RuntimeError("Przerwano.")
         keep_fpu = cfg.get("fpu", "project") == "project"
-        out_dir = root / sanitize_name(cfg["id"])
+        out_dir = root / sanitize_name(str(cfg["id"]))
         out_dir.mkdir(parents=True, exist_ok=True)
 
         def compile_one(i: int, src: dict, cfg=cfg, keep_fpu=keep_fpu, out_dir=out_dir):
@@ -610,7 +636,7 @@ def project_build(job: Job, req: dict) -> dict:
             if out.strip():
                 logs.append("[link] " + out.strip()[:4000])
             if code == 0:
-                name = job.add_file(elf, f"fw__{sanitize_name(cfg['id'])}.elf")
+                name = job.add_file(elf, f"fw__{sanitize_name(str(cfg['id']))}.elf")
                 entry.update(ok=True, elf=f"/api/files/{job.id}/{name}")
         entry["log"] = "\n".join(logs)
         results.append(entry)
@@ -633,9 +659,14 @@ def generated_flags(picked: list[dict], gen_dir: Path) -> list[str]:
 
 def project_bench(job: Job, req: dict) -> dict:
     """Benchmark selected project files with the CortexLab harness (missing symbols become stubs)."""
-    info = scan_project(req["path"])
+    configs = _project_configs(req)
+    sources_req = req.get("sources") or []
+    if not isinstance(sources_req, list) or not all(isinstance(x, str) for x in sources_req):
+        raise validate.RequestError("Pole „sources” musi być listą ścieżek plików źródłowych projektu.")
+    shared = validate.files(req.get("shared"), "wspólne")
+    info = scan_project(validate.path(req, "folder projektu"))
     tc = get_toolchain(req.get("toolchain"))
-    chosen = set(req.get("sources", []))
+    chosen = set(sources_req)
     picked = [s for s in info["sources"] if s["file"] in chosen or s["rel"] in chosen]
     if not picked:
         raise RuntimeError("Wybierz co najmniej jeden plik źródłowy projektu do benchmarku.")
@@ -643,7 +674,6 @@ def project_bench(job: Job, req: dict) -> dict:
     gen_dir = root / "gen"
     gen_dir.mkdir(parents=True, exist_ok=True)
     generated = []
-    shared = req.get("shared") or {}
     names = sanitize_names(shared, limit=120)
     for fname, code in shared.items():
         path = gen_dir / names[fname]
@@ -653,19 +683,19 @@ def project_bench(job: Job, req: dict) -> dict:
     sources = [{"path": s["file"], "flags": s["args"], "cwd": s["dir"]} for s in picked]
     flags = generated_flags(picked, gen_dir)
     sources += [{"path": str(p), "flags": flags, "cwd": picked[0]["dir"]} for p in generated]
-    job.total = len(req["configs"])
+    job.total = len(configs)
     results, stub_src = [], None
-    for cfg in req["configs"]:
+    for cfg in configs:
         if job.cancel:
             raise RuntimeError("Przerwano.")
-        out_dir = root / sanitize_name(cfg["id"])
+        out_dir = root / sanitize_name(str(cfg["id"]))
         res = build_bench(tc, cfg, sources, out_dir, stub_src=stub_src)
         if not res.get("ok") and res.get("stage") == "link" and res.get("undefined"):
             stub_src = make_stubs(res["undefined"])
             shown = ", ".join(res["undefined"][:12]) + ("…" if len(res["undefined"]) > 12 else "")
             job.add_log("Dodaję stuby dla: " + shown)
             res = build_bench(tc, cfg, sources, out_dir, stub_src=stub_src)
-        name = f"pb__{sanitize_name(cfg['id'])}.elf"
+        name = f"pb__{sanitize_name(str(cfg['id']))}.elf"
         if res.get("ok"):
             job.add_file(res["elf"], name)
         job.done += 1

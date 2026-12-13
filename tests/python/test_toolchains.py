@@ -167,6 +167,14 @@ class CustomPaths(unittest.TestCase):
         self.assertFalse(toolchains.same_custom_path(str(self.no_exec), gcc))
 
 
+class SearchRoots(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "POSIX install folders")
+    def test_cubeclt_on_macos_is_searched(self):
+        with mock.patch.object(toolchains, "IS_WIN", False):
+            roots = toolchains._search_roots()
+        self.assertIn(("/opt/ST", "STM32CubeCLT*/GNU-tools-for-STM32/bin/arm-none-eabi-gcc", "STM32CubeCLT"), roots)
+
+
 class DefaultChoice(unittest.TestCase):
     def test_incomplete_toolchain_is_not_the_default(self):
         listed = [

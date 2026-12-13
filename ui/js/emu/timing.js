@@ -4,8 +4,10 @@
  * wykonania (i FPU, jeśli go używa) i gotowe są jej argumenty.
  *   M0/M0+: tabele czasów instrukcji z Technical Reference Manual (TRM).
  *   M3/M4:  TRM (czasy instrukcji, nakładanie odczytów, P = 1…3) i modele potoku GCC
- *           (gcc/config/arm/cortex-m4.md, cortex-m4-fpu.md).
- *   M33:    ARM nie publikuje czasów instrukcji, model używa wartości M4.
+ *           (gcc/config/arm/cortex-m4.md, cortex-m4-fpu.md). M4 sprawdzony na NUCLEO-G474RE (STM32G474RE,
+ *           Cortex-M4F r0p1): gdzie płytka różni się od TRM, model idzie za pomiarem (M4MEAS, PROVENANCE 'meas').
+ *           Tylko M4 jest sprawdzony na płytce; pozostałe rdzenie liczą się z dokumentacji i cudzych pomiarów.
+ *   M33:    ARM nie publikuje czasów instrukcji, model używa wartości M4 (także zmierzonych na G474).
  * Cortex-M7: dual-issue. Reguły parowania i latencje z niezależnych pomiarów na STM32H730
  *   (quinapalus.com/cm7cycles.html) uzupełnione modelem gcc/config/arm/cortex-m7.md; predykcja skoków
  *   (licznik 2-bitowy + BTAC), cache I/D albo TCM. Kara za błędną predykcję to założenie modelu.
@@ -13,9 +15,10 @@
  *   instrukcji 16-bitowych (kolumna "Dual-issue"), latencje i przepustowości z tabel SOG, pętle LOB (LE bez
  *   narzutu od drugiej iteracji), Helium (MVE): 2 takty na instrukcję, potoki LS/I/F/SY, nakładanie taktu 1
  *   starszej instrukcji z taktem 0 nowszej, gdy używają różnych potoków (rozdz. 4.1 SOG).
- * Przerwania: wejście według ARM (M0 16, M0+ 15, M3/M4/M33 12, M7 12–14 cykli), tail-chaining 6 według TRM
- *   M3/M4, wyjście M3 12 i M4 10, kontekst FPU M4 17 (TRM M4: wejście 29, wyjście 27); wyjście i tail-chaining
- *   pozostałych rdzeni oraz koszt odkładania FPU na M33/M7/M55 to założenia modelu.
+ * Przerwania: wejście według ARM (M0 16, M0+ 15, M3/M4/M33 12, M7 12: typowo 12, najgorzej 14; M55 12 to
+ *   założenie), tail-chaining 6 według TRM M3/M4, wyjście M3 12 i M4 10, kontekst FPU M4 17 (TRM M4: wejście 29,
+ *   wyjście 27); na M4 potwierdzone pomiarem, tak samo leniwe odłożenie FPU 19 i późne zgłoszenie 8 (M33 przejmuje
+ *   te wartości). Wyjście i tail-chaining pozostałych rdzeni oraz koszt odkładania FPU na M33/M7/M55 to założenia.
  * Źródło każdej wartości domyślnej opisuje PROVENANCE (pokazywane w Ustawieniach).
  *
  * Każdy przebieg liczy też: "bez potoku" (instrukcja przechodzi wszystkie etapy, zanim ruszy następna),
@@ -632,8 +635,12 @@
     // writeback 2 (ldWbPipe), LDR of DWT_CYCCNT 3 (ppbLd), UDIV/SDIV with quotients of 0…31 bits 3…12 (divQ), VMOV
     // S <-> R 1 (fpXferCycles), VSTR 1 (fpStCycles: 4 VSTR = 4, the TRM table gives 2), deferred lazy FP save 19
     // (irqLazySave), POP {r4, pc} to 4n+2 one cycle longer than to 4n (brPMax), handler 12 cycles after CPSIE i,
-    // thread 10 after BX LR, tail-chain 6 after BX LR (excRetFold)
+    // thread 10 after BX LR, tail-chain 6 after BX LR (excRetFold). popPcP and alignP (the M4 values come from V7BR):
+    // BL + PUSH {r4,lr} + POP {r4,pc} 11 cycles (bl_pushpop, POP with PC 1+N+3), a taken branch to a 32-bit
+    // instruction at 4n+2 one cycle longer than to 4n (b_unal32 5, loop_unal32 4; docs/calibration.md)
     const g474 = {
+      popPcP: 'meas',
+      alignP: 'meas',
       fpStCycles: 'meas',
       stPipe: 'meas',
       ldWbPipe: 'meas',
@@ -1892,7 +1899,7 @@
       this.exFree = paired ? before + bpen : start + occ + extra + bpen;
       this.pairCand = !paired && pass && d && occ === 1 && !extra && !bpen && !taken ? { ins, start } : null;
       if (extra) this.memCycles += extra;
-      this.m55Finish(ins, before, start, stall, why, occ + extra, bpen, fpen, paired, false, occ + extra);
+      this.m55Finish(ins, before, start, stall, why, occ + extra, bpen, fpen, paired, false, occ + extra, divOcc, lat);
       this.prevBranch = taken;
       this.lastVec = false;
     }
@@ -2047,16 +2054,18 @@
       this.exFree = start + Math.max(E.de, extra ? kk - 1 : 1);
       this.pairCand = null;
       if (extra) this.memCycles += extra;
-      this.m55Finish(ins, before, start, stall, why, kk, 0, fpen, false, true, this.exFree - start);
+      this.m55Finish(ins, before, start, stall, why, kk, 0, fpen, false, true, this.exFree - start, E.busy, lat);
       this.prevBranch = false;
       this.lastVec = true;
     }
-    m55Finish(ins, before, start, stall, why, ex, bpen, fpen, paired, isFP, de) {
+    /** busy: cycles the unit stays busy (VMUL.F64 20, SDIV), lat: cycles until the result is ready. */
+    m55Finish(ins, before, start, stall, why, ex, bpen, fpen, paired, isFP, de, busy = 0, lat = 0) {
       this.lastStart = start;
       this.lastCost = this.exFree - before;
       this.nIns++;
-      // SOG 2.2: 4 stages for integer instructions, 5 for floating-point and MVE instructions (EPU)
-      this.nonPipe += this.p.stages - (isFP ? 0 : 1) + Math.max(ex, 1) + fpen;
+      // SOG 2.2: 4 stages for integer instructions, 5 for floating-point and MVE instructions (EPU); run alone, an
+      // instruction also waits for its unit (VMUL.F64 issues 1/20) and for its result
+      this.nonPipe += Math.max(this.p.stages - (isFP ? 0 : 1) + Math.max(ex, busy, 1), lat) + fpen;
       this.ideal += paired ? 0 : de;
       if (isFP) {
         this.nFP++;
@@ -2074,7 +2083,10 @@
         this.branchCycles += bpen;
         this.reasonTotals.branch = (this.reasonTotals.branch || 0) + bpen;
       }
-      this.clsAcc[clsIndex(ins)] += ex;
+      // classes: cycles the clock moved on for this instruction without stalls and branch penalty, so that they add
+      // up to cycles − stalls: 0 for the second instruction of a 16-bit pair, 1 for a vector instruction whose
+      // second beat overlaps the next one, the whole transfer for VLDM/VSTM
+      this.clsAcc[clsIndex(ins)] += this.exFree - Math.max(start, before) - bpen;
       this.stat(ins, stall, bpen, why, paired);
       if (this.trace && this.trace.length < this.traceLimit)
         this.trace.push({ a: ins.addr, ins, s: start, st: stall + fpen, ex, bp: bpen, why, pair: paired });
@@ -2431,7 +2443,7 @@
       if (extra) this.memCycles += extra;
       this.writeResults(ins, start, lat, ex, wcls);
       if (occ) this.fpuFree = start + occ;
-      this.finish(ins, start, stall, why, ex, bpen, isFP, fpen);
+      this.finish(ins, start, stall, why, ex, bpen, isFP, fpen, Math.max(ex, occ), lat);
       this.exFree = start + ex + bpen;
       // the data phase of a store follows its address phase (TRM M4 3.3.3: "performed at the same time as the next
       // instruction is executing")
@@ -2489,13 +2501,15 @@
       else if (P.vmrsWait && wcls === 'fpu' && FP_FLAG_CLS.has(cls))
         this.fpflagsReady = Math.max(this.fpflagsReady, start + lat);
     }
-    finish(ins, start, stall, why, ex, bpen, isFP, fpen) {
+    /** npEx: execution cycles of the instruction run alone (VDIV keeps the FPU 14 cycles, ex is 1); lat: cycles
+     *  until its result is ready. „Bez potoku” is the stages before execute + npEx, at least lat. */
+    finish(ins, start, stall, why, ex, bpen, isFP, fpen, npEx = ex, lat = 0) {
       const before = this.exFree;
       this.lastFree = before;
       this.lastStart = start;
       this.lastCost = start - before + ex + bpen;
       this.nIns++;
-      this.nonPipe += this.p.stages - 1 + ex + (fpen || 0);
+      this.nonPipe += Math.max(this.p.stages - 1 + npEx, lat) + (fpen || 0);
       this.ideal += ex;
       if (isFP) {
         this.nFP++;
@@ -2789,7 +2803,8 @@
       this.lastStart = start;
       this.lastCost = after - before;
       this.nIns++;
-      this.nonPipe += P.stages - 1 + Math.max(1, occ) + (fpen || 0);
+      // run alone, an instruction also waits for the FPU (VDIV.F64 keeps it 30 cycles) and for its result
+      this.nonPipe += Math.max(P.stages - 1 + Math.max(1, occ, fpOcc), lat + extra) + (fpen || 0);
       this.ideal += Math.max(occ, 1) / 2;
       if (isFP) {
         this.nFP++;

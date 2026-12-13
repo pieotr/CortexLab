@@ -49,6 +49,8 @@
       this.vtor = this.opts.vtor || 0;
       this.lspen = this.opts.lazyFp !== false;
       this.aspen = true;
+      this.fpcar = 0; // FPCAR: reserved FP space of the most recent extended frame made with LSPEN = 1
+      this.scr = 0; // SCR: SLEEPONEXIT (bit 1), SLEEPDEEP (bit 2), SEVONPEND (bit 4)
       this.st = { ctrl: 0, load: 0, start: 0, flag: 0, next: Infinity, val: 0 }; // val: SYST_CVR while stopped
       this.sources = [];
       // set-pending and clear-pending writes to the NVIC / SCB that take effect ppbPend cycles after the store
@@ -221,7 +223,8 @@
       while (st.next <= t) {
         st.flag = 1;
         if (st.ctrl & 2) this.pend(15, st.next, true);
-        st.next += st.load + 1;
+        // SYST_RVR = 0 "disables the counter on the next wrap": it stays at 0, no COUNTFLAG, no SysTick (B3.3.1)
+        st.next = st.load ? st.next + st.load + 1 : Infinity;
       }
       this.recalc();
     }
@@ -233,6 +236,11 @@
       const b = this.best();
       const go = b && this.group(b.prio) < this.execPrio();
       let adj = 0;
+      // SVCall is synchronous (Armv7-M B1.5.6: return address = the instruction after SVC; B1.5.4: escalated when it
+      // cannot be taken at once): when it can preempt, nothing after the SVC executes first, so neither the CPSIE / MSR
+      // shadow nor retLook defers the entry
+      const sync = this.pending[11] && this.group(this.prioOf(11)) < this.execPrio();
+      if (sync) this.unmask = null;
       const u = this.unmask;
       if (u) {
         // AN321 4.7: after CPSIE i or MSR the processor "can execute up to TWO additional instructions before
@@ -254,7 +262,7 @@
       // exception is taken by tail-chaining, irqLate cycles after it arrived. Not before the first instruction of a
       // handler: that window follows firstCut (measured), the combination was not measured.
       const le0 = this.lastEntry;
-      if (go && !u && this.p.retLook && this.active.length && !(le0 && cpu.icount === le0.ic)) {
+      if (go && !u && !sync && this.p.retLook && this.active.length && !(le0 && cpu.icount === le0.ic)) {
         const d = this.retDefer;
         if (d && d.num === b.num && cpu.pc >= d.pc && cpu.pc < d.pc + 8) {
           this.dirty = true;
@@ -445,6 +453,7 @@
             (onPsp ? 0x4 : 0)) >>>
           0;
         frame = { sp, fpFrame, lazy: fpFrame && this.lspen, fpSaved: fpFrame && !this.lspen };
+        if (frame.lazy) this.fpcar = (sp + 0x20) >>> 0;
         cpu.fpca = 0;
       } else {
         frame = this.retFrame;
@@ -576,20 +585,25 @@
       // space reserved in the first frame, and the higher-priority handler's first FP instruction triggers the save).
       if (!this.active.length) return;
       const top = this.active[this.active.length - 1];
+      const f = this.lazyFrame();
+      if (f) {
+        f.fpSaved = true;
+        // irqLazySave: M4 19 measured (STM32G474), 2 more than the stacking at entry (irqLazyFp, TRM 3.9.2); cores
+        // without the measurement: irqLazyFp
+        const c = this.p.irqLazySave ?? this.p.irqLazyFp;
+        const t0 = this.timer.excEvent('lazy', c, 'lazy stacking FPU (' + this.name(top.num) + ')');
+        this.over.lazy += c;
+        this.tl(t0, t0 + c, top.num, 'lazy');
+      }
+    }
+    /** FPCCR.LSPACT: the most recent extended frame of the active exceptions, when its FP state is still to be saved
+     *  (lazy state preservation pending), else null. */
+    lazyFrame() {
       for (let i = this.active.length - 1; i >= 0; i--) {
         const f = this.active[i].frame;
-        if (!f || !f.fpFrame) continue;
-        if (f.lazy && !f.fpSaved) {
-          f.fpSaved = true;
-          // irqLazySave: M4 19 measured (STM32G474), 2 more than the stacking at entry (irqLazyFp, TRM 3.9.2); cores
-          // without the measurement: irqLazyFp
-          const c = this.p.irqLazySave ?? this.p.irqLazyFp;
-          const t0 = this.timer.excEvent('lazy', c, 'lazy stacking FPU (' + this.name(top.num) + ')');
-          this.over.lazy += c;
-          this.tl(t0, t0 + c, top.num, 'lazy');
-        }
-        break;
+        if (f && f.fpFrame) return f.lazy && !f.fpSaved ? f : null;
       }
+      return null;
     }
     // ---- powrót z wyjątku --------------------------------------------------------
     ret(cpu, er) {
@@ -690,13 +704,43 @@
         cpu.halted = { kind: 'fault', msg: 'Błąd odczytu ramki wyjątku: ' + e.message, pc: cpu.pc };
         return;
       }
+      // PopStack restores EPSR.T and IPSR from the frame's xPSR; ExceptionReturn then checks that IPSR fits the mode
+      // (Armv7-M B1.5.8, Armv6-M B1.5.8, Armv8-M ExceptionReturn): INVPC, and T = 0 is INVSTATE at the return address
+      // (e.g. a hand-made task frame with xPSR = 0 instead of 0x01000000)
+      const fx = w[7] >>> 0,
+        fipsr = fx & 0x1ff;
+      if (!((fx >>> 24) & 1) || !fipsr !== !!toThread) {
+        const tbit = !((fx >>> 24) & 1) && !fipsr === !!toThread;
+        cpu.halted = {
+          kind: 'fault',
+          msg: tbit
+            ? (cpu.ufName ? cpu.ufName('INVSTATE') : 'UsageFault (INVSTATE)') +
+              ': powrót z wyjątku do ramki z xPSR = ' +
+              T.hx(fx) +
+              ' (bit T = 0); ramka startowa zadania musi mieć xPSR z bitem 24 = 1, np. 0x01000000'
+            : (P.arch === 'v6m' ? 'HardFault' : 'UsageFault (INVPC)') +
+              ': powrót do trybu ' +
+              (toThread ? 'wątku' : 'obsługi') +
+              ' z IPSR = ' +
+              fipsr +
+              ' w xPSR ramki (' +
+              T.hx(fx) +
+              '); w ramce powrotu do trybu wątku pole IPSR (bity 8:0) musi być 0, przy powrocie do procedury obsługi nie może być 0',
+          pc: (w[6] & ~1) >>> 0,
+        };
+        return;
+      }
       cpu.r[0] = w[0];
       cpu.r[1] = w[1];
       cpu.r[2] = w[2];
       cpu.r[3] = w[3];
       cpu.r[12] = w[4];
       cpu.r[14] = w[5];
-      if (fpFrame) {
+      // PopStack with FPCCR.LSPACT = 1 (lazy state preservation still pending: no FP instruction since the extended
+      // frame was made): LSPACT is cleared and S0-S15, FPSCR (and VPR) keep their values, the frame is not read
+      // (Armv7-M B1.5.8 PopStack, Armv8-M PopStack). Differs from reading it only when the handler switched to
+      // another task's frame without an FP instruction or wrote into the reserved space.
+      if (fpFrame && !(fr.fpFrame && fr.lazy && !fr.fpSaved)) {
         try {
           for (let i = 0; i < 16; i++) cpu.s[i] = mem.r32(fsp + 0x20 + 4 * i);
           cpu.setFpscr(mem.r32(fsp + 0x60));
@@ -737,26 +781,37 @@
         cpu.control |= 2;
       } else cpu.control &= ~2;
       this.dirty = true;
+      // ExceptionReturn: "if CurrentMode==Mode_Thread AND NestedActivation == 0 AND SCR.SLEEPONEXIT == '1' then
+      // SleepOnExit()" (Armv7-M B1.5.8, Armv6-M B1.5.8): the core sleeps as after WFI (CPU.run calls wait()) and the
+      // Thread code runs only when no interrupt will come any more (WFI without sources is a NOP here)
+      if (!parent && this.scr & 2) cpu.sleep = 3;
     }
     tl(t0, t1, num, kind) {
       if (this.timeline.length < this.tlLimit) this.timeline.push([t0, t1, num, kind]);
     }
     // ---- rejestry systemowe ----------------------------------------------------------
-    read(a) {
+    /** Read of a system register by an access of `size` bytes (1, 2 or 4; undefined: 4) at address a: the bytes
+     *  from a on (NVIC_IPRn and SHPRn are byte-accessible, Armv7-M B3.4.9, B3.2.10: LDRB of IP[n] gives one priority). */
+    read(a, size) {
+      this.privCheck(a, false);
+      const v = this.read32(a);
+      return v === null || !size || size >= 4 ? v : (v & (size === 1 ? 0xff : 0xffff)) >>> 0;
+    }
+    read32(a) {
       if (a >= 0xe000e100 && a < 0xe000e140) {
         const base = (a - 0xe000e100) * 8 + 16;
         let v = 0;
         for (let i = 0; i < 32; i++) if (this.enabled[base + i]) v |= 1 << i;
         return v >>> 0;
       }
-      if (a >= 0xe000e180 && a < 0xe000e1c0) return this.read(a - 0x80);
+      if (a >= 0xe000e180 && a < 0xe000e1c0) return this.read32(a - 0x80);
       if (a >= 0xe000e200 && a < 0xe000e240) {
         const base = (a - 0xe000e200) * 8 + 16;
         let v = 0;
         for (let i = 0; i < 32; i++) if (this.pending[base + i]) v |= 1 << i;
         return v >>> 0;
       }
-      if (a >= 0xe000e280 && a < 0xe000e2c0) return this.read(a - 0x80);
+      if (a >= 0xe000e280 && a < 0xe000e2c0) return this.read32(a - 0x80);
       if (a >= 0xe000e300 && a < 0xe000e340) {
         const base = (a - 0xe000e300) * 8 + 16;
         let v = 0;
@@ -810,14 +865,36 @@
           return this.vtor;
         case 0xe000ed0c:
           return (0xfa050000 | (this.prigroup << 8)) >>> 0;
+        case 0xe000ed10:
+          return this.scr;
         case 0xe000ef34:
-          return (((this.aspen ? 1 : 0) << 31) | ((this.lspen ? 1 : 0) << 30)) >>> 0;
+          // LSPACT (bit 0): lazy state preservation pending for the most recent extended frame
+          return (((this.aspen ? 1 : 0) << 31) | ((this.lspen ? 1 : 0) << 30) | (this.lazyFrame() ? 1 : 0)) >>> 0;
+        case 0xe000ef38:
+          return this.fpcar;
         default:
           return null;
       }
     }
+    /** The System Control Space (NVIC, SCB, SysTick, FPU) is privileged only: an unprivileged access is a precise
+     *  BusFault, except STIR writes with CCR.USERSETMPEND = 1 (Armv7-M B3.2.1, B3.4.1, B3.3.1, B3.2.8). */
+    privCheck(a, isWrite) {
+      if (a < 0xe000e000 || a >= 0xe000f000) return;
+      const c = this.cpu;
+      if (!c.priv || c.priv() || (isWrite && a === 0xe000ef00 && c.ccr & 2)) return;
+      throw new T.MemFault(
+        'BusFault: ' +
+          (isWrite ? 'zapis do' : 'odczyt z') +
+          ' rejestru systemowego ' +
+          T.hx(a) +
+          ' w trybie nieuprzywilejowanym (CONTROL.nPRIV = 1); NVIC, SCB i SysTick są dostępne tylko w trybie ' +
+          'uprzywilejowanym: zmień je przed obniżeniem uprawnień albo w procedurze obsługi (np. SVC)',
+      );
+    }
     write(a, v, size) {
-      v >>>= 0;
+      this.privCheck(a, true);
+      // STRB / STRH write only their bytes (the value comes unmasked from the register)
+      v = (size === 1 ? v & 0xff : size === 2 ? v & 0xffff : v) >>> 0;
       const bits = (base, fn) => {
         for (let i = 0; i < 32; i++) if (v & (1 << i)) fn(base + i);
       };
@@ -872,7 +949,8 @@
           if (v & 1 && !was) {
             // the count goes on from SYST_CVR; from 0 (after a write to SYST_CVR) the counter reloads SYST_RVR first
             st.start = this.now() + (this.p.stStart || 0) + (st.val ? st.val - st.load : 0);
-            st.next = st.start + st.load + 1;
+            // from 0 with SYST_RVR = 0 it reloads 0 and never counts (Armv7-M B3.3.1)
+            st.next = st.load || st.val ? st.start + st.load + 1 : Infinity;
           }
           if (!(v & 1)) st.next = Infinity;
           this.recalc();
@@ -885,7 +963,13 @@
             const t = this.now();
             if (t >= st.next) this.fire(t);
             st.load = v & 0xffffff;
-            st.start = st.next - (st.load + 1); // later periods start from the new value
+            if (st.next === Infinity) {
+              // stopped at 0 by SYST_RVR = 0: the next cycle reloads the new value
+              if (st.load) {
+                st.start = t;
+                st.next = st.start + st.load + 1;
+              }
+            } else st.start = st.next - (st.load + 1); // later periods start from the new value
             this.recalc();
           } else st.load = v & 0xffffff;
           return true;
@@ -895,7 +979,7 @@
           this.st.flag = 0;
           this.st.val = 0;
           if (this.st.ctrl & 1) {
-            this.st.next = this.st.start + this.st.load + 1;
+            this.st.next = this.st.load ? this.st.start + this.st.load + 1 : Infinity;
             this.recalc();
           }
           return true;
@@ -916,6 +1000,9 @@
             this.prigroup = (v >>> 8) & 7;
             this.dirty = true;
           }
+          return true;
+        case 0xe000ed10:
+          this.scr = v & 0x16;
           return true;
         case 0xe000ef00:
           this.setPend(16 + (v & 0x1ff));

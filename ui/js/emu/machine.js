@@ -84,21 +84,37 @@
   function buildMemory(elf) {
     const mem = new T.Memory();
     const ranges = [];
+    // 0xE0000000 and above: registers of the core (PPB: NVIC, SysTick, DWT…) and of the vendor, no memory
+    // (Armv7-M ARM B3.1, Table B3-1). Contents placed there cannot be loaded; an empty section there (a struct laid
+    // over the registers by the linker script) gets no RAM, so the accesses still reach the modelled registers.
+    const SYS = 0xe0000000;
+    const sysLoad = (a) => {
+      throw new Error(
+        `Segment ELF pod adresem 0x${(a >>> 0).toString(16)} leży w obszarze rejestrów rdzenia (od 0xE0000000), ` +
+          'gdzie nie ma pamięci. Sprawdź adresy w skrypcie linkera.',
+      );
+    };
+    const add = (lo, hi) => {
+      if (lo < SYS) ranges.push([lo, Math.min(hi, SYS)]);
+    };
     for (const p of elf.segments)
       if (p.type === 1 && p.memsz) {
-        if (p.filesz) ranges.push([p.paddr >>> 0, (p.paddr + p.filesz) >>> 0]);
-        ranges.push([p.vaddr >>> 0, (p.vaddr + p.memsz) >>> 0]);
+        if (p.filesz) {
+          if (p.paddr >>> 0 >= SYS) sysLoad(p.paddr);
+          add(p.paddr >>> 0, (p.paddr >>> 0) + p.filesz);
+        }
+        add(p.vaddr >>> 0, (p.vaddr >>> 0) + p.memsz);
       }
-    for (const s of elf.sections)
-      if (s.flags & ELF.SHF_ALLOC && s.size) ranges.push([s.addr >>> 0, (s.addr + s.size) >>> 0]);
+    for (const s of elf.sections) if (s.flags & ELF.SHF_ALLOC && s.size) add(s.addr >>> 0, (s.addr >>> 0) + s.size);
     // initial SP
     const vt = vectorBase(elf);
     let sp0 = 0;
     if (vt !== null) {
       const seg = segFor(elf, vt);
-      if (seg) sp0 = new DataView(elf.u8.buffer, elf.u8.byteOffset).getUint32(seg.offset + (vt - seg.paddr), true);
+      if (seg && vt - seg.paddr + 4 <= seg.filesz)
+        sp0 = new DataView(elf.u8.buffer, elf.u8.byteOffset).getUint32(seg.offset + (vt - seg.paddr), true);
     }
-    if (sp0) ranges.push([(sp0 - 4) >>> 0, sp0 >>> 0]);
+    if (sp0) add((sp0 - 4) >>> 0, sp0 >>> 0);
     ranges.sort((a, b) => a[0] - b[0]);
     const clusters = [];
     for (const r of ranges) {
@@ -108,9 +124,9 @@
       else clusters.push([r[0], r[1]]);
     }
     const regions = clusters.map(([lo, hi]) => {
-      const base = lo & ~0xfff,
-        end = Math.ceil((hi + 0x400) / 0x1000) * 0x1000;
-      return [base >>> 0, (end - base) >>> 0]; // rozmiar modulo 2^32, jak zawsze (obszar do końca przestrzeni)
+      const base = (lo & ~0xfff) >>> 0,
+        end = Math.min(SYS, Math.ceil((hi + 0x400) / 0x1000) * 0x1000);
+      return [base, end - base];
     });
     // druga linia obrony po elf.js (MAX_REGION): emulator trzyma każdy bajt obszarów w pamięci przeglądarki
     const total = regions.reduce((s, r) => s + r[1], 0);
@@ -145,6 +161,36 @@
     for (const p of elf.segments) if (p.type === 1 && p.filesz && (best === null || p.paddr < best)) best = p.paddr;
     return best;
   }
+  /** A memory fault just below the RAM that holds the initial stack, with SP down there too: the stack overflowed
+   *  (the message of the fault alone only gives the address). */
+  function stackHint(halted, mem, sp0, sp) {
+    const m = halted.kind === 'fault' && /spoza mapy pamięci @0x([0-9a-f]+)/i.exec(halted.msg || '');
+    const ram = m && sp0 ? mem.find((sp0 - 4) >>> 0) : null;
+    if (!ram) return halted;
+    const a = parseInt(m[1], 16);
+    if (a >= ram.base || a < ram.base - 0x10000 || sp >>> 0 >= ram.base + 0x100) return halted;
+    return Object.assign({}, halted, {
+      msg:
+        `Przepełnienie stosu: SP (0x${(sp >>> 0).toString(16)}) zszedł poniżej początku RAM ` +
+        `(0x${ram.base.toString(16)}). Zmniejsz tablice lokalne albo głębokość rekurencji. (${halted.msg})`,
+    });
+  }
+  /** Entry point: the reset vector (second word of the vector table). It has to point into the program's memory: an
+   *  image without a vector table at its start gives a word of code as the address, and running from there would
+   *  only execute garbage. */
+  function resetPC(elf, mem) {
+    const vt = vectorBase(elf);
+    const a = vt === null ? 0 : (vt + 4) >>> 0;
+    const r = vt === null ? null : mem.find(a);
+    const pc = r && a + 4 <= r.end ? (mem.r32(a) & ~1) >>> 0 : 0;
+    if (!pc) throw new Error('Brak wektora resetu w ELF');
+    if (!mem.find(pc))
+      throw new Error(
+        `Wektor resetu (0x${pc.toString(16)}) nie wskazuje kodu programu: na początku obrazu nie ma tablicy wektorów ` +
+          '(sekcja .isr_vector). Zbuduj program ze skryptem linkera, który ją tam umieszcza.',
+      );
+    return pc;
+  }
   function loadSegments(elf, mem, initData) {
     for (const p of elf.segments) {
       if (p.type !== 1 || !p.filesz) continue;
@@ -167,7 +213,9 @@
     const GAP = 0x10000; // a longer gap between two functions starts a new cluster
     const regs = [];
     for (const f of F) {
-      const a = f.addr & ~1,
+      // >>> 0: a function at 0x80000000 or above (a damaged symbol) must not become a negative address that merges
+      // with the lowest cluster into one table of billions of entries
+      const a = (f.addr & ~1) >>> 0,
         e = f.addr + f.size;
       const r = regs[regs.length - 1];
       if (r && a <= r.end + GAP) r.end = Math.max(r.end, e);
@@ -1093,16 +1141,14 @@
         cpu.r[i] = v >>> 0;
       });
     } else {
-      const vt = vectorBase(elf);
       cpu.r[13] = sp0;
-      cpu.pc = (mem.r32(vt + 4) & ~1) >>> 0;
+      cpu.pc = resetPC(elf, mem);
       cpu.r[14] = T.MAGIC_RET | 1;
-      if (!cpu.pc) throw new Error('Brak wektora resetu w ELF');
     }
     const t0 = Date.now();
     const halted = cpu.run(opts.maxIns || 50e6);
     res.wallMs = Date.now() - t0;
-    res.halted = halted;
+    res.halted = stackHint(halted, mem, sp0, cpu.r[13]);
     for (const [name, f] of fbufs)
       res.files.push({ name, size: f.size, truncated: f.size > f.bytes.length, text: decodeText(f.bytes) });
     res.cycles = timer.now();
@@ -1208,6 +1254,7 @@
           opts.done(mem);
           inIter = false;
           iters++;
+          iterStart = c.icount;
           break;
         case BK.WRITE:
           c.r[0] = c.r[2]; // printf w funkcji: tekst pominięty
@@ -1231,11 +1278,9 @@
           c.halted = { kind: 'bkpt', imm, pc: c.pc, msg: 'BKPT #' + imm };
       }
     };
-    const vt = vectorBase(elf);
     cpu.r[13] = sp0;
-    cpu.pc = (mem.r32(vt + 4) & ~1) >>> 0;
+    cpu.pc = resetPC(elf, mem);
     cpu.r[14] = T.MAGIC_RET | 1;
-    if (!cpu.pc) throw new Error('Brak wektora resetu w ELF');
     const maxIns = opts.maxIns || Infinity;
     const slice = Math.min(perIter, 1e6);
     let halted = null;
@@ -1248,6 +1293,17 @@
           halted = {
             kind: 'limit',
             msg: `Funkcja nie wróciła po ${Math.round(perIter / 1e6)} mln instrukcji w iteracji ${iters + 1} (pętla bez końca?).`,
+          };
+        // outside the measured function the harness runs a few instructions between iterations (the start-up code
+        // before the first one: data copy, .bss zeroing): a program stuck there must stop too, maxIns is often unset
+        else if (!inIter && cpu.icount - iterStart > 4 * perIter)
+          halted = {
+            kind: 'limit',
+            msg: iters
+              ? `Program nie wrócił do pętli iteracji po ${Math.round((4 * perIter) / 1e6)} mln instrukcji od końca ` +
+                `iteracji ${iters}: funkcja mogła nadpisać pamięć programu (zapis poza bufor?).`
+              : `Program nie doszedł do pierwszej iteracji po ${Math.round((4 * perIter) / 1e6)} mln instrukcji: ` +
+                'start programu (inicjalizacja, konstruktory) się zapętlił.',
           };
         else if (cpu.icount > maxIns)
           halted = { kind: 'limit', msg: `Przekroczono limit ${Math.round(maxIns / 1e6)} mln instrukcji.` };

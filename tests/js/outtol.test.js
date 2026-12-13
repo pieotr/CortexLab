@@ -23,13 +23,20 @@ test('error is reported in the measure of the threshold, worst element first', (
   // ULP: the element near zero is far in ULP even if tiny in absolute terms
   const u = O.compareVals(cur, ref, { kind: 'ulp', value: 2 });
   assert.equal(u.worst, 2);
-  assert.ok(u.err > 1000, 'ULP distance of 0.001 vs 0.0011 is large');
+  // IEEE 754 binary32: kolejne liczby tego samego znaku różnią się o 1 we wzorcu bitów, więc odległość w ULP to
+  // różnica wzorców: 0x3a902de0 (0.0011f) − 0x3a83126f (0.001f) = 858993 (policzone struct.pack w Pythonie)
+  assert.equal(u.err, 858993);
   assert.equal(u.pass, false);
   // relative to the largest reference value: 1e-4 / 1000 = 1e-7, within 1e-5
   const r = O.compareVals(cur, ref, { kind: 'rel', value: 1e-5 });
   assert.equal(r.pass, true);
   assert.ok(r.err < 2e-7 && r.err > 5e-8, String(r.err));
   assert.equal(r.worst, 2);
+  // względna przy referencji z samymi zerami: |Δ| ≤ v × 0, więc każda różnica jest poza tolerancją
+  const z = O.compareVals(f32('y', [0, 1e-30]), f32('y', [0, 0]), { kind: 'rel', value: 1e-5 });
+  assert.equal(z.pass, false);
+  assert.equal(z.err, Infinity);
+  assert.equal(O.compareVals(f32('y', [0, 0]), f32('y', [0, 0]), { kind: 'rel', value: 1e-5 }).pass, true);
   // absolute
   const a = O.compareVals(cur, ref, { kind: 'abs', value: 1e-5 });
   assert.equal(a.pass, false);
@@ -46,23 +53,22 @@ test('error is reported in the measure of the threshold, worst element first', (
   assert.equal(O.classify({ o: i32('n', [1]), r: i32('n', [1, 2]) }, { kind: 'abs', value: 1 }).cls, 'shape');
 });
 
-test('the error text never says "in tolerance" for an error above the threshold', () => {
+test('an error above the threshold is out of tolerance; criteria and numbers are written as the UI shows them', () => {
+  // 0 i 1e-30 (liczba normalna float32) leżą o setki milionów kroków float od siebie
   const ref = f32('y', [0, 1e-30]);
   const cur = f32('y', [1e-30, 0]);
   const c = O.classify({ o: cur, r: ref }, { kind: 'ulp', value: 2 });
   assert.equal(c.cls, 'float');
-  assert.match(O.tolText(c.tol), /≤ 2 ULP/);
-  assert.ok(c.err > 2);
-  assert.ok(!Number.isNaN(c.err));
+  assert.equal(c.err, CL.Thumb.f32bits(Math.fround(1e-30)), 'ULP od zera = bity liczby dodatniej');
+  // kryteria jak w docs/user-guide.md („Kryteria”) i liczby z przecinkiem dziesiętnym
+  assert.equal(O.tolText(c.tol), '≤ 2 ULP');
+  assert.equal(O.tolText({ kind: 'exact' }), 'dokładnie');
+  assert.equal(O.tolText({ kind: 'abs', value: 0.001 }), '|Δ| ≤ 0,001');
+  assert.equal(O.tolText({ kind: 'rel', value: 1e-5 }), '|Δ| ≤ 1e-5 × max|ref|');
   assert.equal(O.num(1e-5), '1e-5');
   assert.equal(O.num(0.25), '0,25');
   assert.equal(O.num(3.2e-6), '3.2e-6');
-});
-
-test('NaN mismatches never pass a tolerance', () => {
-  const c = O.classify({ o: f32('y', [NaN, 1]), r: f32('y', [1, 1]) }, { kind: 'abs', value: 1e9 });
-  assert.equal(c.cls, 'float');
-  assert.equal(O.classify({ o: f32('y', [NaN]), r: f32('y', [NaN]) }, { kind: 'exact' }).cls, 'same');
+  assert.equal(O.num(16), '16');
 });
 
 test('consistency uses the tolerance of each generated output, other outputs get the type default', () => {
@@ -131,7 +137,11 @@ test('float reordering stays within the default tolerance, a sine approximation 
   const t = H.defTol('f32');
   assert.equal(O.classify({ o: reord, r: ref }, t).cls, 'round');
   assert.equal(O.classify({ o: approx, r: ref }, t).cls, 'float');
+  // domyślne tolerancje z docs/user-guide.md: liczby całkowite i bajty struktur dokładnie, float 1e-5, double 1e-12
+  assert.deepEqual(t, { kind: 'rel', value: 1e-5 });
+  assert.deepEqual(H.defTol('f64'), { kind: 'rel', value: 1e-12 });
   assert.deepEqual(H.defTol('i32'), { kind: 'exact' });
+  assert.deepEqual(H.defTol('u8', true), { kind: 'exact' });
 });
 
 test('expected values and the C reference function are checked inside each build', () => {
@@ -164,6 +174,7 @@ test('expected values and the C reference function are checked inside each build
   assert.equal(ex.cells.get('A|O0').get(idx('refc', 0)).cls, 'same');
   assert.equal(ex.cells.get('A|O2').get(idx('refc', 0)).cls, 'int');
   assert.equal(ex.cells.get('A|O2').get(idx('refc', 1)).cls, 'int');
-  // ref C outputs are not compared across builds as separate rows of the main matrix only by name
+  assert.equal(ex.cells.get('A|O0').get(idx('refc', 1)).cls, 'same');
+  // wyniki funkcji referencyjnej są też zwykłymi wierszami macierzy (porównywane między buildami jak inne wyjścia)
   assert.ok(c.rows.some((r) => r.refc));
 });

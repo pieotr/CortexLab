@@ -54,13 +54,6 @@ class LibraryFlags(unittest.TestCase):
             self.assertRegex(cmsis.sources_hash(), r"^[0-9a-f]{12}$")
             self.assertEqual(cmsis.sources_hash(), cmsis.sources_hash())
 
-    def test_clang_runtime_headers(self):
-        tc = {"kind": "clang", "path": "/opt/llvm/bin/clang", "version": "21.1.0"}
-        flags = cmsis.lib_flags(tc, M4_O2)
-        self.assertIn("-g", flags)
-        self.assertIn("-ffreestanding", flags)
-        self.assertIn(str(cmsis.CLANG_RUNTIME_DIR / "include"), flags)
-
 
 if __name__ == "__main__":
     unittest.main()

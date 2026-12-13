@@ -1,6 +1,7 @@
 'use strict';
-// Wydajność bez zmiany wyników (4.0): parametry modelu czasu jako zwykły obiekt (szybki dostęp), bardzo wiele pomiarów
-// jednego benchmarku, profil funkcji po skrócie w pętli instrukcji, błędy sieci przy rozmowie z helperem.
+// CL.Runner (ui/js/app/runner.js): analiza ELF w emulatorze (R.analyze, analyzeAsync w puli wątków), bardzo wiele
+// pomiarów jednego benchmarku, profil i wyjścia, komunikaty o błędach programu, ślad potoku w formie dla wątku,
+// błędy sieci przy rozmowie z helperem.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -17,7 +18,7 @@ const HAVE_LLD = ['llvm-mc', 'ld.lld'].every((c) => spawnSync(c, ['--version'], 
 
 /** ELF z kodu asemblera Thumb (tablica wektorów: domyślnie tylko SP i _start). */
 function linkElf(asm, vec) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-v4perf-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-runner-'));
   const file = (n) => path.join(dir, n);
   try {
     fs.writeFileSync(
@@ -35,23 +36,6 @@ function linkElf(asm, vec) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
-
-test('Timer: the core parameters are a plain copy (same values, the core table untouched)', () => {
-  for (const id of Object.keys(TM.CORES)) {
-    const own = Object.assign({}, TM.CORES[id], { clockMHz: 99, mem: { ws: 7 } });
-    const t = new TM.Timer(own);
-    const want = Object.assign({}, TM.CORES[id], own);
-    want.mem = Object.assign({}, TM.CORES[id].mem, own.mem);
-    assert.deepEqual(t.p, want, id);
-    assert.notEqual(t.p, own);
-    assert.notEqual(t.p.mem, TM.CORES[id].mem);
-    assert.equal(TM.CORES[id].mem.ws === 7, false, 'CORES unchanged');
-    // dwa timery tego samego rdzenia nie dzielą obiektu parametrów
-    const u = new TM.Timer(TM.CORES[id]);
-    u.p.clockMHz = 1;
-    assert.notEqual(new TM.Timer(TM.CORES[id]).p.clockMHz, 1);
-  }
-});
 
 test('groupBenches: 200 000 measurements of one benchmark (no argument limit of Math.min)', () => {
   const benches = [];

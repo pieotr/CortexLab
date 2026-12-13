@@ -66,6 +66,13 @@ test('single precision flushes subnormals, VABS does not', { skip }, () => {
   });
   assert.deepEqual(q32(c, 2), [0, 0x80000000, 0x3f800000, 0x00800000]);
   assert.deepEqual(q32(c, 3), [0x00000001, 0x00400000, 0x3f800000, 0x00800000]);
+  // the operand itself is flushed (FPUnpack with FZ = 1), not only the result: 2^-149 * 2^24 = 2^-125 is a normal
+  // number, but the flushed operand gives +0 (StandardFPSCRValue: FZ = 1, DDI0553B.z)
+  const m = run('vmul.f32 q2, q0, q1', (c) => {
+    setQ(c, 0, [0x00000001, 0x80000001, 0x00400000, 0x3f800000]);
+    setQ(c, 1, [0x4b800000, 0x4b800000, 0x4b800000, 0x4b800000]);
+  });
+  assert.deepEqual(q32(m, 2), [0, 0x80000000, 0, 0x4b800000]);
 });
 
 test('tail-predicated loop (DLSTP/LETP) processes exactly n elements', { skip }, () => {
@@ -245,3 +252,31 @@ test('VCTP: bit 0 is fixed to 1 (DDI0553B.z VCTP T1); with bit 0 = 0 the word is
   const ok = CL.Thumb.d32(0xf010, 0xe801, 0x08000000, false);
   assert.equal(CL.Thumb.insText(ok), 'vctp.16 r0');
 });
+
+test(
+  'VCTP: elements with index < Rn are active, in byte lanes of P0; inside a VPT block ANDed (DDI0553B.z VCTP)',
+  {
+    skip,
+  },
+  () => {
+    // pseudocode: elements = UInt(R[n]); mask bit of each byte of element e = (e < elements), then the VPT predicate
+    const p0 = (asm, rn) =>
+      run(`${asm}\nvmrs r1, p0`, (c) => {
+        c.r[0] = rn;
+      }).r[1] >>> 0;
+    assert.equal(p0('vctp.8 r0', 5), 0x001f);
+    assert.equal(p0('vctp.16 r0', 7), 0x3fff);
+    assert.equal(p0('vctp.32 r0', 3), 0x0fff);
+    assert.equal(p0('vctp.64 r0', 1), 0x00ff);
+    assert.equal(p0('vctp.32 r0', 0), 0);
+    assert.equal(p0('vctp.32 r0', 4), 0xffff);
+    assert.equal(p0('vctp.8 r0', 0xffffffff), 0xffff, 'UInt: a negative-looking count is large');
+    // VCTPT in a VPT block: the result keeps only lanes that the block's predicate has active
+    const t = run('vpt.i32 eq, q0, q1\nvctpt.32 r0\nvmrs r1, p0', (c) => {
+      c.r[0] = 3;
+      setQ(c, 0, [1, 2, 3, 4]);
+      setQ(c, 1, [1, 0, 3, 4]); // lanes 0, 2, 3 equal
+    });
+    assert.equal(t.r[1] >>> 0, 0x0f0f);
+  },
+);

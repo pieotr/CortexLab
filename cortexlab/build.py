@@ -8,7 +8,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import cmsis
+from . import cmsis, validate
 from .cores import CORES
 from .flags import cpu_flags, filter_project_flags, opt_flags
 from .jobs import POOL, Job
@@ -32,6 +32,19 @@ _GCC_NO_CXX_NOTE = (
     "libstdc++-arm-none-eabi-newlib albo użyj GCC ze STM32CubeIDE, STM32CubeCLT, Arm GNU Toolchain lub "
     "przycisku „Pobierz GCC”."
 )
+_CLANG_LIBC_NOTE = (
+    "clang w CortexLab nie ma biblioteki C (newlib): są tylko nagłówki kompilatora (stdint.h, stddef.h, stdbool.h, "
+    "float.h, limits.h, arm_acle.h…) i minimalne string.h oraz math.h (sqrtf, fabsf, sinf, cosf). Kod z printf, "
+    "plikami, malloc i resztą biblioteki C buduj z GCC."
+)
+#: C library headers that clang builds do not have (clang's own stdint.h, inttypes.h… need them too).
+_LIBC_HEADER_RE = re.compile(
+    r"'(assert|complex|ctype|errno|fenv|inttypes|locale|malloc|setjmp|signal|stdio|stdlib|strings|time|uchar|unistd|"
+    r"wchar|wctype|sys/\w+)\.h' file not found"
+)
+#: GNU ld 2.39+ warns about the CortexLab linker script itself (constructors keep .init_array in FLASH next to code):
+#: the warning says nothing about the user's code, so the log leaves it out.
+_RWX_WARNING_RE = re.compile(r"^.*warning: .*has a LOAD segment with RWX permissions\s*$", re.M)
 _UNDEFINED_RE = re.compile(r"undefined reference to [`'\"]([^`'\"\n]+)[`'\"]|undefined symbol: ([^\n]+)")
 
 
@@ -196,6 +209,8 @@ def build_bench(
             if code != 0:
                 if clang_cxx and is_cxx(name) and "file not found" in out:
                     log.append(_CLANG_CXX_NOTE)
+                elif tc["kind"] == "clang" and not is_cxx(name) and _LIBC_HEADER_RE.search(out):
+                    log.append(_CLANG_LIBC_NOTE)
                 return {"ok": False, "stage": "compile", "log": "\n".join(log), "cmds": cmds}
             objs.append(obj)
 
@@ -222,6 +237,7 @@ def build_bench(
         cmd = [driver, *link, *objs, *extra_objs, *cxx_libs, "-lm", "-o", str(elf)]
     code, out, _ = run(cmd)
     cmds.append(quote_cmd(cmd))
+    out = _RWX_WARNING_RE.sub("", out)
     if out.strip():
         log.append("[link] " + out.strip())
     if code != 0:
@@ -265,8 +281,38 @@ def make_stubs(names: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def check_fragment_request(req: dict) -> None:
+    """``RequestError`` with a Polish message when a field of a build request has the wrong type or two variants
+    (configurations) share an identifier: they would share a folder, and one build would overwrite the other."""
+    variants = validate.items(req, "variants", "wariantów")
+    configs = validate.items(req, "configs", "konfiguracji")
+    twins = {
+        "wariantu": "Dwa warianty mają ten sam identyfikator „{}”: jeden nadpisałby pliki i wyniki drugiego. "
+        "Usuń jeden z nich.",
+        "konfiguracji": "Dwie konfiguracje mają ten sam identyfikator „{}” (te same opcje). Usuń jedną z nich.",
+    }
+    for kind, entries in (("wariantu", variants), ("konfiguracji", configs)):
+        seen: set[str] = set()
+        for entry in entries:
+            ident = validate.ident(entry.get("id"), kind)
+            if ident in seen:
+                raise validate.RequestError(twins[kind].format(ident))
+            seen.add(ident)
+            if kind == "wariantu":
+                validate.files(entry.get("files"), f"wariantu „{ident}”")
+                only = entry.get("only")
+                if only is not None and not isinstance(only, list):
+                    raise validate.RequestError(
+                        f"Pole „only” wariantu „{ident}” musi być listą konfiguracji. " + validate.FIX_FILE
+                    )
+            else:
+                validate.optional_text(entry, "flags", f"konfiguracji „{ident}”")
+    validate.files(req.get("shared"), "wspólne")
+
+
 def fragment_build(job: Job, req: dict) -> dict:
     """Build every (variant × configuration) pair of code typed into the UI."""
+    check_fragment_request(req)
     tc = get_toolchain(req.get("toolchain"))
     variants, configs = req["variants"], req["configs"]
     root = WORK_DIR / "jobs" / job.id
@@ -287,7 +333,9 @@ def fragment_build(job: Job, req: dict) -> dict:
         src_dir = vdir / "src"
         src_dir.mkdir(parents=True, exist_ok=True)
         sources = []
-        files = dict(list(variant["files"].items()) + shared)  # a shared file replaces a variant file of that name
+        files = dict(
+            list((variant.get("files") or {}).items()) + shared
+        )  # a shared file replaces a variant file of that name
         names = sanitize_names(files, limit=_SRC_NAME_LIMIT)
         for fname, code in files.items():
             path = src_dir / names[fname]

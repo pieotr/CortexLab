@@ -1,6 +1,7 @@
 'use strict';
 // Floating-point and memory-ordering corner cases of the emulator. Expected values were checked against
-// qemu-arm -cpu cortex-m55.
+// qemu-arm -cpu cortex-m55 and again (2026-12-12) by hand against the Arm pseudocode, with exact rational
+// arithmetic where rounding matters.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CL, HAVE_LLVM_MC, assemble } = require('./helpers.js');
@@ -44,6 +45,7 @@ test('VFNMS.F32 rounds once (no double rounding through a double)', { skip }, ()
     c.s[26] = 0x3fc00000;
     c.s[20] = 0xdd944927;
   });
+  // exact -s30 + s26 * s20 rounded once; rounding the product to a double first gives 0xddde6dba
   assert.equal(hex(c.s[30]), '0xddde6dbb');
 });
 
@@ -52,48 +54,26 @@ test('VRINTN/VRINTX keep the sign of a negative value rounded to zero', { skip }
   assert.equal(hex(run('vrintx.f32 s1, s0', (c) => (c.s[0] = 0x80003e00)).s[1]), '0x80000000');
 });
 
-test(
-  'NaN results follow FPSCR.DN = 0: default NaN is positive, signalling NaNs win and are quietened',
-  { skip },
-  () => {
-    const add = (a, b) =>
-      hex(
-        run('vadd.f32 s2, s0, s1', (c) => {
-          c.s[0] = a;
-          c.s[1] = b;
-        }).s[2],
-      );
-    assert.equal(add(0x7f800000, 0xff800000), '0x7fc00000'); // inf + -inf
-    assert.equal(add(0xffc00000, 0x7fa00000), '0x7fe00000'); // quiet NaN first, signalling NaN second
-    // VMLS negates the product, NaN included
-    const c = run('vmls.f32 s2, s0, s1', (c) => {
-      c.f[0] = 1;
-      c.s[1] = 0xffc00000;
-      c.f[2] = 1;
-    });
-    assert.equal(hex(c.s[2]), '0x7fc00000');
-    // half precision propagates the payload; conversions keep it
-    const h = run('vfma.f16 s2, s0, s1', (c) => {
-      c.s[0] = 0xffff;
-      c.s[1] = 0x3c00;
-      c.s[2] = 0x3c00;
-    });
-    assert.equal(hex(h.s[2]), '0xffff');
-    assert.equal(hex(run('vcvtb.f32.f16 s1, s0', (c) => (c.s[0] = 0xffff)).s[1]), '0xffffe000');
-    // VMAXNM: a signalling NaN is not ignored
-    const m = run('vmaxnm.f32 s2, s0, s1', (c) => {
-      c.s[0] = 0x7fa00000;
-      c.f[1] = 1;
-    });
-    assert.equal(hex(m.s[2]), '0x7fe00000');
-    // MVE arithmetic uses the default NaN (StandardFPSCRValue)
-    const v = run('vfma.f32 q0, q1, q2', (c) => {
-      c.f[4] = 1;
-      c.s[8] = 0x7fffffff;
-    });
-    assert.equal(hex(v.s[0]), '0x7fc00000');
-  },
-);
+// Scalar single precision NaN rules (inf - inf, signalling NaN first and quietened, VMLS negating a NaN product,
+// VMAXNM with a signalling NaN) are in fpexc.test.js with the same inputs and the FPSCR flags; here only what that
+// file does not run: half-precision arithmetic and MVE.
+test('NaN payloads: half-precision VFMA and VCVTB keep them, MVE arithmetic returns the default NaN', { skip }, () => {
+  // half precision (Armv8.1-M FPMulAdd with N = 16, FPSCR.DN = 0): the quiet NaN operand is the result
+  const h = run('vfma.f16 s2, s0, s1', (c) => {
+    c.s[0] = 0xffff;
+    c.s[1] = 0x3c00;
+    c.s[2] = 0x3c00;
+  });
+  assert.equal(hex(h.s[2]), '0xffff');
+  // FPConvert half -> single: payload shifted left by 13, sign kept
+  assert.equal(hex(run('vcvtb.f32.f16 s1, s0', (c) => (c.s[0] = 0xffff)).s[1]), '0xffffe000');
+  // MVE floating point uses StandardFPSCRValue() (DN = 1): a quiet NaN operand gives 0x7fc00000
+  const v = run('vfma.f32 q0, q1, q2', (c) => {
+    c.f[4] = 1;
+    c.s[8] = 0x7fffffff;
+  });
+  assert.equal(hex(v.s[0]), '0x7fc00000');
+});
 
 test('VCVT between f64 and fixed point', { skip }, () => {
   const a = run('vcvt.f64.s32 d0, d0, #16', (c) => {
@@ -121,28 +101,50 @@ test('load-acquire / store-release (Armv8-M)', { skip }, () => {
   assert.deepEqual([c.r[3], c.r[4], c.r[5]], [9, 9, 0]);
 });
 
-test('LDRD, LDM and VLDR need aligned addresses on every core', { skip }, () => {
-  for (const asm of ['ldrd r2, r3, [r1]', 'ldm r1, {r2, r3}', 'vldr s0, [r1]', 'vldrw.u32 q0, [r1]']) {
-    const c = run(asm, (c) => (c.r[1] = 0x20000102));
-    assert.equal(c.halted.kind, 'fault', asm);
-    assert.match(c.halted.msg, /niewyrównany/, asm);
+test('LDRD, LDM, LDREX and VLDR need aligned addresses on every core; LDR/LDRH/STR only on Armv6-M', { skip }, () => {
+  // Armv7-M ARM (DDI0403E) A3.2.1: LDRD/STRD, LDM/STM, LDREX/STREX and VLDR/VSTR/VLDM/VSTM always fault (UsageFault,
+  // UFSR.UNALIGNED); LDR/LDRH/STR(H) are unaligned-capable while CCR.UNALIGN_TRP = 0 (its reset value, B3.2.8).
+  // Armv8-M (DDI0553B) B7.6 the same, MVE VLDRW needs word alignment. Armv6-M (DDI0419E) A3.2, B3.2.8: CCR.UNALIGN_TRP
+  // reads as one, every unaligned access is a HardFault.
+  const at = (core, asm) =>
+    run(
+      asm,
+      (c) => {
+        c.isa = CL.Thumb.isaOf(CL.Timing.CORES[core]);
+        if (!CL.Timing.CORES[core].mve) c.noMve();
+        c.resetCcr();
+        c.r[1] = 0x20000102;
+      },
+      { m0: 'v6m', m3: 'v7m', m4: 'v7em', m7: 'v7em', m33: 'v8m', m55: 'v81m' }[core],
+    );
+  const always = ['ldrd r2, r3, [r1]', 'ldm r1, {r2, r3}', 'ldrex r2, [r1]'];
+  for (const [core, extra] of [
+    ['m3', []],
+    ['m4', ['vldr s0, [r1]']],
+    ['m7', ['vldr d0, [r1]']],
+    ['m33', ['vldr s0, [r1]', 'lda r2, [r1]']],
+    ['m55', ['vldr s0, [r1]', 'vldrw.u32 q0, [r1]']],
+  ]) {
+    for (const asm of [...always, ...extra]) {
+      const c = at(core, asm);
+      assert.equal(c.halted.kind, 'fault', `${core} ${asm}`);
+      assert.match(c.halted.msg, /^UsageFault \(UNALIGNED\)/, `${core} ${asm}`);
+    }
+    for (const asm of ['ldr r2, [r1]', 'ldrh r2, [r1, #1]', 'str r2, [r1]'])
+      assert.equal(at(core, asm).halted.kind, 'bkpt', `${core} ${asm}: unaligned access allowed`);
   }
-  // a plain LDR may be unaligned on ARMv7-M and later
-  const ok = run('ldr r2, [r1]', (c) => (c.r[1] = 0x20000102));
-  assert.equal(ok.halted.kind, 'bkpt');
+  for (const asm of ['ldr r2, [r1]', 'str r2, [r1]', 'adds r1, #1\nldrh r2, [r1]']) {
+    const c = at('m0', asm);
+    assert.equal(c.halted.kind, 'fault', `m0 ${asm}`);
+    assert.match(c.halted.msg, /^HardFault/, `m0 ${asm}`);
+  }
 });
 
 // ---- regression tests; expected values checked in qemu-arm -cpu cortex-m55 / cortex-m4 (QEMU 10, linux-user)
 
 test('VCVTB/VCVTT between half and single/double precision follow FPSCR.AHP', { skip }, () => {
   const ahp = 0x04000000;
-  const toHalf = run('vmsr fpscr, r0\nvcvtb.f16.f32 s0, s4\nvcvtt.f16.f32 s0, s5\nvcvtb.f16.f32 s1, s6', (c) => {
-    c.r[0] = ahp;
-    c.s[4] = 0x7f800000; // +inf -> 0x7fff
-    c.s[5] = 0xffc00000; // NaN -> -0 (sign kept)
-    c.s[6] = 0x48000000; // 131072 overflows the alternative format -> 0x7fff
-  });
-  assert.deepEqual([hex(toHalf.s[0]), hex(toHalf.s[1] & 0xffff)], ['0x80007fff', '0x7fff']);
+  // single -> half with AHP (inf, NaN, overflow) is in fpexc.test.js with the same inputs and the flags
   const fromHalf = run('vmsr fpscr, r0\nvcvtb.f32.f16 s0, s4\nvcvtt.f32.f16 s1, s4\nvcvtb.f64.f16 d1, s5', (c) => {
     c.r[0] = ahp;
     c.s[4] = 0xffff7c00; // 0x7c00 = 65536, 0xffff = -131008
@@ -199,4 +201,17 @@ test('FLDMX/FSTMX (odd imm8): address and writeback move by imm8 * 4, imm8 DIV 2
   );
   assert.equal(hex(c.r[1]), '0x20000514', 'IA: R[n] + 20');
   assert.deepEqual([c.s[4], c.s[5], c.s[6], c.s[7]], [5, 6, 7, 8]);
+});
+
+test('VCVTA.S32/U32.F16 rounds to nearest with ties away from zero', { skip }, () => {
+  const cvt = (asm, h) => run(asm, (c) => (c.s[0] = h)).s[1] | 0;
+  // qemu-arm -cpu cortex-m55: -4.586 -> -5, 2.5 -> 3, -2.5 -> -3, 0.5 -> 1
+  assert.equal(cvt('vcvta.s32.f16 s1, s0', 0xc496), -5);
+  assert.equal(cvt('vcvta.s32.f16 s1, s0', 0x4100), 3);
+  assert.equal(cvt('vcvta.s32.f16 s1, s0', 0xc100), -3);
+  assert.equal(cvt('vcvta.u32.f16 s1, s0', 0x3800), 1);
+  // the other modes were right and stay so: N ties to even, P up, M down
+  assert.equal(cvt('vcvtn.s32.f16 s1, s0', 0x4100), 2);
+  assert.equal(cvt('vcvtp.s32.f16 s1, s0', 0xc496), -4);
+  assert.equal(cvt('vcvtm.s32.f16 s1, s0', 0x4100), 2);
 });

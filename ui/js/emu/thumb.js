@@ -325,64 +325,11 @@
   /** Result with zero sign fixed: rounding a negative value to zero gives -0. */
   const keepSign = (r, x) => (r === 0 && (x < 0 || Object.is(x, -0)) ? -0 : r);
 
-  // ---- fused multiply-add
+  // ---- exact arithmetic helpers (FP exceptions below): a double as an integer mantissa and exponent
   const FMA_D = new Float64Array(1),
     FMA_W = new Uint32Array(FMA_D.buffer);
-  /** x + y rounded to odd: a later rounding to a narrower format gives the correctly rounded sum. */
-  function addOdd(x, y) {
-    const s = x + y;
-    if (!Number.isFinite(s)) return s;
-    const bb = s - x,
-      err = x - (s - bb) + (y - bb);
-    if (err === 0) return s;
-    FMA_D[0] = s;
-    if (FMA_W[0] & 1) return s;
-    // s is even and inexact: the odd neighbour lies towards the exact value
-    if (s > 0 === err > 0) {
-      FMA_W[0] = (FMA_W[0] + 1) >>> 0;
-      if (FMA_W[0] === 0) FMA_W[1]++;
-    } else {
-      if (FMA_W[0] === 0) FMA_W[1]--;
-      FMA_W[0] = (FMA_W[0] - 1) >>> 0;
-    }
-    return FMA_D[0];
-  }
-  /** a*b + c for f32/f16 operands (the product is exact in a double), rounded to odd. */
-  function fmaOdd(a, b, c) {
-    return addOdd(a * b, c);
-  }
   const SPLIT = 134217729; // 2^27 + 1 (Veltkamp)
-  /** Correctly rounded fused a*b + c in double precision. */
-  function fma64(a, b, c) {
-    const p = a * b;
-    if (!Number.isFinite(a) || !Number.isFinite(b)) return p + c;
-    if (!Number.isFinite(c)) return c;
-    if (a === 0 || b === 0) return p + c; // the product is exact (a signed zero)
-    if (c === 0) {
-      if (Number.isFinite(p) && Math.abs(p) >= 2 ** -969) return p;
-      return fma64Big(a, b, c);
-    }
-    const ap = Math.abs(p);
-    if (
-      !(ap >= 2 ** -969 && ap < 2 ** 1000) ||
-      Math.abs(a) > 2 ** 995 ||
-      Math.abs(b) > 2 ** 995 ||
-      Math.abs(c) > 2 ** 1020
-    )
-      return fma64Big(a, b, c);
-    // Boldo & Melquiond: exact product (p, e), TwoSum(c, p), the low parts added with rounding to odd
-    let t = SPLIT * a;
-    const ah = t - (t - a),
-      al = a - ah;
-    t = SPLIT * b;
-    const bh = t - (t - b),
-      bl = b - bh;
-    const e = ah * bh - p + ah * bl + al * bh + al * bl;
-    const th = c + p,
-      bb = th - c,
-      tl = c - (th - bb) + (p - bb);
-    return th + addOdd(tl, e);
-  }
+  /** A finite double x as [m, e] with x = m * 2^e exactly (m a BigInt with the sign). */
   function decompose(x) {
     FMA_D[0] = x;
     const hi = FMA_W[1],
@@ -390,35 +337,6 @@
     let m = (BigInt(hi & 0xfffff) << 32n) | BigInt(FMA_W[0]);
     if (be) m |= 1n << 52n;
     return [hi >>> 31 ? -m : m, be ? be - 1075 : -1074];
-  }
-  /** Exact fallback (overflowing or subnormal intermediates): a, b finite and non-zero, c finite. */
-  function fma64Big(a, b, c) {
-    const [ma, ea] = decompose(a),
-      [mb, eb] = decompose(b);
-    let m = ma * mb,
-      e = ea + eb;
-    if (c !== 0) {
-      const [mc, ec] = decompose(c),
-        e0 = Math.min(e, ec);
-      m = (m << BigInt(e - e0)) + (mc << BigInt(ec - e0));
-      e = e0;
-    }
-    if (m === 0n) return 0;
-    const neg = m < 0n;
-    if (neg) m = -m;
-    let shift = m.toString(2).length - 53;
-    if (e + shift < -1074) shift = -1074 - e;
-    if (shift > 0) {
-      const sh = BigInt(shift),
-        q = m >> sh,
-        r = m - (q << sh),
-        half = 1n << (sh - 1n);
-      m = q + (r > half || (r === half && q & 1n) ? 1n : 0n);
-      e += shift;
-    }
-    const x = Number(m),
-      res = e > 1023 ? x * 2 ** (e - 1023) * 2 ** 1023 : x * 2 ** e;
-    return neg ? -res : res;
   }
 
   // ---- FP exceptions, rounding modes, flush-to-zero and default NaN (scalar FP)
@@ -2254,6 +2172,25 @@
       regs = maskRegs(list),
       cnt = regs.length;
     if (!list) return undef(ins, 'UNPREDICTABLE: pusta lista rejestrów');
+    // Armv7-M A7.7.40, A7.7.41, A7.7.99 (LDM, LDMDB, POP) and A7.7.159, A7.7.160, A7.7.101 (STM, STMDB, PUSH),
+    // encoding T2/T1 (32-bit): Rn = PC, SP in the list (PC too in a store), both PC and LR in a load, fewer than two
+    // registers and writeback with the base in the list are UNPREDICTABLE (QEMU: UNDEFINED); GNU as and LLVM write
+    // one register as LDR/STR
+    const bad =
+      n === 15
+        ? 'Rn = PC'
+        : hw2 & 0x2000
+          ? 'SP na liście rejestrów'
+          : !L && hw2 & 0x8000
+            ? 'PC na liście rejestrów zapisu'
+            : L && (hw2 & 0xc000) === 0xc000
+              ? 'PC i LR na liście rejestrów'
+              : cnt < 2
+                ? 'jeden rejestr na liście (jeden rejestr ładuje i zapisuje LDR/STR)'
+                : W && hw2 & (1 << n)
+                  ? 'rejestr bazowy na liście przy zapisie zwrotnym (!)'
+                  : '';
+    if (bad) return undef(ins, 'UNPREDICTABLE: ' + bad);
     const ia = op === 1;
     ins.n = cnt;
     ins.ar = [n];
@@ -4692,7 +4629,9 @@
           if (this.sysWrite) this.sysWrite(a, w.v, size);
           return 0;
         }
-        return this.sysRead ? this.sysRead(a, size) >>> 0 : 0;
+        // LDRB / LDRH get only the addressed bytes (e.g. one NVIC_IPRn priority, CMSIS NVIC_GetPriority)
+        const v = this.sysRead ? this.sysRead(a, size) >>> 0 : 0;
+        return size === 1 ? v & 0xff : size === 2 ? v & 0xffff : v;
       }
       if (a >= 0x40000000 && a < 0x60000000) {
         this.periph++;
@@ -5044,6 +4983,18 @@
       const k = (a & 0xfff) >>> 1;
       let ins = pg[k];
       if (ins !== null) return ins;
+      // The Peripheral area (0x40000000-0x5FFFFFFF) and the System area (0xE0000000 and up) are Execute Never in the
+      // default memory map (Armv7-M B3.1 Table B3-1, Armv6-M B3.1, Armv8-M B8.2): an instruction fetch there faults
+      // (MemManage IACCVIOL, HardFault without its handler; Armv6-M: HardFault) instead of executing register values
+      if ((a >>> 29 === 2 || a >>> 0 >= 0xe0000000) && !this.mem.find(a))
+        throw new MemFault(
+          (this.isa.t2 ? 'MemManage (IACCVIOL)' : 'HardFault') +
+            ': pobranie instrukcji spod adresu ' +
+            hx(a) +
+            ' w obszarze ' +
+            (a >>> 29 === 2 ? 'peryferiów' : 'rejestrów systemowych') +
+            ', z którego nie wolno wykonywać kodu (Execute Never); sprawdź wskaźnik do funkcji albo adres powrotu',
+        );
       const hw = this.mem.r16(a);
       if (hw >>> 11 >= 0x1d) ins = d32(hw, this.mem.r16(a + 2), a, inIT, this.isa);
       else ins = d16(hw, a, inIT, this.isa);
@@ -5249,8 +5200,6 @@
       nanChained,
       nanMinMax,
       nanConvert,
-      fmaOdd,
-      fma64,
       keepSign,
       // FPSCR exceptions, rounding modes, flush-to-zero and default NaN (scalar half precision in mve.js, tests)
       FMT16,

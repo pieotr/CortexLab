@@ -86,6 +86,16 @@ class SettingsFile(unittest.TestCase):
         self.file.write_text("[1, 2]", encoding="utf-8")
         self.assertEqual(settings.load()["custom_toolchains"], [])
 
+    def test_settings_that_cannot_be_saved_are_reported(self):
+        target = Path(self.tmp.name) / "no_such_folder" / "cortexlab_config.json"
+        with (
+            mock.patch.object(settings, "CONFIG_FILE", target),
+            mock.patch("builtins.print"),
+            self.assertRaisesRegex(RuntimeError, "Nie mogę zapisać"),
+            settings.edit() as cfg,
+        ):
+            cfg["default_toolchain"] = "gcc:x"
+
 
 if __name__ == "__main__":
     unittest.main()

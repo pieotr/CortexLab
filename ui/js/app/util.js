@@ -26,22 +26,32 @@
     return Number(n).toLocaleString('pl-PL', { minimumFractionDigits: d, maximumFractionDigits: d });
   };
   U.fmtB = (n) => (n == null ? '–' : n >= 10240 ? U.fmt(n / 1024, 1) + ' KiB' : U.fmt(n) + ' B');
-  U.fmtCyc = (n) =>
-    n == null ? '–' : n >= 1e6 ? U.fmt(n / 1e6, 2) + ' M' : n >= 1e4 ? U.fmt(n / 1e3, 1) + ' k' : U.fmt(n);
+  // Jednostkę wybiera liczba po zaokrągleniu do pokazanych miejsc: 9,996 µs to „10,0 µs”, a 999,96 µs to „1,00 ms”
+  // (nie „10,00 µs” ani „1000,0 µs”). toFixed zaokrągla tak samo jak U.fmt (połówki w górę).
+  const atLeast = (x, d, lim) => +x.toFixed(d) >= lim;
+  U.fmtCyc = (n) => {
+    if (n == null) return '–';
+    if (atLeast(n / 1e3, 1, 1000)) return U.fmt(n / 1e6, 2) + ' M';
+    return atLeast(n, 0, 1e4) ? U.fmt(n / 1e3, 1) + ' k' : U.fmt(n);
+  };
   U.fmtUs = (cyc, mhz) => {
     if (cyc == null) return '–';
     const us = cyc / mhz;
-    return us >= 1000 ? U.fmt(us / 1000, 2) + ' ms' : U.fmt(us, us < 10 ? 2 : 1) + ' µs';
+    if (atLeast(us, 1, 1000)) return U.fmt(us / 1000, 2) + ' ms';
+    return U.fmt(us, atLeast(us, 2, 10) ? 1 : 2) + ' µs';
   };
   /** Częstotliwość: Hz, kHz albo MHz (13,7 MHz zamiast 13 714,3 kHz). */
-  U.fmtHz = (hz) =>
-    hz >= 1e6 ? U.fmt(hz / 1e6, 1) + ' MHz' : hz >= 1e3 ? U.fmt(hz / 1e3, 1) + ' kHz' : U.fmt(hz, 0) + ' Hz';
+  U.fmtHz = (hz) => {
+    if (atLeast(hz / 1e3, 1, 1000)) return U.fmt(hz / 1e6, 1) + ' MHz';
+    return atLeast(hz, 0, 1e3) ? U.fmt(hz / 1e3, 1) + ' kHz' : U.fmt(hz, 0) + ' Hz';
+  };
   U.pct = (a, b) => (b ? U.fmt((100 * a) / b, 1) + '%' : '–');
-  /** Odmiana po liczebniku: 1 → one, 2–4 (bez 12–14, 112–114…) → few, reszta → many. Samo słowo, bez liczby. */
+  /** Odmiana po liczebniku: 1 → one, 2–4 (bez 12–14, 112–114…) → few, reszta → many. Samo słowo, bez liczby.
+   *  Liczba niecałkowita jak w U.fmt(n) bez miejsc po przecinku: słowo pasuje do pokazanej, zaokrąglonej (2,5 → „3 cykle”). */
   U.plw = (n, one, few, many) => {
-    const a = Math.abs(n);
+    const a = Math.round(Math.abs(n));
     if (a === 1) return one;
-    return Number.isInteger(a) && a % 10 >= 2 && a % 10 <= 4 && (a % 100 < 12 || a % 100 > 14) ? few : many;
+    return a % 10 >= 2 && a % 10 <= 4 && (a % 100 < 12 || a % 100 > 14) ? few : many;
   };
   /** Liczba z odmienionym słowem: U.pl(1, 'build', 'buildy', 'buildów') → „1 build”, 5 → „5 buildów”, 22 → „22 buildy”. */
   U.pl = (n, one, few, many) => U.fmt(n) + ' ' + U.plw(n, one, few, many);
@@ -385,7 +395,9 @@
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  // dialogi w stronie (prompt/confirm są blokowane w ramkach sandbox)
+  /** Dialog w stronie (prompt/confirm są blokowane w ramkach sandbox). opts: text, ok (napis przycisku), input
+   *  (pole z tą wartością; wynik: tekst albo null), danger (nieodwracalne „Usuń”: fokus na „Anuluj”, więc Enter
+   *  od razu nic nie usuwa). Bez pola wynik to true/false. */
   U.dialog = (title, opts) =>
     new Promise((res) => {
       opts = opts || {};
@@ -409,9 +421,14 @@
         inp.focus();
         inp.select();
         inp.onkeydown = (e) => {
-          if (e.key === 'Enter') done(inp.value.trim());
+          if (e.key !== 'Enter') return;
+          // bez preventDefault fokus wraca na przycisk, który otworzył okno, a Enter klika go od nowa (okno otwiera
+          // się drugi raz); bez stopPropagation Ctrl+Enter po zamknięciu okna uruchamia jeszcze kompilację
+          e.preventDefault();
+          e.stopPropagation();
+          done(inp.value.trim());
         };
-      } else document.getElementById('dlgOk').focus();
+      } else document.getElementById(opts.danger ? 'dlgNo' : 'dlgOk').focus();
     });
   /** Wybór jednej z kilku opcji. choices: [{id, label, pri}]; zwraca id albo null (Anuluj / Esc). */
   U.choose = (title, text, choices) =>
@@ -444,6 +461,16 @@
       [...m.querySelectorAll('input, select, textarea, button, [href], [tabindex]:not([tabindex="-1"])')].filter(
         (x) => !x.disabled && x.offsetParent !== null,
       );
+    const sameIn = (el) => {
+      const css = globalThis.CSS;
+      if (!el || !el.tagName || !css) return null;
+      if (el.id) return document.getElementById(el.id);
+      const data = [...el.attributes].filter((a) => a.name.startsWith('data-'));
+      if (!data.length) return null;
+      return document.querySelector(
+        el.tagName.toLowerCase() + data.map((a) => `[${a.name}="${css.escape(a.value)}"]`).join(''),
+      );
+    };
     // dialog często sam ustawia fokus zaraz po otwarciu (przed obserwatorem), więc pamiętamy ostatni fokus poza nim
     let outside = null,
       before = null;
@@ -463,7 +490,10 @@
       } else if (!open && before) {
         const b = before;
         before = null;
-        if (b.isConnected && !m.contains(b) && b.focus) b.focus();
+        // okno, po którym widok się przerysował (np. zmiana nazwy): ten sam przycisk w nowym DOM, po id albo
+        // atrybutach data-*; inaczej fokus zostałby na body
+        const again = b.isConnected ? b : sameIn(b);
+        if (again && !m.contains(again) && again.focus) again.focus();
       }
     }).observe(m, { attributes: true, attributeFilter: ['class'] });
     m.addEventListener('keydown', (e) => {

@@ -146,7 +146,14 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
   z nazwą wyniku (`out`, `dst`, `y`, `res`, `wynik`…) to wyjście, inny wskaźnik bez `const` to we/wy (dostaje dane
   i jest porównywany), skalar to wartość. Dla bufora liczb wybierasz długość i dane: losowe, sinus (dwa tony, inne
   w każdym buforze), rampę, stałą albo własne dane CSV, oraz zakres „od–do” (puste = domyślny zakres typu: ±1 dla
-  float, połowa zakresu dla liczb całkowitych, żeby sumy iloczynów się nie przepełniały). Enum: lista stałych
+  float; dla liczb 8- i 16-bitowych mniej więcej połowa zakresu: `int8_t` ±63, `uint8_t` 0–126, `int16_t` ±16383,
+  `uint16_t` 0–32766; dla 32- i 64-bitowych ±100 000, bez znaku 0–100 000, żeby sumy iloczynów się nie przepełniały).
+  Parametr `char *` albo `const char *` (także przez typedef) to napis: każdy zestaw kończy się `'\0'`, a dane
+  losowe, sinus i rampa bez własnego zakresu to znaki drukowalne (32–126); `signed char`, `unsigned char`, `int8_t`
+  i `uint8_t` zostają bajtami. Tablica o zmiennej długości (`int m[n][n]`, `const float a[rows][cols]`, `float x[n]`)
+  bierze wymiar z parametru całkowitego, który ma wtedy tę samą wartość we wszystkich zestawach. Parametry `int64_t`
+  i `uint64_t` trafiają do C dokładnie w pełnym zakresie typu; dane buforów 64-bitowych (stała, CSV, od–do) są
+  dokładne do ±(2⁵³ − 1). Funkcja z „...” dostaje tylko parametry nazwane (uwaga w panelu). Enum: lista stałych
   z kodu albo „każda stała po kolei” (zestaw 1 pierwsza, zestaw 2 druga…). Skalar może „zmieniać się w zestawach”
   (zakres od–do); parametr, od którego zależy długość bufora, ma stałą wartość. Struktura (wskaźnik albo wartość)
   dostaje „pola: typowe wartości”: float od −1 do 1, liczby całkowite 0–15, `bool` 0/1, enum jedną ze stałych,
@@ -175,7 +182,8 @@ Tu wklejasz kod C. Aplikacja wykrywa funkcje, generuje dane wejściowe, pomiar i
   (np. bufor krótszy niż `n + taps - 1`, CSV krótsze niż bufor) nie blokują kompilacji; przy wielu jest przycisk
   z poprawką.
 - **Zgodność wstecz**: projekty i przykłady zapisane przed tą wersją otwierają się z jednym zestawem danych
-  i argumentami takimi jak wcześniej; dawna globalna tolerancja ULP staje się tolerancją względną wyjść float.
+  i argumentami takimi jak wcześniej; dawna globalna tolerancja N ULP, jeśli była zmieniona, staje się tolerancją
+  względną wyjść float (N · 2⁻²³), a domyślna (16 ULP) nową domyślną (względna 1e-5).
 
 ### Testy jednostkowe
 
@@ -299,10 +307,14 @@ wypisany przez `printf` (stdout) i pliki zapisane przez `fopen` + `fprintf`/`fwr
   są wyróżnione); „Pobierz CSV” zapisuje wartości. Dla tekstu i plików:
   treść albo różnice linia po linii. Wiersze `CL_LOG` wybranego buildu są pod podglądem.
 - **Tekst w wydrukach**: liczby całkowite muszą się zgadzać, liczby z kropką mogą różnić się o ostatnią wypisaną cyfrę
-  (`nan` i `-nan` to ten sam wynik, jak dwa NaN w wyjściach binarnych). Z GCC (newlib-nano) aplikacja sama dodaje
-  `-u _printf_float`, gdy kod formatuje float. Koniec programu (powrót z `main` albo `exit()`) opróżnia bufory jak w C:
-  ostatnia linia bez `\n` i pliki bez `fclose` też trafiają do podglądu; program, który się nie kończy, musi wywołać
-  `fflush`. Odczyt plików nie jest symulowany, a buildy demo (clang bez newlib) nie mają `printf`.
+  albo o 16 ULP liczby float (przy wielu wypisanych cyfrach różnica zaokrągleń między buildami, np. VFMA zamiast
+  VMUL + VADD, bywa większa niż ostatnia cyfra; `nan` i `-nan` to ten sam wynik, jak dwa NaN w wyjściach binarnych). Z GCC (newlib-nano) aplikacja sama dodaje
+  `-u _printf_float`, gdy kod formatuje float. Koniec programu (powrót z `main` albo `exit()`) działa jak `exit()` w C:
+  najpierw funkcje zarejestrowane przez `atexit` (od ostatniej), potem funkcje z `__attribute__((destructor))`, na
+  końcu opróżnienie buforów: ostatnia linia bez `\n` i pliki bez `fclose` też trafiają do podglądu; program, który się
+  nie kończy, musi wywołać `fflush`. Destruktory globalnych obiektów C++ newlib-nano rejestruje tylko w programie, który
+  dołącza `exit()` albo `atexit()`; w innym programie po powrocie z `main` się nie wywołują (tak samo w firmware
+  z tą biblioteką). Odczyt plików nie jest symulowany, a buildy demo (clang bez newlib) nie mają `printf`.
 - **Długie wyjścia**: emulator zapisuje pierwsze 100 000 wartości jednego `CL_OUTPUT`; podgląd mówi, gdy wyjście było
   dłuższe.
 
@@ -367,7 +379,9 @@ Gotowy przykład: **„q31 i q15 kontra float: ten sam filtr FIR”** (lista prz
 tego samego filtru z 8 współczynnikami i od razu wpisany wzorzec, więc wystarczy kliknąć „Policz rozrzut błędów”.
 Wariant q15 ma błąd rzędu 10⁻⁵ i ujemną średnią z obcinania wyniku, a q31 i float są o kilka rzędów dokładniejsze.
 W zakładce Porównanie ten sam przykład pokazuje drugą stronę: na Cortex-M0 bez FPU wersje stałoprzecinkowe są
-szybsze (q15 około trzech razy), a na Cortex-M7 z FPU najszybszy jest float.
+szybsze (q15 od 3 do 3,7 razy), a na Cortex-M7 z FPU najszybszy jest float: z clangiem i z GCC przy `-O3 -flto`.
+GCC przy `-O2` zamienia przesuwanie linii opóźniającej na wywołanie `memmove`, które zajmuje większość czasu, więc
+tam wygrywa q15 (najkrótsza linia).
 
 ## Zakładka Potok
 
@@ -398,8 +412,8 @@ deasemblacja z kosztem → profil i przyczyny przestojów.
   z ich kosztem; „rozwiń” pokazuje instrukcje. Przyciski: ‹ › strony, ◂ pętla ▸, następne wywołanie, najdroższe
   miejsce (instrukcja z największą sumą przestojów). Ślad liczony jest na żądanie, do 200 000 wierszy na fragment;
   dłuższy zakres ma przyciski „następny/poprzedni fragment”. Obliczenie idzie w tle (Web Worker), więc dalekie
-  wywołanie (miliony instrukcji do przeliczenia) nie blokuje strony; w wersji jednoplikowej i z file:// liczy się
-  w oknie jak dawniej.
+  wywołanie (miliony instrukcji do przeliczenia) nie blokuje strony (także w wersji jednoplikowej); tylko w `ui/index.html` otwartym
+  z file:// liczy się w oknie, bo przeglądarka nie uruchamia tam wątków z plików.
 - **Deasemblacja i koszt**: instrukcje wybranej funkcji z liczbą wykonań, cyklami i przestojami w zakresie pomiaru
   (albo w tym śladzie, albo w całym programie), z liniami źródła. Dwuklik na wierszu przewija diagram do pierwszego
   wykonania tej instrukcji (gdy go nie ma we wczytanym fragmencie, ślad jest liczony od tego adresu). Kliknięcie
@@ -592,7 +606,8 @@ oznaczenia co zakładka ELF („rekurencja”, „zależne od danych”, „gór
 **Instrukcje**: opis instrukcji Thumb/Thumb-2, DSP, FPU i FPv5 prostym językiem, z odpowiednikiem w C, przykładem,
 flagami, dostępnością na rdzeniach i orientacyjnymi czasami, także instrukcje Armv8.1-M i Helium. Czasy M0, M0+, M3
 i M4 pochodzą z TRM (M4 także z pomiarów na NUCLEO-G474RE; gdzie płytka i TRM się różnią, opis podaje oba), M55
-z Software Optimization Guide Arm. Dla M7 ARM nie publikuje tabeli: czasy pochodzą z niezależnych pomiarów i modelu
+z Software Optimization Guide Arm (instrukcje systemowe, których ten dokument nie opisuje, mają dopisek „założenie”).
+Dla M7 ARM nie publikuje tabeli: czasy pochodzą z niezależnych pomiarów i modelu
 potoku GCC, a szacunki są oznaczone. Dla M33 ARM też nie publikuje czasów i model przyjmuje wartości M4, więc wiersz
 M33 jest tylko przy instrukcjach, których M4 nie ma.
 

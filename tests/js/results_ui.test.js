@@ -1,8 +1,10 @@
 'use strict';
-// Zakładki wyników (Przegląd, Porównanie, Analiza, Wyjścia, ELF) na danych demo: wybór benchmarku po zmianie
-// projektu, buildy bez pomiaru, pamięć wniosków (tolerancje, zegar), przeliczenie modelu, przeciążenie przerwaniami
-// i błędy w emulatorze, pary -flto na jednym rdzeniu, ranking czasu przy różnych rdzeniach, przestoje jak w Analizie,
-// porady zależne od rdzenia, remisy, pusty pomiar i odmiana liczebników.
+// Zakładki wyników (Przegląd, Porównanie, Analiza, Wyjścia, ELF) i podsumowanie przebiegu na danych demo: wybór
+// benchmarku po zmianie projektu, buildy bez pomiaru, pamięć wniosków (tolerancje, zegar), przeliczenie modelu,
+// przeciążenie przerwaniami (powiadomienie, opis przyczyny) i błędy w emulatorze, pary -flto na jednym rdzeniu,
+// ranking czasu przy różnych rdzeniach, przestoje jak w Analizie, porady zależne od rdzenia, remisy, pusty pomiar,
+// zakładka Wyjścia (werdykt, kryteria, escapowanie nazw i tekstu z programu), odmiana liczebników i wyścigi
+// przebiegów z otwieraniem innego przykładu.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CL, load } = require('./helpers.js');
@@ -86,6 +88,10 @@ load([
 const { U, S, App: A, Runner: R } = CL;
 const toasts = [];
 U.toast = (msg, kind) => toasts.push({ msg, kind });
+/** Forma „cykl” po liczebniku według gramatyki polskiej (niezależnie od U.plw): 1 cykl, 2–4 cykle (bez 12–14),
+ *  pozostałe cykli. */
+const cykle = (n) =>
+  n === 1 ? 'cykl' : n % 10 >= 2 && n % 10 <= 4 && !(n % 100 >= 12 && n % 100 <= 14) ? 'cykle' : 'cykli';
 A.render = () => {};
 CL.Views = CL.Views || {};
 load([
@@ -127,6 +133,23 @@ test('Polish plurals: 1 build, 2–4 buildy (bez 12–14), 5 buildów', () => {
   for (const n of [0, 5, 11, 12, 13, 14, 20, 25, 112, 113]) assert.equal(b(n), `${U.fmt(n)} buildów`, String(n));
   assert.equal(U.plw(842, 'cykl', 'cykle', 'cykli'), 'cykle');
   assert.equal(U.plw(1, 'cykl', 'cykle', 'cykli'), 'cykl');
+  assert.equal(U.plw(-1, 'cykl', 'cykle', 'cykli'), 'cykl');
+  // po „z N” zawsze dopełniacz: „z 1 buildu”, „z 2 buildów”, „z 22 buildów”
+  assert.equal(U.ofBuilds(1, 1), '1 z 1 buildu');
+  assert.equal(U.ofBuilds(2, 22), '2 z 22 buildów');
+  assert.equal(U.ofBuilds(1, 3), '1 z 3 buildów');
+  assert.equal(U.inAllBuilds(1), 'w jedynym buildzie');
+  assert.equal(U.inAllBuilds(5), 'we wszystkich 5 buildach');
+});
+
+test('U.esc: the five HTML special characters become entities (a literal "&amp;" stays visible as text)', () => {
+  // HTML Living Standard: & < > " ' wystarczą w tekście i w atrybutach w cudzysłowie albo apostrofach
+  assert.equal(
+    U.esc(`<a href="x" title='y'>&amp;</a>`),
+    '&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;amp;&lt;/a&gt;',
+  );
+  assert.equal(U.esc(null), '');
+  assert.equal(U.esc(0), '0');
 });
 
 test('benchIdx: a new project starts at the first benchmark, a stale index is clamped after the run', async () => {
@@ -215,24 +238,81 @@ test('ELF tab: a build opened before „Przelicz” gets the new emulator run', 
   const k = 'A|O2';
   A.openElf(k);
   const e = S.elfs[S.ea];
-  assert.equal(e.run.benches[0].cycles, VH.M(k).cyc);
+  const before = e.run.benches[0].cycles;
+  assert.equal(before, VH.M(k).cyc);
+  // flash z 5 cyklami oczekiwania i bez akceleratora ART: każdy odczyt instrukcji z flash trwa dłużej
   S.coreModels.m4.mem = Object.assign({}, S.coreModels.m4.mem, { model: 'flash', ws: 5, art: false });
   await A.reanalyze();
   A.openElf(k);
   assert.equal(S.elfs[S.ea], e, 'ten sam wpis, bez duplikatu');
   assert.equal(e.run.benches[0].cycles, VH.M(k).cyc, 'cykle z nowego przebiegu');
-  assert.notEqual(e.run.benches[0].cycles, 1687);
+  assert.ok(e.run.benches[0].cycles > before, `${e.run.benches[0].cycles} > ${before}: wolniejsza pamięć`);
   S.coreModels.m4 = A.freshModel('m4');
 });
 
-test('interrupt overload is a warning finding, not a failed build; runtime faults are not compiler errors', async () => {
+test('interrupt overload is a warning (toast and finding), not a failed build; a real failure next to it is an error', async () => {
   await run('irq');
+  const r = S.results;
+  assert.equal(r.order.length, 12);
+  // opis przykładu: „Na M0 (48 MHz, float liczony programowo) procedura z wariantu A nie mieści się w 5 µs”;
+  // 5 µs przy 48 MHz = 240 cykli
+  const over = r.order.filter((k) => A.irqOverload(r.builds.get(k)));
+  assert.deepEqual(over.sort(), ['A|m0_O2', 'A|m0_O3_lto']);
+  for (const k of r.order) if (!over.includes(k)) assert.ok(!r.builds.get(k).error, `${k}: ${r.builds.get(k).error}`);
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].kind, 'warn', 'przeciążenie to wynik, nie błąd buildu (toast „err”)');
+  assert.match(toasts[0].msg, /^Gotowe: 12 buildów\. Przeciążenie przerwaniami w 2 buildach A · M0 /);
+  for (const k of over) {
+    const b = r.builds.get(k);
+    const ov = A.irqOverload(b);
+    assert.equal(ov.handler, 'TIM2_IRQHandler');
+    assert.equal(ov.period, 240, 'okres źródła w cyklach rdzenia M0');
+    assert.ok(ov.dur > ov.period, `procedura ${ov.dur} cykli dłuższa niż okres`);
+    const d = Math.round(ov.dur);
+    assert.equal(
+      A.irqOverloadText(b),
+      `TIM2_IRQHandler trwa ${U.fmt(d)} ${cykle(d)}, a przerwanie przychodzi co 240 cykli (5,00 µs)`,
+    );
+    assert.match(A.buildLabel(k), /^A · M0 /);
+  }
+  // build bez przeciążenia: brak opisu
+  assert.equal(A.irqOverload(r.builds.get('B|m0_O2')), null);
+  assert.equal(A.irqOverloadText(r.builds.get('B|m0_O2')), '');
+  // jeden build udaje błąd kompilacji: powiadomienie o błędzie, przeciążenie nadal wymienione
+  const saved = r.builds.get('B|O2');
+  r.builds.set('B|O2', { key: 'B|O2', variant: 'B', config: 'O2', ok: false, error: 'Błąd kompilacji' });
+  try {
+    toasts.length = 0;
+    A.runToast();
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].kind, 'err');
+    assert.match(toasts[0].msg, /^Gotowe: 11 z 12 buildów\. 1 z błędem .* Przeciążenie przerwaniami w 2 buildach/);
+  } finally {
+    r.builds.set('B|O2', saved);
+  }
+  toasts.length = 0;
+  A.runToast();
+  assert.equal(toasts[0].kind, 'warn');
+  // jeden przeciążony build: „w buildzie A · M0 …” (liczba pojedyncza), nie „w 1 buildach”
+  const savedLto = r.builds.get('A|m0_O3_lto');
+  r.builds.set('A|m0_O3_lto', r.builds.get('B|m0_O3_lto'));
+  try {
+    toasts.length = 0;
+    A.runToast();
+    assert.match(toasts[0].msg, /Przeciążenie przerwaniami w buildzie A · M0 [^,]*— program główny/);
+  } finally {
+    r.builds.set('A|m0_O3_lto', savedLto);
+  }
+  // wnioski w Przeglądzie
   const f = I.findings();
   assert.ok(!f.some((x) => x.id === 'fail'), 'przeciążenie to nie błąd buildu');
   const irq = f.find((x) => x.id === 'irq');
   assert.ok(irq && irq.level === 1, 'wniosek o przeciążeniu');
   assert.match(irq.text, /TIM2_IRQHandler trwa/);
   assert.equal(I.failed().length, 0);
+});
+
+test('runtime faults (HardFault in user code) are emulator errors, not compiler errors', async () => {
   // każdy build kończy się HardFault w kodzie użytkownika (kompilacja się udała)
   await run('dot', () => S.configs.forEach((c) => (c.on = ['O0', 'O2'].includes(c.id))));
   for (const k of S.results.order) S.results.builds.get(k).error = 'HardFault (kod 3)';
@@ -271,8 +351,13 @@ test('Porównanie: -flto pairs on one core only, ranking by time with mixed core
   }
   const geo = Math.exp(same.reduce((a, x) => a + Math.log(x), 0) / same.length);
   const por = draw('porownanie');
-  const kpi = (por.match(/-flto względem bez LTO<\/span><b>(.*?)<\/b>/) || [])[1];
-  assert.equal(kpi, U.fmt(geo >= 1 ? geo : 1 / geo, 2) + '×');
+  const kpi = por.match(
+    /-flto względem bez LTO<\/span><b>(.*?)<\/b><small><span class="kw">(.*?)<\/span>, średnio \(geom\.\) z (\d+) par/,
+  );
+  assert.ok(kpi, 'kafelek -flto z kierunkiem i liczbą par');
+  assert.equal(kpi[1], U.fmt(geo >= 1 ? geo : 1 / geo, 2) + '×');
+  assert.equal(kpi[2], geo >= 1 ? 'szybciej' : 'wolniej');
+  assert.equal(+kpi[3], same.length);
   // ranking czasu: najszybszy w Porównaniu ten sam co w Przeglądzie
   await run('cm_dot');
   const fastest = I.ranking().fastest;
@@ -283,6 +368,31 @@ test('Porównanie: -flto pairs on one core only, ranking by time with mixed core
   const base = VH.M(S.base);
   assert.ok(h1(p).includes(U.fmt(I.time(base) / I.time(fastest), 2) + '× szybciej'), 'iloraz czasu, nie cykli');
   assert.match(p, /<h2>Czas benchmarku<\/h2>/);
+});
+
+test('overload text: "cykl" agrees with the number (1 cykl, 2 cykle, 5 cykli, 22 cykle), the period also in µs', () => {
+  const mk = (dur, period, busy) => ({
+    run: {
+      irq: {
+        overload: true,
+        clockMHz: 170,
+        list: [
+          { name: 'H', busy: busy || 1, durAvg: dur },
+          { name: 'SysTick_Handler', busy: 0.01, durAvg: 30 },
+        ],
+      },
+    },
+    irqOpts: { sources: [{ handler: 'H', period }] },
+  });
+  assert.match(A.irqOverloadText(mk(2, 1)), /^H trwa 2 cykle, a przerwanie przychodzi co 1 cykl \(/);
+  assert.match(A.irqOverloadText(mk(5.4, 22)), /^H trwa 5 cykli, a przerwanie przychodzi co 22 cykle \(/);
+  // średni czas procedury zaokrąglony: 1,6 → 2 cykle; 112 cykli przy 170 MHz = 0,66 µs
+  assert.match(A.irqOverloadText(mk(1.6, 3)), /^H trwa 2 cykle, a przerwanie przychodzi co 3 cykle \(/);
+  assert.equal(A.irqOverloadText(mk(12, 112)), 'H trwa 12 cykli, a przerwanie przychodzi co 112 cykli (0,66 µs)');
+  // opis dotyczy procedury, która najbardziej obciąża procesor, a nie pierwszej na liście
+  const two = mk(12, 112, 0.9);
+  two.run.irq.list.reverse();
+  assert.equal(A.irqOverload(two).handler, 'H');
 });
 
 test('stalls: Porównanie and Analiza count the same cycles (interrupts are one of the reasons)', async () => {
@@ -546,16 +656,78 @@ test('re-emulation interrupted by another example does not crash or write into t
   assert.ok(S.results.stamp > s0);
 });
 
-test('a base build far outside the trimmed bar scale stays on the chart edge', () => {
-  const el = fakeEl();
-  const rows = [1, 1.1, 1.2, 1.3, 40].map((v, i) => ({
-    label: 'b' + i,
-    segs: [{ v }],
-    val: '',
-    key: 'k' + i,
-    mark: 40,
-  }));
-  CL.Charts.bars(el, rows);
-  assert.doesNotMatch(el.innerHTML, /left:\d{4,}/, 'no marker thousands of percent to the right');
-  assert.match(el.innerHTML, /mk out/);
+/** dot z dwiema konfiguracjami, jak z własnym harnessem: CL_OUTPUT z nazwą pełną znaków HTML (inna wartość w drugim
+ *  buildzie) i plik z fopen z tagiem w treści (kształt jak w machine.js: name, size, truncated, text). */
+const EVIL = '<img src=x onerror=alert(1)>';
+async function programOutputs() {
+  await run('dot', () => S.configs.forEach((c) => (c.on = ['O0', 'O2'].includes(c.id))));
+  const [k0, k1] = S.results.order.filter((k) => k.startsWith('A|'));
+  S.ref = k0;
+  for (const k of S.results.order) {
+    const r = S.results.builds.get(k).run;
+    // total: wyjście dłuższe niż to, co emulator zapisał (docs/user-guide.md, „Długie wyjścia”)
+    r.outputs = r.outputs.concat([{ name: EVIL, type: 'i32', values: [1, k === k1 ? 3 : 2], total: 5 }]);
+    r.files = (r.files || []).concat([{ name: 'a<b>.csv', size: 19, truncated: false, text: '<script>x</script>\n' }]);
+  }
+  S.results.stamp++;
+  S.outSel = null;
+  return { k0, k1 };
+}
+
+test('Wyjścia: verdict in the heading, criterion under each output, names from the program are escaped', async () => {
+  const { k0, k1 } = await programOutputs();
+  const html = draw('wyjscia');
+  const n = VH.keysOk().length;
+  // jeden build z inną liczbą całkowitą: błąd, odmiana „1 z N buildów daje”
+  assert.equal(h1(html), `1 z ${n} buildów daje inne wyniki niż referencja ${VH.M(k0).label}`);
+  assert.doesNotMatch(html, /<img|<script|<b>\.csv/);
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  // kryterium pod nazwą wyjścia (docs/user-guide.md: liczby całkowite dokładnie, float względna 1e-5)
+  assert.match(html, /<small class="crit">i32 · dokładnie<\/small>/);
+  assert.match(html, /<small class="crit">f32 · \|Δ\| ≤ 1e-5 × max\|ref\|<\/small>/);
+  // podgląd domyślnie pokazuje najpoważniejszą różnicę: wyjście z inną liczbą całkowitą, 1 z 2 elementów
+  assert.match(html, /Podgląd: &lt;img/);
+  assert.match(html, /1 z 2 elementów różnych/);
+  assert.match(html, /Wyjście ma 5 wartości; emulator zapisuje, pokazuje i porównuje pierwsze 2\./);
+  // podpowiedź komórki: cała treść escapowana w atrybucie (podpowiedź dopuszcza tylko <br> z listy znaczników)
+  const cell = new RegExp(`data-ocell="${k1.replace('|', '\\|')}" data-row="\\d+" data-tip="([^"]*)">≠`);
+  const tip = (html.match(cell) || [])[1];
+  assert.ok(tip, 'komórka ≠ z podpowiedzią');
+  assert.match(tip, /^wartości różnią się&lt;br&gt;kryterium: dokładnie&lt;br&gt;1 z 2 elementów różnych/);
+  // docs/user-guide.md: status wyjść widać też w Porównaniu (kafelek „Wyjścia między buildami” i ostrzeżenie)
+  const por = draw('porownanie');
+  assert.match(por, /<div class="kpi bad"><span>Wyjścia między buildami<\/span><b>1\/\d+<\/b>/);
+  assert.match(por, /<div class="callout bad" role="alert"><b>1 z \d+ buildów daje inne wyniki niż referencja /);
+});
+
+test('Wyjścia: preview of a file from fopen (or printf text) shows its text, escaped', async () => {
+  const { k1 } = await programOutputs();
+  const fileRow = CL.Outputs.summary().rows.findIndex((r) => r.kind === 'file' && r.name === 'a<b>.csv');
+  assert.ok(fileRow >= 0);
+  S.outSel = { key: k1, row: fileRow };
+  try {
+    const fh = draw('wyjscia');
+    assert.doesNotMatch(fh, /<script|<b>\.csv/);
+    assert.match(fh, /&lt;script&gt;x&lt;\/script&gt;/);
+    assert.match(fh, /identyczny z referencją/);
+  } finally {
+    S.outSel = null;
+  }
+});
+
+test('a variant name and a configuration label with HTML are shown as text in every results tab', async () => {
+  // nazwa wariantu i etykieta konfiguracji (np. własne flagi -DX=<y>) pochodzą od użytkownika
+  // kolorowanie składni C (editor.js, potrzebuje przeglądarki) zastąpione samym escapowaniem
+  if (!CL.highlightC) CL.highlightC = U.esc;
+  await run('dot', () => S.configs.forEach((c) => (c.on = ['O0', 'O2'].includes(c.id))));
+  S.variants[0].name = EVIL;
+  S.results.variants[0].name = EVIL;
+  S.results.configs.find((c) => c.id === 'O2').label = '-O2 ' + EVIL;
+  S.results.stamp++;
+  // zakładka ELF ma osobne testy (elfview_ui.test.js); jej widok potrzebuje prawdziwego DOM
+  for (const tab of ['przeglad', 'porownanie', 'analiza', 'wyjscia', 'testy', 'przerwania']) {
+    const html = draw(tab);
+    assert.doesNotMatch(html, /<img/, tab);
+  }
+  assert.match(draw('porownanie'), /&lt;img src=x onerror=alert\(1\)&gt;/);
 });

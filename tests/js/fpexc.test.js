@@ -3,7 +3,12 @@
 // Instructions are hand-encoded (no assembler needed) and run on the CPU. Expected values come from the Arm
 // pseudocode (Armv7-M A2.7: FPUnpack, FPProcessNaNs, FPRound, FPAdd ... FPToFixed, FixedToFP, FPConvert;
 // Armv8-M: FPRoundInt, FPMaxNum) and were checked on a NUCLEO-G474RE (Cortex-M4F, phase I of the calibration
-// program); the random part compares the emulator with an exact BigInt model of that pseudocode.
+// program); the random part compares the emulator with an exact BigInt model of that pseudocode (rational
+// arithmetic, written apart from the emulator's double-based code in thumb.js).
+// Independent check (2026-12-12): every directed single/double case below and all 34 000 random cases with the
+// model's expectations were replayed in Unicorn (QEMU) on a Cortex-M7: results and FPSCR agree, except the one
+// fixed-to-float case marked below, where QEMU rounds with FPSCR.RMode and the board and the Arm pseudocode do not.
+// The scalar half-precision test (Armv8.1-M) cannot run there; its values follow FPRound with N = 16 by hand.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CL } = require('./helpers.js');
@@ -661,7 +666,9 @@ test('VCVT to integer and fixed point: rounding, saturation (IOC), inexact (IXC)
   assert.deepEqual(fx(1, 0, 16, 8, 0, 0xbf000000), ['0xffffff80', '-']); // -0.5 * 256 = -128 (sign-extended)
   assert.deepEqual(fx(1, 1, 32, 1, 0, 0x3fc00000), ['0x00000003', '-']);
   assert.deepEqual(fx(1, 1, 32, 1, 0, 0x3fa00000), ['0x00000002', 'IXC']); // 2.5 towards zero
-  assert.deepEqual(fx(0, 1, 32, 1, RM, 0x7fffffff), ['0x4e800000', 'IXC']); // RMode ignored (board)
+  // from fixed point always to nearest, FPSCR.RMode ignored: Armv7-M A7.7.226 (round_nearest = !to_fixed) and the
+  // board (phase I test 2563, vcvt.f32.u32 s0, s0, #1 with RMode = RM, 2026-12-11); QEMU differs here
+  assert.deepEqual(fx(0, 1, 32, 1, RM, 0x7fffffff), ['0x4e800000', 'IXC']);
 });
 
 test('VCVTB/VCVTT half precision: rounding, overflow, AHP (IOC), subnormals (UFC), FZ ignored for half', () => {
@@ -830,7 +837,7 @@ function randomCheck(sz, count, seed) {
       wr(c, 2, b);
     });
     const got = name.startsWith('vcmp') ? BigInt(c.fpscr >>> 28) : rd(c, 0);
-    const want = name.startsWith('vcmp') ? exp : exp;
+    const want = exp;
     const flWant = (st | fl.v) & 0x9f,
       flGot = c.fpscr & 0x9f;
     if (got !== want || flGot !== flWant)
@@ -919,7 +926,7 @@ test('random conversions: float <-> int, fixed, half and double agree with the m
       });
       got = BigInt(c.s[0] & 0xffff);
     }
-    const flWant = ((kind === 3 ? st : st) | fl.v) & 0x9f,
+    const flWant = (st | fl.v) & 0x9f,
       flGot = c.fpscr & 0x9f;
     if (got !== want || flGot !== flWant)
       bad.push(

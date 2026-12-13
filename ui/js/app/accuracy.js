@@ -3,7 +3,7 @@
 
    Przebieg: plan() opisuje argumenty mierzonej funkcji (co jest losowane, co stałe, co jest wyjściem i w jakim
    formacie Q), mainC() generuje harness ARM, który woła f1 w pętli (dane każdej iteracji wpisuje emulator),
-   hostC() generuje program wzorca na komputer, a iterInputs() daje dane iteracji i deterministycznie z ziarna
+   hostC() generuje program wzorca na komputer, a iterReals() daje dane iteracji i deterministycznie z ziarna
    i numeru iteracji, więc wątek roboczy, przeglądarka i komputer liczą na tych samych liczbach.
 
    Ten plik działa też w wątku roboczym (acc_worker.js): bez DOM, a CL.Harness jest potrzebny tylko do planu. */
@@ -76,8 +76,10 @@
   /** Zakres surowych wartości typu całkowitego. */
   function rawRange(t) {
     const b = BITS[t];
-    // 64 bity: największa liczba double poniżej 2^63 (2^64), bo 2^63 − 1 jako double to już 2^63
-    const top = b === 64 ? 2 ** (SIGNED.has(t) ? 63 : 64) - 2048 : SIGNED.has(t) ? 2 ** (b - 1) - 1 : 2 ** b - 1;
+    // 64 bity: największa liczba double poniżej 2^63 (2^64), bo 2^63 − 1 jako double to już 2^63; odstęp liczb
+    // double w [2^62, 2^63) to 2^10, a w [2^63, 2^64) 2^11
+    const top =
+      b === 64 ? (SIGNED.has(t) ? 2 ** 63 - 1024 : 2 ** 64 - 2048) : SIGNED.has(t) ? 2 ** (b - 1) - 1 : 2 ** b - 1;
     return SIGNED.has(t) ? [-(2 ** (b - 1)), top] : [0, top];
   }
   /** Domyślny format Q z typu w kodzie: q7_t, q15_t, q31_t, q63_t (CMSIS) → liczba bitów ułamka, float → null. */
@@ -247,8 +249,10 @@
     P.ok = !problems.some((p) => p.level === 'err');
     return P;
   }
+  /** Bity ułamka w zakresie typu: typ ze znakiem najwyżej Q15 (Q31…), bo bit znaku nie jest częścią ułamka; tak samo
+   *  ogranicza wybór formatu zakładka (ustawienie z pliku projektu nie może dać formatu, którego lista nie pokaże). */
   function clampQ(q, type) {
-    const b = BITS[type] || 32;
+    const b = (BITS[type] || 32) - (SIGNED.has(type) ? 1 : 0);
     return Math.max(0, Math.min(b, Math.round(q) || 0));
   }
   /** Układ wejść i wyjść wzorca: musi być ten sam w każdym wariancie (wzorzec jest jeden). */
@@ -354,6 +358,9 @@
     return `${P.ret ? 'cl_real' : 'void'} ${name}(${ps.length ? ps.join(', ') : 'void'})`;
   }
   const refName = (func) => `${func}_wzorzec`;
+  /** Słowo „element” po liczbie (jak U.plw; ten plik działa też w wątku bez util.js): 1, 2–4 (bez 12–14), reszta. */
+  const elements = (n) =>
+    n === 1 ? 'element' : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 'elementy' : 'elementów';
   /** Szablon pliku wzorca dla planu (gdy użytkownik nie ma jeszcze swojego). */
   function template(P) {
     const name = refName(P.func);
@@ -381,7 +388,7 @@
       lines.push(
         x.f0 === 'inout'
           ? `    /* ${x.name}: na wejściu dane, na wyjściu wynik */`
-          : `    /* ${x.name}: wynik, ${x.n} ${x.n === 1 ? 'element' : 'elementów'} */`,
+          : `    /* ${x.name}: wynik, ${x.n} ${elements(x.n)} */`,
         `    for (int i = 0; i < ${x.n}; i++)`,
         `        ${x.name}[i] = ${x.f0 === 'inout' ? `${x.name}[i]` : '0'};   /* wpisz tu dokładny algorytm */`,
       );

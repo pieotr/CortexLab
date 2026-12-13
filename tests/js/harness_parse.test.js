@@ -1,6 +1,8 @@
 'use strict';
-// 4.0, „Co mierzymy” i generator harnessu (cparse.js, harness.js) na kodzie, który dawał złą listę funkcji, zły typ
-// argumentu, zapis poza buforem albo błąd kompilacji. Na końcu prawdziwe buildy GCC i clang z uruchomieniem.
+// „Co mierzymy” na trudnym kodzie użytkownika (cparse.js, harness.js): lista funkcji przy #if z niezbalansowanymi
+// klamrami, static za makrem, C++, typy parametrów za typedef, zmienne globalne, tablice o stałym rozmiarze w parametrach.
+// Oczekiwania z semantyki C (C11 6.2.2 wiązanie, 6.7.6.3 parametry tablicowe, 6.10.1 #if) i wartości wyjść wyliczone
+// ręcznie z kodu; na końcu prawdziwe buildy GCC i clang z uruchomieniem w emulatorze.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -81,7 +83,7 @@ test('"static" behind a macro (static inline, CMSIS __STATIC_INLINE): not a func
   assert.deepEqual(names(kod('__STATIC_INLINE int q(int a) { return a; }\nint r(int a) { return a; }')), ['r']);
 });
 
-test('parameter types: pointer to an array typedef, const behind a typedef, attribute after the name', () => {
+test('parameter types: pointer to an array typedef, const behind a typedef, attribute after the name, type of a function pointer', () => {
   const f = kod(TYPES_C);
   const p = arg(spec(f, 'wsum'), 'pairs');
   assert.ok(p.supported, 'const u16x2 * is a pointer to arrays of 2, not a pointer to a pointer');
@@ -93,14 +95,9 @@ test('parameter types: pointer to an array typedef, const behind a typedef, attr
   const e = arg(spec(f, 'enum_param'), 'e');
   assert.equal(e.value, 0);
   assert.ok(!e._enum && !e._consts);
-});
-
-test('a struct buffer named s or p next to a size is an array of n structs, a state or config stays one object', () => {
-  const f = kod(
-    REC_C + 'typedef struct { float k; } st_t;\nvoid run(st_t *state, const float *x, float *y, int n) {}\n',
-  );
-  assert.equal(arg(spec(f, 'shapes'), 's').len, 'N', 'one struct would be written past its end');
-  assert.equal(arg(spec(f, 'run'), 'state').len, '1');
+  // parametr, którego harness nie wypełni: panel pokazuje jego typ bez nazwy parametru (nazwa typu, C11 6.7.7)
+  const cb = arg(spec(kod('int apply(int (*cb)(int), int v) { return cb(v); }'), 'apply'), 'cb');
+  assert.deepEqual([cb.supported, cb._ctype], [false, 'int (*)(int)']);
 });
 
 test('C++: overloads, templates, references and default arguments are not offered (main() in C cannot call them)', () => {
@@ -125,6 +122,9 @@ test('globals: one entry per declarator, pointers to functions, array sizes from
     ['cp', 'int', false, true, false],
     ['vp', 'int', false, false, true],
   ]);
+  // wskaźnik do const sam nie jest stały (C11 6.7.6.1p3): const odnosi się do wskazywanych danych
+  assert.deepEqual(g('const int *pc = 0;'), [['pc', 'int', false, false, false]]);
+  assert.deepEqual(g('const float k = 2;'), [['k', 'float', false, true, false]]);
   assert.deepEqual(
     g('__attribute__((aligned(8))) static int tbl[4] = { 1 };').map((x) => x[0]),
     ['tbl'],
@@ -147,7 +147,7 @@ out = {}
 for tc in toolchains.detect(force=True):
     if tc["kind"] in out or tc.get("problem"):
         continue
-    job = Job("v4_logic")
+    job = Job("harness_parse")
     res = fragment_build(job, dict(req, toolchain=tc["id"]))
     out[tc["kind"]] = [dict(b, path=job.files.get((b.get("elf") or "").rsplit("/", 1)[-1])) for b in res["builds"]]
 json.dump(out, sys.stdout)
@@ -208,7 +208,7 @@ test(
       { id: 'm4_O2', core: 'm4', opt: 'O2', lto: false, fpu: 'hard' },
       { id: 'm0_O0', core: 'm0', opt: 'O0', lto: false, fpu: 'soft' },
     ];
-    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-v4-logic-'));
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-harness-parse-'));
     const r = spawnSync('python3', ['-c', BUILD_PY, ROOT], {
       input: JSON.stringify({ variants, configs }),
       env: Object.assign({}, process.env, { CORTEXLAB_WORK: work }),
@@ -237,56 +237,6 @@ test(
     fs.rmSync(work, { recursive: true, force: true });
   },
 );
-
-// ---------------------------------------------------------------- Przegląd: przerwanie bez procedury obsługi
-test('builds stopped in Default_Handler: the headline names the interrupt configuration, not an emulator failure', () => {
-  load(['app/insights.js']);
-  const I = CL.Insights;
-  const saved = { S: CL.S, VH: CL.ViewsHelpers, App: CL.App };
-  const msg =
-    'Przerwanie bez procedury obsługi (Default_Handler): SysTick_Handler. Dodaj tę procedurę w kodzie albo usuń źródło w zakładce Przerwania.';
-  const b = (key, error) => ({ key, variant: key[0], config: key.slice(2), ok: true, error, run: null });
-  try {
-    const set = (builds) => {
-      CL.S = {
-        results: {
-          stamp: Math.random(),
-          order: builds.map((x) => x.key),
-          builds: new Map(builds.map((x) => [x.key, x])),
-        },
-        benchIdx: 0,
-      };
-      CL.ViewsHelpers = { keysOk: () => [], M: (k) => ({ key: k, label: k, ok: false }) };
-      CL.App = {};
-    };
-    set([b('A|m4', msg), b('B|m4', msg)]);
-    assert.match(I.whyEmpty().title, /^Przerwanie bez procedury obsługi/);
-    const f = I.findings().find((x) => x.id === 'fail');
-    assert.equal(f.title, 'Przerwanie bez procedury obsługi (2 buildy)');
-    assert.equal(f.tab, 'przerwania');
-    assert.match(f.text, /SysTick_Handler/);
-    // inny błąd w emulatorze: dawny opis
-    set([b('A|m4', msg), b('B|m4', 'HardFault (kod 1)')]);
-    assert.equal(I.whyEmpty().title, 'Wszystkie buildy przerwały pracę w emulatorze');
-    assert.match(I.findings().find((x) => x.id === 'fail').title, /przerwały pracę w emulatorze/);
-  } finally {
-    Object.assign(CL, { S: saved.S, ViewsHelpers: saved.VH, App: saved.App });
-  }
-});
-
-// ---------------------------------------------------------------- teksty zgodne z modelem czasu
-test('advice follows the timing model: load stalls on M4 are PPB reads, VFMA chains on M4F, newlib names', () => {
-  load(['app/elfan.js', 'app/insights.js']);
-  const I = CL.Insights;
-  const C = CL.Timing.CORES;
-  assert.match(I.adviceFor('load', C.m4), /PPB/);
-  assert.doesNotMatch(I.adviceFor('load', C.m7), /PPB/, 'M7 ma opóźnienie wyniku LDR');
-  assert.match(I.adviceFor('fpu', C.m4), /nie przyspieszy/);
-  assert.doesNotMatch(I.adviceFor('fpu', C.m7), /nie przyspieszy/);
-  for (const n of ['_mprec_log10', '_init_signal', '__sigtramp', 'sysconf', '__register_exitproc'])
-    assert.equal((CL.ElfAn.classifyName([n]) || {}).sub, 'libc', n);
-  assert.equal(CL.ElfAn.classifyName(['sysconfig']), null);
-});
 
 test('array parameters with a constant size get a buffer of that size (the function may read all of it)', () => {
   const f = kod(`#define N 16

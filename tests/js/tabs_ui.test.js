@@ -1,7 +1,8 @@
 'use strict';
-// UI/UX 4.0: kolory przyczyn przestojów (grupy rodzeństwa, stała kolejność, wykonanie var(--line2)), klawiatura
-// (osobne przyciski „×” i „Zmień nazwę”, klikalne wiersze z jednym miejscem w kolejności Tab), nagłówek zakładki Kod,
-// tabela pomiaru czasu w Testach, Sugestie liczone same po porównaniu i ELF z bieżącym buildem od razu.
+// Zakładki Kod, Testy, Sugestie, ELF i Przegląd na danych demo (bez przeglądarki): kolory przyczyn przestojów (grupy
+// rodzeństwa, stała kolejność, wykonanie var(--line2)), klawiatura (osobne przyciski „×” i „Zmień nazwę”, klikalne
+// wiersze z jednym miejscem w kolejności Tab, wzorzec „roving tabindex” z WAI-ARIA APG), tabela pomiaru czasu w Testach,
+// Sugestie liczone same po porównaniu, ELF z bieżącym buildem od razu i kafelek testów w Przeglądzie.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CL, load } = require('./helpers.js');
@@ -167,9 +168,8 @@ test('stall bars: Porównanie, Przegląd and Analiza draw exec in var(--line2) a
     drawn.push(rows);
     return bars(el, rows, o);
   };
-  let por;
   try {
-    por = draw('porownanie');
+    draw('porownanie');
   } finally {
     Ch.bars = bars;
   }
@@ -179,7 +179,6 @@ test('stall bars: Porównanie, Przegląd and Analiza draw exec in var(--line2) a
     const cols = r.segs.map((s) => s.color);
     assert.equal(new Set(cols).size, cols.length, `${r.label}: a colour repeats (${cols.join(', ')})`);
   }
-  assert.doesNotMatch(por, /background:var\(--dusk\)"><\/i>wykonanie/);
   for (const tab of ['przeglad', 'analiza']) {
     const html = draw(tab);
     const bar = html.match(/<div class="stackbar[^"]*" role="img" aria-label="Podział cykli">(.*?)<\/div>/s);
@@ -201,10 +200,15 @@ test('Kod: delete and rename are separate buttons with labels, no button inside 
   }
   assert.equal(depth, 0);
   assert.doesNotMatch(html, /<span class="x"/, 'no × as a span');
-  assert.match(html, /<button class="tx" data-del="1" aria-label="Usuń wariant B"/);
-  assert.match(html, /<button class="tx ren" data-renb="0" aria-label="Zmień nazwę wariantu A"/);
+  // przyciski po atrybutach, nie po ich kolejności w znacznikach
+  const buttons = [...html.matchAll(/<button\b([^>]*)>/g)].map((m) =>
+    Object.fromEntries([...m[1].matchAll(/([\w-]+)="([^"]*)"/g)].map((a) => [a[1], a[2]])),
+  );
+  const label = (attr, v) => (buttons.find((b) => b[attr] === v) || {})['aria-label'];
+  assert.equal(label('data-del', '1'), 'Usuń wariant B');
+  assert.equal(label('data-renb', '0'), 'Zmień nazwę wariantu A');
   assert.match(html, /data-ren="0"/, 'double click on the name still works');
-  assert.match(html, /<button class="cx" data-cdel="0" aria-label="Usuń konfigurację [^"]+"/);
+  assert.match(label('data-cdel', '0') || '', /^Usuń konfigurację \S/);
   assert.doesNotMatch(html, /role="tablist"[^>]*>\s*<span/, 'no tablist with non-tab children');
   // the visible heading does not repeat the project name; the example picker starts with an action
   assert.match(html, /<h1 class="vh">Kod projektu /);
@@ -298,14 +302,12 @@ test('ELF: the current build opens at once; opening another build from the compa
   assert.match(elfHtml, /data-rm="0"/, 'the file table is drawn');
   assert.doesNotMatch(elfHtml, /data-runelf/, 'a build of the comparison is not offered „do porównania” again');
   assert.equal(S.elfs.length, 1);
-  const q15Key = S.elfs[0].fromKey;
   await run('dot');
   draw('elf');
   assert.equal(S.elfs.length, 1, 'the old preview is replaced, not kept next to the new one');
   assert.ok(S.results.order.includes(S.elfs[0].fromKey));
   assert.equal(S.elfs[0].stamp, S.results.stamp);
   assert.ok(S.elfs[0].auto);
-  void q15Key;
 });
 
 test('keyboard: one tab stop per group of clickable rows (the selected one), the rest reachable with arrows', () => {

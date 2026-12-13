@@ -142,7 +142,7 @@
     // warianty bez procedury danego źródła: tam źródło nie wygeneruje przerwań
     const perVar = S.variants.map((v) => ({ id: v.id, h: new Set(H.findHandlers(v.files)) }));
     const missingIn = (h) => perVar.filter((x) => !x.h.has(h)).map((x) => x.id);
-    el.innerHTML = `<section class="band">
+    el.innerHTML = `<section class="band">${CL.ViewsHelpers.staleNote()}
     <div class="head2"><div><h1>Przerwania: ile kosztuje obsługa i co zabiera programowi</h1>
       <p class="lede">Model NVIC: wejście do wyjątku (odłożenie 8 rejestrów na stos), priorytety i wywłaszczanie, tail-chaining, leniwe odkładanie FPU, WFI. Źródła przerwań symulujesz poniżej (jak timer albo przetwornik ADC), a procedury obsługi to funkcje <code>*_IRQHandler</code> / <code>SysTick_Handler</code> z Twojego kodu.</p></div></div>
     <div class="grid2">
@@ -354,12 +354,12 @@
     ${q.overload ? `<div class="err">Przeciążenie: ${esc(A.irqOverloadText(sel.b))}. Każdy powrót z przerwania zastaje następne zgłoszenie (tail-chaining), więc program główny nie dokończył pracy, a benchmark nie ma pomiaru. Zmniejsz częstotliwość albo skróć procedurę obsługi.</div>` : ''}
     ${(q.warn || []).map((w) => `<div class="err">${esc(w)}</div>`).join('')}
     <div class="kpis">
-      <div class="kpi${q.load > 0.7 ? ' bad' : ''}"><span>Obciążenie CPU przez przerwania</span><b>${U.fmt(100 * q.load, 1)}%</b><small>ciała ISR ${U.fmt(q.body)} + narzut ${U.fmt(ov.total)} cykli w oknie ${U.fmt(q.window)}</small></div>
+      <div class="kpi${q.load > 0.7 ? ' bad' : ''}"><span>Obciążenie CPU przez przerwania</span><b>${U.fmt(100 * q.load, 1)}%</b><small>ciała ISR ${U.fmt(q.body)} + narzut ${U.pl(ov.total, 'cykl', 'cykle', 'cykli')} w oknie ${U.fmt(q.window)}</small></div>
       <div class="kpi"><span>Narzut wejść i wyjść</span><b>${U.fmt(ov.total)}</b><small>wejścia ${U.fmt(ov.entry)} · wyjścia ${U.fmt(ov.exit)} · tail-chain ${U.fmt(ov.tail)} (${ov.tails}×) · FPU ${U.fmt(ov.lazy)}</small></div>
       <div class="kpi${q.overload ? ' bad' : ''}"><span>Benchmark z przerwaniami</span><b>${bench ? U.fmt(bench.cycles) : q.overload ? 'nie skończył się' : '–'}</b><small>${nb ? `bez przerwań ${U.fmt(nb.cycles)}${impact ? ' → +' + U.fmt(100 * (impact - 1), 1) + '%' : ''}` : 'włącz porównanie bez przerwań'}</small></div>
       <div class="kpi"><span>Wywłaszczenia</span><b>${U.fmt(ov.preempt)}</b><small>przerwanie o wyższym priorytecie przerwało inne</small></div>
     </div>
-    <div class="scroll"><table class="tbl"><thead><tr><th>procedura</th><th class="n">prio</th><th class="n">wywołań</th><th class="n">opóźnienie min / śr / max</th><th class="n">czas ISR min / śr / max</th><th class="n">na wywołanie z narzutem</th><th class="n">obciążenie</th><th class="n">max częstotl.</th><th class="n">zgubione</th><th class="n">tail-chain</th></tr></thead><tbody>
+    <div class="scroll"><table class="tbl"><thead><tr><th>procedura</th><th class="n">prio</th><th class="n">wywołań</th><th class="n">opóźnienie min / śr / max</th><th class="n">czas ISR min / śr / max</th><th class="n">na wywołanie z narzutem</th><th class="n" data-tip="Cykle samej procedury w oknie pomiaru, bez narzutu wejścia i wyjścia (ten jest w kafelku Narzut wejść i wyjść).">obciążenie ciałem ISR</th><th class="n">max częstotl.</th><th class="n">zgubione</th><th class="n">tail-chain</th></tr></thead><tbody>
     ${q.list
       .map(
         (s) => `<tr><td><code>${esc(s.name)}</code></td><td class="n">${s.prio}</td><td class="n">${U.fmt(s.n)}</td>
@@ -370,7 +370,7 @@
       )
       .join('')}
     </tbody></table></div>
-    <p class="note">Opóźnienie: od zgłoszenia przerwania do pierwszej instrukcji procedury (min = sam koszt wejścia; więcej, gdy trwa przerwanie o wyższym priorytecie albo są zablokowane). Czas ISR: cykle samej procedury bez przerwań zagnieżdżonych. Zgubione: zgłoszenie przyszło, gdy poprzednie jeszcze czekało (NVIC pamięta tylko jedno).</p>
+    <p class="note">Opóźnienie: od zgłoszenia przerwania do pierwszej instrukcji procedury (min = sam koszt wejścia; więcej, gdy trwa przerwanie o wyższym priorytecie albo są zablokowane). Czas ISR: cykle samej procedury bez przerwań zagnieżdżonych. Obciążenie ciałem ISR: te cykle w oknie pomiaru, bez narzutu wejścia i wyjścia, więc suma wierszy jest mniejsza niż obciążenie w kafelku. Zgubione: zgłoszenie przyszło, gdy poprzednie jeszcze czekało (NVIC pamięta tylko jedno).</p>
     <h3 class="mt">Oś czasu (początek okna)</h3><div id="irqTL" class="scroll"></div>
     <div class="legend"><span><i class="lg" style="background:var(--dusk)"></i>program główny</span><span><i class="lg" style="background:var(--rose)"></i>wejście / wyjście</span><span><i class="lg" style="background:var(--s3)"></i>ciało ISR</span><span><i class="lg" style="background:var(--s4)"></i>tail-chaining</span><span><i class="lg" style="background:var(--s5)"></i>odkładanie FPU</span></div></div>`;
   }
@@ -397,7 +397,7 @@
       if (a - t0 > span) break;
       const row = n > 0 ? nums.indexOf(n) + 2 : 1;
       const w = Math.max(1, x(Math.min(b, t0 + span)) - x(a));
-      svg += `<rect x="${x(a).toFixed(1)}" y="${row * rowH - 16}" width="${w.toFixed(1)}" height="12" fill="${col[k] || 'var(--s7)'}"><title>${esc(name(n))}: ${esc(k)} ${U.fmt(b - a)} cykli (od ${U.fmt(a - t0)})</title></rect>`;
+      svg += `<rect x="${x(a).toFixed(1)}" y="${row * rowH - 16}" width="${w.toFixed(1)}" height="12" fill="${col[k] || 'var(--s7)'}"><title>${esc(name(n))}: ${esc(k)} ${U.pl(b - a, 'cykl', 'cykle', 'cykli')} (od ${U.fmt(a - t0)})</title></rect>`;
       if (k === 'body' || k === 'entry')
         svg += `<rect x="${x(a).toFixed(1)}" y="${rowH - 16}" width="${w.toFixed(1)}" height="12" fill="var(--bg)" opacity=".85"/>`;
     }
@@ -494,7 +494,7 @@
       // lista w porcjach po 40: krótsza strona, reszta pod „Pokaż kolejne”
       const lim = Math.min(hit.length, S.cmMore || 40);
       U.$('#cmL', el).innerHTML =
-        `<p class="muted">${hit.length} funkcji${hit.length > lim ? `, pokazuję ${lim}` : ''}</p>` +
+        `<p class="muted">${U.pl(hit.length, 'funkcja', 'funkcje', 'funkcji')}${hit.length > lim ? `, pokazuję ${lim}` : ''}</p>` +
         hit
           .slice(0, lim)
           .map(
@@ -596,7 +596,7 @@
         .join('')}</div></div>
       <div class="panel"><h2>Co jest sprawdzane</h2><ol class="steps">
         <li><b>Referencja</b>: wariant startowy z -O2 na każdym rdzeniu. Jego wyjścia są wzorcem.</li>
-        <li><b>Flagi</b>: -O3, -Os, -Ofast, LTO, -funroll-loops, scalanie FMA, ${'GCC: -fvariable-expansion-in-unroller, -fipa-pta, -fsched-pressure'}.</li>
+        <li><b>Flagi</b>: -O3, -Os, -Ofast i LTO; w zakresie pełnym także -funroll-loops i scalanie FMA (<code>-ffp-contract=fast</code>), w głębokim jeszcze GCC: -fvariable-expansion-in-unroller, -fipa-pta, -fsched-pressure, clang: wymuszone rozwinięcie ×8.</li>
         <li><b>Transformacje źródła</b>: reguły z zakładki Sugestie, każda osobno (w zakresie szybkim 3 pierwsze, w pozostałych do 8), z dwoma najlepszymi zestawami flag.</li>
         <li><b>CMSIS-DSP</b>: pętle typu iloczyn skalarny, suma, operacje na wektorach, sinf/cosf → odpowiednie funkcje <code>arm_*</code>.</li>
         <li><b>Kombinacje</b> (poza zakresem szybkim): najlepszy wariant + kolejna reguła (zachłannie, do 2 kroków).</li>
@@ -663,7 +663,7 @@
             sel: !!e.pareto,
             short: e.v.id + ' ' + e.c.fk,
             label: e.v.name + ' · ' + e.c.label,
-            tip: `<b>${esc(e.v.desc || e.v.name)}</b><br>${esc(e.c.label)}<br>${U.fmt(e.cyc)} cykli, flash ${U.fmtB(e.flash)}`,
+            tip: `<b>${esc(e.v.desc || e.v.name)}</b><br>${esc(e.c.label)}<br>${U.pl(e.cyc, 'cykl', 'cykle', 'cykli')}, flash ${U.fmtB(e.flash)}`,
           })),
           { xLabel: 'flash', yLabel: 'cykle', logY: true },
         );
@@ -674,11 +674,17 @@
     const top = res.ranking.slice(0, 25),
       rej = res.cand.filter((e) => !(e.ver && e.ver.ok));
     const best = res.ranking[0];
+    // poprawni kandydaci odcięci limitem flash nie są ani w rankingu, ani wśród odrzuconych
+    const overFlash = res.cand.filter((e) => e.ver && e.ver.ok && e.cyc < Infinity).length - res.ranking.length;
+    // błąd względny 1e-7 z U.fmt(…, 6) wyglądałby jak 0
+    const relTxt = (x) => (!x ? '0' : x < 1e-3 ? x.toExponential(1).replace('.', ',') : U.fmt(x, 4));
+    // przyspieszenie poniżej 1 (wolniej niż -O2, np. przy celu „najmniejszy flash”) nie jest zielone
+    const spCls = (x) => (x > 1.005 ? 'good' : x < 0.995 ? 'badt' : '');
     return `<div class="panel"><h2>${best ? `Najlepiej: ${esc(best.v.desc || best.v.name)} z ${esc(best.c.label)}: ${U.fmt(best.speedup || 1, 2)}× względem -O2` : 'Brak poprawnych kandydatów'}</h2>
-    <p class="sub">${res.builds} buildów, ${res.ranking.length} poprawnych, ${rej.length} odrzuconych. Kompilator: ${esc(res.toolchain ? res.toolchain.banner : '')}.</p>
+    <p class="sub">${U.pl(res.builds, 'build', 'buildy', 'buildów')}: ${U.pl(res.ranking.length, 'poprawny', 'poprawne', 'poprawnych')}${overFlash ? `, ${U.pl(overFlash, 'poprawny', 'poprawne', 'poprawnych')} ponad limit flash` : ''}, ${U.pl(rej.length, 'odrzucony', 'odrzucone', 'odrzuconych')}. Kompilator: ${esc(res.toolchain ? res.toolchain.banner : '')}.</p>
     <div class="grid2"><div><div class="fig" id="oSc"></div>${Ch.legend(res.cores.map((id) => ({ color: SER[TM.CORE_ORDER.indexOf(id) % 8], label: TM.CORES[id].short })))}<p class="note">Wyróżnione punkty to front Pareto, osobno dla każdego rdzenia (nie da się poprawić czasu bez straty rozmiaru).</p></div>
     <div class="scroll tall"><table class="tbl"><thead><tr><th>#</th><th>kod</th><th>konfiguracja</th><th class="n">cykle</th><th class="n">vs -O2</th><th class="n">flash</th><th class="n">błąd wzgl.</th><th></th></tr></thead><tbody>
-    ${top.map((e, i) => `<tr${e.pareto ? ' class="sel"' : ''}><td>${i + 1}</td><td>${esc(e.v.desc || e.v.name)}</td><td>${esc(e.c.label)}</td><td class="n">${U.fmt(e.cyc)}</td><td class="n good">${U.fmt(e.speedup || 1, 2)}×</td><td class="n">${U.fmtB(e.flash)}</td><td class="n">${e.ver.maxRel ? U.fmt(e.ver.maxRel, 6) : '0'}</td><td><button class="lnk" data-apply="${i}">zastosuj</button></td></tr>`).join('')}
+    ${top.map((e, i) => `<tr${e.pareto ? ' class="sel"' : ''}><td>${i + 1}</td><td>${esc(e.v.desc || e.v.name)}</td><td>${esc(e.c.label)}</td><td class="n">${U.fmt(e.cyc)}</td><td class="n ${spCls(e.speedup || 1)}">${U.fmt(e.speedup || 1, 2)}×</td><td class="n">${U.fmtB(e.flash)}</td><td class="n">${relTxt(e.ver.maxRel)}</td><td><button class="lnk" data-apply="${i}">zastosuj</button></td></tr>`).join('')}
     </tbody></table></div></div>
     ${
       rej.length
@@ -705,10 +711,11 @@
       files: JSON.parse(JSON.stringify(e.v.files)),
     });
     const c = EX.mkCfg(e.c.opt, e.c.lto, e.c.fpu, e.c.flags, e.c.core);
-    if (!S.configs.some((x) => x.id === c.id)) S.configs.push(c);
-    else S.configs.find((x) => x.id === c.id).on = true;
+    const had = S.configs.find((x) => x.id === c.id);
+    if (!had) S.configs.push(c);
+    else had.on = true;
     A.persist();
-    U.toast(`Dodano wariant ${id} i konfigurację ${c.label}`, 'ok');
+    U.toast(`Dodano wariant ${id} i ${had ? 'włączono' : 'dodano'} konfigurację ${c.label}`, 'ok');
     A.setTab('kod');
   }
 })(typeof window !== 'undefined' ? (window.CL = window.CL || {}) : (global.CL = global.CL || {}));

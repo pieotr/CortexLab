@@ -1,7 +1,9 @@
-"""Old jobs and their folders are removed; running ones never are."""
+"""Jobs: old ones and their folders are removed (running ones never are), progress, error messages."""
 
+import errno
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -64,6 +66,57 @@ class Prune(unittest.TestCase):
 
     def test_missing_work_folder(self):
         self.assertEqual(jobs.prune(), [])
+
+    def test_prune_keeps_the_session_folder_of_a_running_accuracy_job(self):
+        """The reference may run for hours without writing to the session folder."""
+        folder = self.root / "acc_abcdef12"
+        folder.mkdir(parents=True)
+        (folder / "in_0.bin").write_bytes(b"x")
+        old = time.time() - 2 * jobs._KEEP_SECONDS
+        for p in (folder / "in_0.bin", folder):
+            os.utime(p, (old, old))
+        job = jobs.Job("acc")
+        job.folder = folder.name
+        jobs.JOBS[job.id] = job
+        jobs.prune()
+        self.assertTrue(folder.exists())
+        job.state = "done"
+        job.t1 = time.time()
+        jobs.prune()
+        self.assertFalse(folder.exists())
+
+
+class Progress(unittest.TestCase):
+    def test_progress_from_many_threads_is_not_lost(self):
+        job = jobs.Job("x")
+        threads = [threading.Thread(target=lambda: [job.advance() for _ in range(2000)]) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(job.done, 16000)
+
+
+class Messages(unittest.TestCase):
+    def test_file_system_errors_say_what_to_do(self):
+        full = OSError(errno.ENOSPC, "No space left on device", "/tmp/x.o")
+        self.assertIn("Brak miejsca na dysku", jobs.error_text(full))
+        self.assertIn("CORTEXLAB_WORK", jobs.error_text(full))
+        self.assertIn("Brak uprawnień", jobs.error_text(PermissionError(errno.EACCES, "Permission denied", "/x")))
+        self.assertIn("tylko do odczytu", jobs.error_text(OSError(errno.EROFS, "Read-only file system", "/x")))
+        self.assertEqual(jobs.error_text(RuntimeError("tekst")), "tekst")
+
+    def test_a_failed_job_reports_the_polish_message(self):
+        def fail(job):
+            raise OSError(errno.ENOSPC, "No space left on device", "/tmp/x")
+
+        job = jobs.start("test", fail)
+        self.addCleanup(jobs.JOBS.pop, job.id, None)
+        deadline = time.time() + 5
+        while job.state == "running" and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(job.state, "error")
+        self.assertIn("Brak miejsca na dysku", job.error)
 
 
 class SelftestFolder(unittest.TestCase):

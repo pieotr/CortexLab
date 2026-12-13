@@ -56,19 +56,52 @@ ${VT}`;
 const GCC = ['arm-none-eabi-gcc', ['-mcpu=cortex-m4', '-mthumb']];
 const CLANG = ['clang', ['--target=arm-none-eabi', '-mcpu=cortex-m4', '-mthumb', '-mfloat-abi=hard', '-fuse-ld=lld']];
 
-function build([cc, base], flags, src) {
+/** What GNU binutils say about a built file (an oracle independent of elfan.js): symbol sizes from nm -S and the
+ *  disassembly from objdump -d. */
+const GNU = new WeakMap();
+const HAVE_BINUTILS = have('arm-none-eabi-objdump') && have('arm-none-eabi-nm');
+function build([cc, base], flags, src, opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-elfdiff-'));
   try {
     fs.writeFileSync(path.join(dir, 'kod.c'), src);
-    const r = spawnSync(cc, [...base, '-g', ...flags, '-nostdlib', '-Wl,-e,main', '-o', 'kod.elf', 'kod.c'], {
+    const g = opts.noDebug ? [] : ['-g'];
+    const r = spawnSync(cc, [...base, ...g, ...flags, '-nostdlib', '-Wl,-e,main', '-o', 'kod.elf', 'kod.c'], {
       cwd: dir,
       encoding: 'utf8',
     });
     assert.equal(r.status, 0, r.stderr);
-    return CL.ELF.parseELF(fs.readFileSync(path.join(dir, 'kod.elf')));
+    const elf = CL.ELF.parseELF(fs.readFileSync(path.join(dir, 'kod.elf')));
+    if (HAVE_BINUTILS) {
+      const run = (t, a) => spawnSync(t, [...a, 'kod.elf'], { cwd: dir, encoding: 'utf8' }).stdout;
+      const size = new Map();
+      for (const m of run('arm-none-eabi-nm', ['-S']).matchAll(/^[0-9a-f]+ ([0-9a-f]+) [tT] (\S+)$/gm))
+        size.set(m[2], parseInt(m[1], 16));
+      GNU.set(elf, { size, dis: run('arm-none-eabi-objdump', ['-d', '--no-show-raw-insn']) });
+    }
+    return elf;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+/** Multiply-accumulates in the body of the loop of `fn` with the most of them, counted in GNU objdump output: the
+ *  body runs from the target of a conditional backward branch to that branch. */
+function macsPerIter(elf, fn) {
+  const body = GNU.get(elf)
+    .dis.match(new RegExp(`<${fn}>:\\n([\\s\\S]*?)(\\n\\n|$)`))[1]
+    .split('\n');
+  const rows = body
+    .map((l) => l.match(/^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$/))
+    .filter(Boolean)
+    .map((m) => ({ addr: parseInt(m[1], 16), mn: m[2], ops: m[3] }));
+  let best = 0;
+  for (const r of rows) {
+    const b = r.mn.match(/^b(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)(\.[nw])?$/);
+    const t = b && parseInt(r.ops, 16);
+    if (!b || !(t < r.addr)) continue;
+    const n = rows.filter((x) => x.addr >= t && x.addr <= r.addr && /^(mla|smla\w*|vfma|vmla)/.test(x.mn)).length;
+    best = Math.max(best, n);
+  }
+  return best;
 }
 /** One side of the comparison: analysis with the emulator profile of main (or the static estimate only). */
 function side(elf, name, opts = {}) {
@@ -86,39 +119,70 @@ const noteIds = (R) => R.notes.map((n) => n.id);
 test('formatting: Polish numbers, signed deltas and plurals', () => {
   const F = ED.fmt;
   assert.equal(F.dB(96), '+96 B');
-  assert.equal(F.dB(-12), '−12 B', 'a real minus sign');
+  assert.equal(F.dB(-12), '−12 B', 'a real minus sign (U+2212)');
+  assert.doesNotMatch(F.dB(0), /^[+−-]/, 'no change has no direction');
   assert.equal(F.dP(100, 25), '−75%');
-  assert.equal(F.pl(1, 'iteracja', 'iteracje', 'iteracji'), 'iteracja');
-  assert.equal(F.pl(3, 'iteracja', 'iteracje', 'iteracji'), 'iteracje');
-  assert.equal(F.pl(12, 'iteracja', 'iteracje', 'iteracji'), 'iteracji');
-  assert.equal(F.pl(22, 'iteracja', 'iteracje', 'iteracji'), 'iteracje');
+  assert.equal(F.dP(100, 112), '+12%');
+  // a small change keeps one decimal, with the Polish decimal comma (0.5% is not rounded up to 1% or down to 0%)
+  assert.equal(F.dP(1000, 1005), '+0,5%');
+  assert.equal(F.dP(100, 100), '0%');
+  // Polish plural: 1 → singular; 2–4, 22–24, 32–34… → "few"; 0, 5–21, 25–31, 112–114… → "many"
+  const it = (n) => F.pl(n, 'iteracja', 'iteracje', 'iteracji');
+  const want = { 0: 'iteracji', 1: 'iteracja', 2: 'iteracje', 4: 'iteracje', 5: 'iteracji', 12: 'iteracji' };
+  Object.assign(want, { 14: 'iteracji', 21: 'iteracji', 22: 'iteracje', 24: 'iteracje', 101: 'iteracji' });
+  Object.assign(want, { 112: 'iteracji', 1024: 'iteracje', 128: 'iteracji' });
+  for (const [n, w] of Object.entries(want)) assert.equal(it(Number(n)), w, n);
 });
 
 test(
   'GCC -O2 vs -O2 -funroll-loops: unrolling ×8, iterations 1024 → 128, added option',
   { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
   () => {
-    const R = ED.compare(
-      side(build(GCC, ['-O2'], DOT), 'O2'),
-      side(build(GCC, ['-O2', '-funroll-loops'], DOT), 'unroll'),
-    );
+    const A = build(GCC, ['-O2'], DOT),
+      B = build(GCC, ['-O2', '-funroll-loops'], DOT);
+    const R = ED.compare(side(A, 'O2'), side(B, 'unroll'));
     assert.ok(R.dyn, 'both runs measured');
     assert.deepEqual(noteIds(R), ['measured']);
     const g = loopIn(R, 'dot');
     assert.equal(g.kind, 'unroll');
     assert.equal(g.factor, 8);
+    if (HAVE_BINUTILS)
+      assert.equal(macsPerIter(B, 'dot') / macsPerIter(A, 'dot'), 8, 'GNU objdump: 8 MLA per iteration');
+    // N = 1024 multiply-adds, 8 per iteration of the unrolled loop
     assert.deepEqual([g.itersA, g.itersB], [1024, 128]);
     assert.ok(g.cycB < g.cycA, 'fewer cycles in the unrolled loop');
+    // user guide: cycles per iteration are per iteration of the original loop, 1024 on both sides
+    assert.ok(
+      Math.abs(g.cpiA - g.cycA / 1024) < 1e-9 && Math.abs(g.cpiB - g.cycB / 1024) < 1e-9,
+      `${g.cpiA} ${g.cpiB}`,
+    );
     assert.equal(loopIn(R, 'main').kind, 'unroll', 'the init loop in main is unrolled too');
     const top = strip(R.findings[0].html);
     assert.equal(R.findings[0].kind, 'unroll', 'unrolling is the headline');
     assert.match(top, /rozwinięta ×8: 1024 → 128 iteracji/);
+    // one backward branch per iteration: 1024 → 128 is −87.5%, shown rounded
     assert.match(top, /skoki −88%/);
     assert.deepEqual(R.flags.added, ['-funroll-loops']);
     assert.deepEqual(R.flags.removed, []);
     const dot = R.fns.find((r) => r.name === 'dot');
     assert.equal(dot.st, 'changed');
     assert.ok(dot.sizeB > dot.sizeA, 'unrolled code is bigger');
+    if (HAVE_BINUTILS)
+      assert.deepEqual(
+        [dot.sizeA, dot.sizeB],
+        [GNU.get(A).size.get('dot'), GNU.get(B).size.get('dot')],
+        'sizes as nm -S',
+      );
+    // N = 1001 is not a multiple of 8: the unrolled loop runs 125 or 126 times (GCC enters it in the middle for the
+    // remainder), the factor is still the 8 of the code, not 1001 / 126 = 7,9
+    const odd = ED.compare(
+      side(build(GCC, ['-O2', '-DN=1001'], DOT), 'O2'),
+      side(build(GCC, ['-O2', '-funroll-loops', '-DN=1001'], DOT), 'unroll'),
+    );
+    const go = loopIn(odd, 'dot');
+    assert.deepEqual([go.kind, go.factor, go.itersA], ['unroll', 8, 1001]);
+    assert.ok(go.itersB === 125 || go.itersB === 126, String(go.itersB));
+    assert.ok(findings(odd, 'unroll').some((t) => /rozwinięta ×8: 1001 → 12[56] iteracji/.test(t)));
     // the reverse direction reads as "no longer unrolled"
     const back = ED.compare(
       side(build(GCC, ['-O2', '-funroll-loops'], DOT), 'unroll'),
@@ -132,16 +196,37 @@ test(
 );
 
 test(
+  'GCC #pragma GCC unroll 2: unrolling ×2 (1024 → 512), not a different trip count',
+  { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
+  () => {
+    // GCC manual, "Loop-Specific Pragmas": the loop is unrolled 2 times; half the iterations, twice the work in each
+    // (the case of N = 512 below has half the iterations with the same work: a different trip count, no unrolling)
+    // (_Pragma on the line of the loop: the C lines stay those of A)
+    const src = DOT.replace(/^ {2}for \(int i = 0; i < n;/m, '  _Pragma("GCC unroll 2") for (int i = 0; i < n;');
+    const A = build(GCC, ['-O2'], DOT),
+      B = build(GCC, ['-O2'], src);
+    if (HAVE_BINUTILS)
+      assert.equal(macsPerIter(B, 'dot') / macsPerIter(A, 'dot'), 2, 'GNU objdump: 2 MLA per iteration');
+    const R = ED.compare(side(A, 'O2'), side(B, 'unroll2'));
+    const g = loopIn(R, 'dot');
+    assert.deepEqual([g.kind, g.factor, g.itersA, g.itersB], ['unroll', 2, 1024, 512]);
+    assert.ok(!noteIds(R).includes('iters'), 'no warning about different trip counts');
+    assert.ok(findings(R, 'unroll').some((t) => /dot \(kod\.c:7\) rozwinięta ×2: 1024 → 512 iteracji/.test(t)));
+  },
+);
+
+test(
   'clang -O2 -fno-unroll-loops vs -O2: unroll factor matches the iteration ratio',
   { skip: !HAVE_CLANG && 'clang/ld.lld not available' },
   () => {
-    const R = ED.compare(
-      side(build(CLANG, ['-O2', '-fno-unroll-loops'], DOT), 'no-unroll'),
-      side(build(CLANG, ['-O2'], DOT), 'O2'),
-    );
+    const A = build(CLANG, ['-O2', '-fno-unroll-loops'], DOT),
+      B = build(CLANG, ['-O2'], DOT);
+    const R = ED.compare(side(A, 'no-unroll'), side(B, 'O2'));
     const g = loopIn(R, 'dot');
     assert.equal(g.kind, 'unroll');
     assert.ok(g.factor >= 2, 'clang unrolls dot()');
+    // the factor depends on the clang version: the oracle is the number of MLA per iteration in GNU objdump
+    if (HAVE_BINUTILS) assert.equal(g.factor, macsPerIter(B, 'dot') / macsPerIter(A, 'dot'));
     assert.deepEqual([g.itersA, g.itersB], [1024, 1024 / g.factor]);
     assert.ok(findings(R, 'unroll').some((t) => t.includes(`dot (kod.c:7) rozwinięta ×${g.factor}`)));
     assert.equal(R.flags.recorded, false, 'clang does not record its options');
@@ -244,6 +329,40 @@ test(
     const S = ED.compare(side(elf, 'a', { stamp: 1 }), side(elf, 'b', { stamp: 2 }));
     assert.ok(noteIds(S).includes('inputs'));
     assert.ok(!noteIds(S).includes('measured'));
+  },
+);
+
+test(
+  'GCC vs clang and a build without -g: the comparison says why it is less reliable',
+  { skip: (!HAVE_GCC || !HAVE_CLANG) && 'arm-none-eabi-gcc or clang/ld.lld not available' },
+  () => {
+    // user guide, "Kiedy porównanie jest niemiarodajne": different compilers, missing line information
+    const gcc = build(GCC, ['-O2'], DOT);
+    const R = ED.compare(side(gcc, 'gcc'), side(build(CLANG, ['-O2'], DOT), 'clang'));
+    const comp = R.notes.find((n) => n.id === 'comp');
+    assert.ok(comp, 'different compilers');
+    assert.match(strip(comp.html), /Różne kompilatory: GNU C\S* [\d.]+ i clang version [\d.]+/);
+    assert.ok(!noteIds(R).includes('lines'), 'both have line information');
+    const L = ED.compare(side(gcc, 'g'), side(build(GCC, ['-O2'], DOT, { noDebug: true }), 'no-g'));
+    const n = L.notes.find((x) => x.id === 'lines');
+    assert.ok(n, 'B without line information');
+    assert.match(strip(n.html), /^B nie ma informacji o liniach C \(build bez -g\)/);
+    assert.ok(!noteIds(L).includes('comp'), 'same compiler');
+  },
+);
+
+test(
+  'names read from the ELF are HTML-escaped in the findings',
+  { skip: !HAVE_GCC && 'arm-none-eabi-gcc not available' },
+  () => {
+    // a symbol name is any byte string in a file the user loads; it must not become markup
+    const A = build(GCC, ['-O2', '-DNOINL'], INL);
+    for (const x of [...A.funcs, ...A.symbols]) if (x.name === 'helper') x.name = 'helper<img src=x>';
+    const R = ED.compare(side(A, 'noinline'), side(build(GCC, ['-O2'], INL), 'inline'));
+    const f = R.findings.find((x) => x.kind === 'inline');
+    assert.ok(f, 'the inlined function is reported');
+    assert.match(f.html, /<code>helper&lt;img src=x&gt;<\/code>/);
+    assert.doesNotMatch(f.html, /<img/);
   },
 );
 

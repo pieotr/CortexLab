@@ -25,6 +25,15 @@
   const list = () => U.store.get('projects', []) || [];
   const writeList = (l) => U.store.set('projects', l);
   const newId = () => 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  /** Najdłuższa nazwa projektu (lista projektów, nagłówek zakładki Kod, nazwa pliku eksportu). */
+  const NAME_MAX = 80;
+  /** Nazwa w jednej linii: tabulatory, \r\n i wielokrotne spacje → jedna spacja, najwyżej NAME_MAX znaków. */
+  const cleanName = (name, max) =>
+    String(name || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, max || NAME_MAX)
+      .trim();
   function uniqueName(name, except) {
     const names = new Set(
       list()
@@ -122,6 +131,7 @@
   P.create = (name, fill, auto) => {
     A().persist();
     const id = newId();
+    name = cleanName(name) || exTitle(S.exId);
     writeList(list().concat([{ id, name: uniqueName(name), updated: Date.now(), exId: S.exId, auto: !!auto }]));
     setCurrent(id);
     if (fill) {
@@ -156,10 +166,7 @@
   P.rename = (id, name, auto) => {
     const l = list();
     const e = l.find((x) => x.id === id);
-    name = String(name || '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 80);
+    name = cleanName(name);
     if (e && name) {
       e.name = name === e.name ? name : uniqueName(name, id);
       e.auto = !!auto;
@@ -184,6 +191,8 @@
     }
   };
   P.name = (id) => (list().find((x) => x.id === (id || cur)) || {}).name || 'Projekt';
+  /** Nazwa kopii bieżącego projektu: długa nazwa jest skracana, żeby przyrostek „(kopia)” się zmieścił. */
+  const copyName = () => cleanName(P.name(), NAME_MAX - 8) + ' (kopia)';
   /** Nazwa bieżącego projektu nadana automatycznie (tytuł przykładu), nie przez użytkownika. */
   P.autoNamed = (id) => autoNamed(list().find((x) => x.id === (id || cur)));
 
@@ -257,7 +266,7 @@
       const exRef = (ex && ex.acc && ex.acc.ref && ex.acc.ref.code) || '';
       st.acc = Object.assign({}, st.acc, { refImported: st.acc.ref.code !== exRef });
     }
-    const nm = typeof o.name === 'string' ? o.name.trim().slice(0, 80) : '';
+    const nm = typeof o.name === 'string' ? cleanName(o.name) : '';
     A().persist();
     const id = newId();
     U.store.set(KEY(id), st);
@@ -339,9 +348,7 @@
         const id = newId();
         U.store.set(KEY(id), snap);
         writeList(
-          list().concat([
-            { id, name: uniqueName(P.name() + ' (kopia)'), updated: Date.now(), exId: snap.exId, auto: false },
-          ]),
+          list().concat([{ id, name: uniqueName(copyName()), updated: Date.now(), exId: snap.exId, auto: false }]),
         );
         setCurrent(id);
         A().render();
@@ -401,7 +408,7 @@
       }
     };
     U.$('#prjDup', el).onclick = () => {
-      P.create(P.name() + ' (kopia)', null);
+      P.create(copyName(), null);
       A().render();
       U.toast('Utworzono kopię: ' + P.name(), 'ok');
     };
@@ -410,6 +417,7 @@
         !(await U.dialog('Usunąć projekt „' + P.name() + '”?', {
           text: 'Kod, testy i konfiguracje tego projektu znikną z przeglądarki. Jeśli chcesz je zachować, najpierw je wyeksportuj.',
           ok: 'Usuń',
+          danger: true,
         }))
       )
         return;
@@ -520,7 +528,7 @@
     let where = 'all';
     if (S.variants.length > 1) {
       where = await U.choose(
-        `Importować ${ok.length} ${ok.length === 1 ? 'plik' : ok.length < 5 ? 'pliki' : 'plików'}?`,
+        `Importować ${U.pl(ok.length, 'plik', 'pliki', 'plików')}?`,
         'Wspólne pliki (nagłówki, dane, pomocnicze funkcje) dodaj do wszystkich wariantów. Inną wersję algorytmu dodaj tylko do jednego, żeby porównać ją z resztą.',
         [
           { id: 'one', label: 'Tylko do wariantu ' + vv.id },
@@ -536,10 +544,13 @@
     const clash = ok.filter((f) => targets.some((v) => v.files.some((x) => x.name === f.name && x.code !== f.code)));
     if (
       clash.length &&
-      !(await U.dialog(`Zastąpić ${clash.length === 1 ? 'plik ' + clash[0].name : clash.length + ' plików'}?`, {
-        text: `${clash.map((f) => f.name).join(', ')} ${clash.length === 1 ? 'już jest' : 'już są'} w projekcie z innym kodem. Importowana wersja zastąpi obecną${where === 'all' ? ' we wszystkich wariantach' : ''}.`,
-        ok: 'Zastąp',
-      }))
+      !(await U.dialog(
+        `Zastąpić ${clash.length === 1 ? 'plik ' + clash[0].name : U.pl(clash.length, 'plik', 'pliki', 'plików')}?`,
+        {
+          text: `${clash.map((f) => f.name).join(', ')} ${clash.length === 1 ? 'już jest' : 'już są'} w projekcie z innym kodem. Importowana wersja zastąpi obecną${where === 'all' ? ' we wszystkich wariantach' : ''}.`,
+          ok: 'Zastąp',
+        },
+      ))
     )
       return;
     for (const v of targets)
@@ -561,7 +572,7 @@
     A().persist();
     A().render();
     U.toast(
-      `Zaimportowano ${ok.length} ${ok.length === 1 ? 'plik' : ok.length < 5 ? 'pliki' : 'plików'}${guessed ? `, mierzona funkcja: ${S.bench.calls[0].func}` : ''}${skipped.length ? `. Pominięto: ${skipped.slice(0, 4).join(', ')}${skipped.length > 4 ? '…' : ''}` : ''}`,
+      `Zaimportowano ${U.pl(ok.length, 'plik', 'pliki', 'plików')}${guessed ? `, mierzona funkcja: ${S.bench.calls[0].func}` : ''}${skipped.length ? `. Pominięto: ${skipped.slice(0, 4).join(', ')}${skipped.length > 4 ? '…' : ''}` : ''}`,
       'ok',
     );
   };

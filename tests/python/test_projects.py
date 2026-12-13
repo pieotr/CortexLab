@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from cortexlab import projects, server
+from cortexlab import build, flags, projects, server
 from cortexlab.paths import APP_DIR
 
 EXAMPLES = APP_DIR / "examples"
@@ -126,6 +126,15 @@ class Scanners(unittest.TestCase):
             rel = sorted(s["rel"] for s in projects._cubeide_sources(build, root))
             self.assertEqual(rel, sorted(["Core/Src/main.c", str((outside / "dsp.c").resolve())]))
 
+    def test_damaged_compile_commands_is_explained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "CMakeLists.txt").write_text("")
+            (Path(tmp) / "build").mkdir()
+            for text in ("{nie json", '{"a": 1}', "[1, 2]", ""):
+                (Path(tmp) / "build" / "compile_commands.json").write_text(text)
+                with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, "uszkodzony albo niepełny"):
+                    projects.scan_project(tmp)
+
 
 class MakeParser(unittest.TestCase):
     def test_assignment_kinds_and_expansion(self):
@@ -133,10 +142,6 @@ class MakeParser(unittest.TestCase):
         self.assertEqual(projects.make_expand("$(B)", v), "x y z")
         self.assertEqual(v["C"], "1")
         self.assertEqual(v["D"].split(), ["long", "line"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ProjectBench(unittest.TestCase):
@@ -190,3 +195,89 @@ class ProjectBench(unittest.TestCase):
             self.assertEqual(flags.count("-iquote"), 1, "one -iquote per folder")
             own = next(s for s in srcs if s["path"] == str(b))
             self.assertNotIn("-iquote", own["flags"], "the project sources keep their own flags")
+
+
+class ResponseFiles(unittest.TestCase):
+    """CMake + Ninja on Windows keeps include folders in includes_C.rsp: they must survive the @file filter."""
+
+    def project(self, tmp: Path, rsp: str | None) -> dict:
+        build_dir = tmp / "build"
+        (build_dir / "CMakeFiles" / "app.dir").mkdir(parents=True)
+        (tmp / "CMakeLists.txt").write_text("")
+        (tmp / "main.c").write_text("int main(void) { return 0; }\n")
+        if rsp is not None:
+            (build_dir / "CMakeFiles" / "app.dir" / "includes_C.rsp").write_text(rsp)
+        cmd = (
+            "arm-none-eabi-gcc -DUSE_HAL @CMakeFiles/app.dir/includes_C.rsp -mcpu=cortex-m4 -O2 "
+            f"-o CMakeFiles/app.dir/main.c.obj -c {tmp / 'main.c'}"
+        )
+        entries = [{"directory": str(build_dir), "command": cmd, "file": str(tmp / "main.c")}]
+        (build_dir / "compile_commands.json").write_text(json.dumps(entries))
+        return projects.scan_project(str(tmp))
+
+    def test_includes_from_the_response_file_are_kept(self):
+        with tempfile.TemporaryDirectory() as t:
+            info = self.project(Path(t), '-IC:/proj/Core/Inc "-IC:/Program Files/x" -fplugin=evil.so')
+            args = flags.filter_project_flags(info["sources"][0]["args"])
+        self.assertEqual(args, ["-DUSE_HAL", "-IC:/proj/Core/Inc", "-IC:/Program Files/x"])
+
+    def test_missing_response_file_is_a_warning(self):
+        with tempfile.TemporaryDirectory() as t:
+            info = self.project(Path(t), None)
+            args = flags.filter_project_flags(info["sources"][0]["args"])
+        self.assertEqual(args, ["-DUSE_HAL"])
+        self.assertTrue(any("includes_C.rsp" in w and "cmake --build" in w for w in info["warnings"]), info)
+
+
+GCC = {"kind": "gcc", "path": "/opt/arm/bin/arm-none-eabi-gcc"}
+M4_O2 = {"core": "m4", "opt": "O2"}
+
+
+class UnsafeProjectFlags(unittest.TestCase):
+    """Flags read from an opened project (compile_commands.json, makefiles, build.ninja) reach the compiler and the
+    linker only without the ones that run programs or write files elsewhere (flags.py, the same list as for extra
+    flags of a configuration)."""
+
+    UNSAFE = ("-fplugin=/tmp/x.so", "-B/tmp/evil", "-Wl,--plugin=/tmp/x.so", "-Wl,-Map=/tmp/x.map", "@/tmp/args")
+
+    def assert_clean(self, cmd: list[str]):
+        for bad in self.UNSAFE:
+            self.assertNotIn(bad, cmd)
+        self.assertFalse([a for a in cmd if "plugin" in a or a.startswith(("-B", "@"))], cmd)
+
+    def link(self, link: dict) -> list[str]:
+        info = {"link": link, "ldscript": None, "build_dir": "/tmp", "sources": [{"file": "/tmp/main.c"}]}
+        with mock.patch.object(projects, "run", return_value=(0, "", 0.0)) as run:
+            projects._link_project(info, M4_O2, GCC, False, ["/tmp/main.o"], Path("/tmp/out"))
+        return run.call_args[0][0]
+
+    def test_sources_of_a_project_bench(self):
+        flags_ = build._project_source_flags(GCC, M4_O2, ["-DX", *self.UNSAFE, "-Iinc"])
+        self.assert_clean(flags_)
+        self.assertIn("-DX", flags_)
+        self.assertIn("-Iinc", flags_)
+
+    def test_sources_of_a_project_build(self):
+        flags_ = projects.project_flags_for_config(["-mcpu=cortex-m4", "-DX", *self.UNSAFE], M4_O2, GCC, False)
+        self.assert_clean(flags_)
+        self.assertIn("-DX", flags_)
+
+    def test_link_flags(self):
+        cmd = self.link(
+            {"flags": ["-mthumb", *self.UNSAFE], "link_flags": ["-Wl,--gc-sections"], "link_path": [], "libs": []}
+        )
+        self.assert_clean(cmd[: cmd.index("-o")])
+        self.assertIn("-Wl,--gc-sections", cmd)
+
+    def test_link_libraries_and_paths_from_build_ninja(self):
+        """LINK_LIBRARIES and LINK_PATH of build.ninja go to the linker too (projects.py reads them unfiltered)."""
+        cmd = self.link(
+            {"flags": [], "link_flags": [], "link_path": ["-L/opt/lib", "-B/tmp/evil"], "libs": ["-lm", *self.UNSAFE]}
+        )
+        self.assert_clean([a for a in cmd if not a.startswith(f"-Wl,-Map={Path('/tmp/out')}")])
+        self.assertIn("-lm", cmd)
+        self.assertIn("-L/opt/lib", cmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

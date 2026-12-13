@@ -1,5 +1,6 @@
 'use strict';
-// Optimisation suggestions: expected rules fire, and every rewritten source still compiles.
+// Optimisation suggestions: expected rules fire, every rewritten source still compiles and computes the same, profile
+// hints, escaping and order; also the optimizer (budget, verification, ranking per core).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -721,4 +722,49 @@ test('profile hint "FPU busy" names double on a core whose FPU computes it slowl
   assert.match(tip('m55'), /zamień na float/);
   assert.doesNotMatch(tip('m4'), /F64/, 'Cortex-M4F has no double on the FPU');
   assert.match(tip('m4'), /VFMA\/VMLA \(3 cykle\), VDIV\/VSQRT \(14 cykli\)/);
+});
+
+test('profile hints: names from the project are escaped in the HTML text; the title is plain text', () => {
+  // views2.js wstawia why jako HTML, a tytuł przez esc(): nazwa w tytule bez encji, w treści tylko jako encje
+  const prof = {
+    label: 'A <img src=x onerror=alert(1)> & co',
+    bench: 0,
+    run: {
+      cycles: 1000,
+      benches: [
+        {
+          id: 0,
+          name: 'b<1> & 2',
+          cycles: 1000,
+          reasons: { load: 400 },
+          profile: [{ name: '__aeabi_dadd', self: 300 }],
+        },
+      ],
+    },
+  };
+  const hints = run('int f(int a) { return a; }\n', 'm4', prof).filter((s) => /^prof-/.test(s.rule));
+  assert.deepEqual(hints.map((s) => s.rule).sort(), ['prof-load', 'prof-soft']);
+  for (const h of hints) {
+    assert.ok(!h.why.includes('<img') && !h.why.includes('b<1>'), h.why);
+    assert.ok(h.why.includes('A &lt;img src=x onerror=alert(1)&gt; &amp; co'), h.why);
+    assert.ok(h.why.includes('b&lt;1&gt; &amp; 2'), h.why);
+    assert.match(h.title, /benchmarku „b<1> & 2”/, 'no entities in a text that the view escapes again');
+  }
+});
+
+test('suggestions are ordered by impact (errors and large gains first), then by line', () => {
+  const rank = ['błąd', 'duży', 'ostrzeżenie', 'średni', 'mały', 'info'];
+  for (const core of ['m0', 'm4', 'm7', 'm55']) {
+    const out = CL.Suggest.analyze(EXTRA, { tests: '', core });
+    assert.ok(out.length >= 3, core);
+    for (let i = 1; i < out.length; i++) {
+      const a = rank.indexOf(out[i - 1].impact),
+        b = rank.indexOf(out[i].impact);
+      assert.ok(a >= 0 && b >= 0, out[i].impact);
+      assert.ok(
+        a < b || (a === b && out[i - 1].line <= out[i].line),
+        `${core}: ${out[i - 1].rule} before ${out[i].rule}`,
+      );
+    }
+  }
 });

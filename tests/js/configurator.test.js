@@ -44,15 +44,19 @@ test('old saved specs keep what they measured: one data set, arguments known to 
   // idempotentna i bez zmiany oryginału
   assert.deepEqual(H.migrateSpec(m), m);
   assert.equal(old.v, undefined);
-  // nowy format: trzy zestawy, argumenty ukryte przed kompilatorem
+  // nowy format: trzy zestawy (user-guide: „Zestawy danych (domyślnie 3)”), argumenty ukryte przed kompilatorem
   const n = H.migrateSpec({ v: 2, calls: [] });
-  assert.equal(n.sets, H.DEF_SETS);
+  assert.equal(n.sets, 3);
   assert.equal(n.opaque, true);
-  // śmieci z pliku: wartości przycięte, wywołania bez funkcji pominięte
+  // śmieci z pliku: wartości przycięte do tego, co pozwala formularz (Powtórzenia 1–20, Zestawy 1–MAX_SETS),
+  // wywołania bez funkcji pominięte
   const j = H.migrateSpec({ N: -5, reps: 99, sets: 'x', calls: [null, { args: [] }, { func: 'g' }] });
   assert.equal(j.N, 1);
   assert.equal(j.reps, 20);
-  assert.equal(j.sets, 1);
+  assert.equal(j.sets, 1, 'an old spec has one set');
+  assert.equal(H.migrateSpec({ v: 2, sets: 'x' }).sets, 3, 'a new spec with an unreadable count: the default');
+  assert.equal(H.migrateSpec({ v: 2, sets: 99 }).sets, H.MAX_SETS, 'not more sets than the form allows');
+  assert.equal(H.migrateSpec({ v: 2, sets: 0, reps: 0 }).sets, 1);
   assert.deepEqual(
     j.calls.map((c) => [c.func, c.args.length]),
     [['g', 0]],
@@ -77,17 +81,26 @@ test('the old global float tolerance (ULP of the output scale) becomes a relativ
   assert.deepEqual(m.calls[0].retTol, { kind: 'rel', value: Number((64 * 2 ** -23).toPrecision(3)) });
   assert.equal(m.calls[0].args[0].tol.kind, 'rel');
   assert.equal(m.calls[0].args[1].tol, undefined, 'integers stay exact');
-  assert.equal(H.migrateSpec(old, 16).calls[0].retTol, undefined, 'the old default changes nothing');
+  // 16 ULP to dawna wartość domyślna (nie wybór użytkownika): wyjścia dostają nową domyślną tolerancję
+  assert.equal(H.migrateSpec(old, 16).calls[0].retTol, undefined, 'the old default sets no tolerance of its own');
 });
 
 test('old generated code is unchanged for old specs (one set, one measurement)', () => {
   const ex = EX.byId('dot');
   const old = JSON.parse(JSON.stringify(ex.bench));
   delete old.v;
-  const code = H.mainC(H.resolveSpec(old, ex.variants[0].files, ex.tests, ''), [], []).code;
+  const gen = (spec) => H.mainC(H.resolveSpec(spec, ex.variants[0].files, ex.tests, ''), [], []).code;
+  const code = gen(old);
   assert.match(code, /CL_KEEP float cl_0_a\[256\] = \{/);
-  assert.doesNotMatch(code, /cl_load_0|cl_s/);
+  // argumenty jako stałe (kompilator je zna), jedno wywołanie bez pętli po zestawach
   assert.match(code, /cl_ret = dot_f32\(cl_0_a, cl_0_b, 256\);/);
+  // kontrola: ten sam przykład w nowym formacie ma zestawy (licznik cl_s, wyjścia „[zestaw 2]”), więc brak tych
+  // śladów w starym kodzie coś znaczy, także po zmianie nazw pomocniczych zmiennych
+  const now = gen(H.migrateSpec(ex.bench));
+  assert.match(now, /\bcl_s\b/);
+  assert.match(now, /dot_f32 → wynik \[zestaw 2\]/);
+  assert.doesNotMatch(code, /\bcl_s\b/);
+  assert.doesNotMatch(code, /\[zestaw \d/);
 });
 
 test('with several data sets only set 1 opens and closes the measurement (a board keeps its time)', () => {
@@ -108,10 +121,14 @@ test('with several data sets only set 1 opens and closes the measurement (a boar
 });
 
 test('every example and lesson spec loads, is valid and pristine after loading', () => {
+  // jak isPristine w main.js: JSON bez pól „_” (dopisuje je generator)
+  const strip = (x) => JSON.stringify(x, (k, v) => (k.charAt(0) === '_' ? undefined : v));
   for (const ex of EX.list) {
     const m = H.migrateSpec(ex.bench);
     assert.equal(m.v, H.SPEC_V, ex.id);
     for (const v of ex.variants) assert.deepEqual(errs(m, v.files, ex.tests), [], `${ex.id}/${v.id}`);
+    // otwarty przykład (S.bench = migrateSpec(ex.bench)) porównany z przykładem: bez zmian, więc „nietknięty”
+    assert.equal(strip(H.migrateSpec(m)), strip(m), `${ex.id}: loading twice changes nothing`);
   }
   assert.equal(H.migrateSpec(EX.byId('lto').bench).opaque, false, 'the -flto trap keeps constant arguments');
   assert.equal(H.migrateSpec(EX.byId('dot').bench).opaque, true);
@@ -174,6 +191,11 @@ test('the proposal from the types: roles, sizes, enum and structure members', ()
     ['gain', 'off', 'lvl', 'on', 'c', 'count=0'],
   );
   assert.equal(argOf(sv, 'st').fill, 'fields', 'state structure: members get values too');
+  // user-guide: „liczniki i indeksy (count, idx, len, head…) 0”
+  assert.deepEqual(
+    argOf(sv, 'st')._fields.map((e) => e.path + (e.zero ? '=0' : '')),
+    ['z', 'idx=0'],
+  );
   assert.equal(argOf(sv, 'cfg').len, '1');
   const code = H.mainC(H.resolveSpec(H.newSpec(fnOf(FILES, 'sv'), FILES), FILES, '', ''), [], []).code;
   assert.match(code, /static const int cl_e0\[3\] = \{ LOW, MID, HIGH \};/);
@@ -210,6 +232,18 @@ test('the function list follows the code in the editor, without compiling', () =
     H.funcList(files).map((f) => f.name),
     ['b', 'c'],
   );
+  // nagłówek dołączony przez jeden plik .c: jego funkcje są na liście, ale static inline nie (user-guide: bez static)
+  files[1].code = '#include "pom.h"\n' + files[1].code;
+  files.push({
+    name: 'pom.h',
+    code: 'static inline int pom_s(int x) { return x; }\nint pom(int x) { return pom_s(x); }\n',
+  });
+  assert.deepEqual(
+    H.funcList(files).map((f) => f.name),
+    ['b', 'c', 'pom'],
+  );
+  files.pop();
+  files[1].code = files[1].code.replace('#include "pom.h"\n', '');
   // wybrana funkcja zniknęła z kodu: błąd przed kompilacją, a generator i tak daje kod bez wywołania
   const spec = H.newSpec(fnOf([{ name: 'k.c', code: 'int a(int x) { return x; }' }], 'a'), files);
   const e = errs(spec, files);
@@ -218,6 +252,9 @@ test('the function list follows the code in the editor, without compiling', () =
 });
 
 // ------------------------------------------------------------------ błędy przed kompilacją
+// user-guide („Błędy konfiguracji”): wartość spoza typu, nieznana stała, długość, której nie da się policzyć, „od”
+// większe niż „do”, CSV z tekstem albo liczbami spoza typu, ULP dla liczb całkowitych, za dużo danych na RAM, brak
+// funkcji referencyjnej to błędy (blokują kompilację); bufor krótszy niż n + taps - 1 i krótkie CSV to uwagi
 test('configuration errors are found at the field, with a hint, before compiling', () => {
   const spec = H.newSpec(fnOf(FILES, 'iq'), FILES);
   const c = spec.calls[0];
@@ -226,47 +263,61 @@ test('configuration errors are found at the field, with a hint, before compiling
     k = c.args.indexOf(argOf(c, 'k')),
     m = c.args.indexOf(argOf(c, 'm'));
   assert.deepEqual(errs(spec, FILES), []);
+  // pierwsza uwaga przy polu: musi być błędem (blokuje kompilację), nie uwagą
+  const err = (ai, field, re) => {
+    const x = at(ai, field)[0];
+    assert.ok(x, `no message at ${ai}/${field}`);
+    assert.equal(x.level, 'err', x.msg);
+    if (re) assert.match(x.msg, re);
+  };
   argOf(c, 'k').value = '300';
-  assert.match(at(k, 'value')[0].msg, /nie mieści się w typie uint8_t/);
+  err(k, 'value', /nie mieści się w typie uint8_t/);
   argOf(c, 'k').value = 'NIE_MA';
-  assert.match(at(k, 'value')[0].msg, /nie jest liczbą ani stałą/);
+  err(k, 'value', /nie jest liczbą ani stałą/);
   argOf(c, 'k').value = '3';
   argOf(c, 'm').value = 'MAX';
-  assert.equal(at(m, 'value')[0].level, 'err');
+  err(m, 'value');
   argOf(c, 'm').value = '*';
   assert.deepEqual(errs(spec, FILES), []);
   argOf(c, 'a').min = '100';
   argOf(c, 'a').max = '-100';
+  err(a, 'max');
   assert.equal(at(a, 'max')[0].fix.key, 'swap');
   argOf(c, 'a').min = '-40000';
   argOf(c, 'a').max = '';
-  assert.match(at(a, 'min')[0].msg, /int16_t/);
+  err(a, 'min', /int16_t/);
   delete argOf(c, 'a').min;
   argOf(c, 'a').fill = 'csv';
   argOf(c, 'a').csv = 'x;y;1';
-  assert.match(at(a, 'csv')[0].msg, /„x” nie jest liczbą/);
+  err(a, 'csv', /„x” nie jest liczbą/);
+  argOf(c, 'a').csv = '1;70000;3';
+  err(a, 'csv', /70000 nie mieści się w typie int16_t/);
   argOf(c, 'a').csv = '1;2;3';
   assert.equal(at(a, 'csv')[0].level, 'warn', 'fewer values than elements: repeated');
-  assert.equal(at(a, 'csv')[0].fix.value, '3');
+  assert.deepEqual(
+    [at(a, 'csv')[0].fix.key, at(a, 'csv')[0].fix.value],
+    ['len', '3'],
+    'fix: buffer as long as the data',
+  );
   argOf(c, 'a').fill = 'const';
   argOf(c, 'a').value = '1e9';
-  assert.equal(at(a, 'const')[0].level, 'err');
+  err(a, 'const');
   argOf(c, 'a').value = '7';
   argOf(c, 'a').len = 'len +';
-  assert.match(at(a, 'len')[0].msg, /nie da się policzyć/);
+  err(a, 'len', /nie da się policzyć/);
   argOf(c, 'a').len = '0';
-  assert.equal(at(a, 'len')[0].level, 'err');
+  err(a, 'len');
   argOf(c, 'a').len = 'N';
   c.retTol = { kind: 'ulp', value: 4 };
-  assert.match(at(-1, 'tol')[0].msg, /ULP dotyczy tylko liczb float/);
+  err(-1, 'tol', /ULP dotyczy tylko liczb float/);
   c.retTol = { kind: 'abs', value: 'dużo' };
-  assert.equal(at(-1, 'tol')[0].level, 'err');
+  err(-1, 'tol');
   c.retTol = { kind: 'abs', value: 2 };
   c.retExpect = '1, 2';
-  assert.match(at(-1, 'expect')[0].msg, /jedna liczba/);
+  err(-1, 'expect', /jedna liczba/);
   c.retExpect = '12';
   c.ref = 'iq_ref';
-  assert.match(H.checkSpec(spec, FILES, '').find((x) => x.field === 'ref').msg, /nie ma w kodzie ani w testy\.c/);
+  err(null, 'ref', /nie ma w kodzie ani w testy\.c/);
   assert.deepEqual(
     errs(spec, FILES, 'int32_t iq_ref(const int16_t *a, int16_t *b, int len, level_t m, uint8_t k) { return 0; }'),
     [],
@@ -274,11 +325,18 @@ test('configuration errors are found at the field, with a hint, before compiling
   c.watchRet = false;
   argOf(c, 'b').watch = false;
   assert.equal(H.checkSpec(spec, FILES, '').find((x) => x.field === 'watch').level, 'warn');
-  // za dużo danych na RAM
-  spec.N = 65536;
+  // za dużo danych na RAM: runtime/cl_link.ld ma 512 KiB RAM, z tego 32 KiB sterta i stos, więc bufor double
+  // 61440 × 8 B = 480 KiB nie zmieści się obok danych harnessu; 32768 × 8 B = 256 KiB się mieści
   const s2 = H.newSpec(fnOf(FILES, 'dd'), FILES);
-  s2.N = 65536;
-  assert.equal(H.checkSpec(s2, FILES, '').find((x) => x.field === 'N').level, 'err');
+  const ram = (n) => {
+    s2.N = n;
+    return H.checkSpec(s2, FILES, '')
+      .filter((x) => x.field === 'N')
+      .map((x) => x.level);
+  };
+  assert.deepEqual(ram(61440), ['err']);
+  assert.deepEqual(ram(65536), ['err']);
+  assert.deepEqual(ram(32768), []);
   // struktura: wartość pola
   const s3 = H.newSpec(fnOf(FILES, 'sv'), FILES);
   argOf(s3.calls[0], 'cfg').fieldVals = { lvl: 'BARDZO', off: '70000' };
@@ -292,11 +350,16 @@ test('configuration errors are found at the field, with a hint, before compiling
   const s4 = H.newSpec(fnOf(FILES, 'fz'), FILES);
   argOf(s4.calls[0], 'taps').vary = true;
   assert.equal(H.checkSpec(s4, FILES, '').find((x) => x.field === 'vary').level, 'warn');
-  assert.match(
-    H.mainC(H.resolveSpec(s4, FILES, '', ''), [], []).code,
-    /fz\(cl_0p_x, cl_0p_h, cl_0p_y, cl_0_n, cl_0_taps\)/,
-  );
-  assert.doesNotMatch(H.mainC(H.resolveSpec(s4, FILES, '', ''), [], []).code, /cl_0v_taps\[/);
+  // tablica wartości na zestaw (3 zestawy): „<coś>_<parametr>[3] = {”
+  const perSet = (code, p) => new RegExp(`\\w_${p}\\[3\\] = \\{`).test(code);
+  const code4 = H.mainC(H.resolveSpec(s4, FILES, '', ''), [], []).code;
+  assert.match(code4, /fz\(cl_0p_x, cl_0p_h, cl_0p_y, cl_0_n, cl_0_taps\)/);
+  assert.ok(!perSet(code4, 'taps'), 'taps: one value for every set');
+  // kontrola: skalar, od którego nie zależy długość (k w iq), dostaje wartość na każdy zestaw
+  const s5 = H.newSpec(fnOf(FILES, 'iq'), FILES);
+  Object.assign(argOf(s5.calls[0], 'k'), { vary: true, min: '1', max: '5' });
+  assert.deepEqual(errs(s5, FILES), []);
+  assert.ok(perSet(H.mainC(H.resolveSpec(s5, FILES, '', ''), [], []).code, 'k'), 'k: a value per set');
   // derived length too short: a warning with the fix
   argOf(s4.calls[0], 'x').len = 'n';
   const w = H.checkSpec(s4, FILES, '').find((x) => x.field === 'len');
@@ -336,6 +399,18 @@ test('two input buffers never get the same data, also with the sine', () => {
   const g2 = H.genData('sine', 64, 'f32', 12, 0, '', [-1, 1]);
   assert.notDeepEqual(g1, g2);
   assert.ok(g1.every((v) => v >= -1 && v <= 1));
+});
+
+// user-guide (Wejścia): „Enum: lista stałych z kodu albo »każda stała po kolei« (zestaw 1 pierwsza, zestaw 2 druga…)”
+test('enum "each constant in turn": set 1 gets the first constant, set 2 the second, set 3 the third', () => {
+  for (const opaque of [true, false]) {
+    const s = H.newSpec(fnOf(FILES, 'iq'), FILES);
+    s.opaque = opaque;
+    argOf(s.calls[0], 'm').value = '*';
+    assert.deepEqual(errs(s, FILES), []);
+    const code = H.mainC(H.resolveSpec(s, FILES, '', ''), [], []).code;
+    assert.match(code, /\w_m\[3\] = \{ LOW, MID, HIGH \};/, `opaque ${opaque}`);
+  }
 });
 
 // ------------------------------------------------------------------ GCC i clang od początku do końca
@@ -429,7 +504,8 @@ test(
       const c = O.consistency(builds, builds[0].key, H.outputSpecs(H.migrateSpec(ex.bench), {}));
       for (const [k, x] of c.cells)
         for (const [i, y] of x.row)
-          assert.equal(O.OC[y.cls].level, 0, `${v} ${k} ${c.rows[i].name}: ${y.cls} ${y.err}`);
+          // „skip” (nie do porównania) też ma poziom 0, ale znaczyłby, że wyjście nie zostało porównane
+          assert.ok(['same', 'round'].includes(y.cls), `${v} ${k} ${c.rows[i].name}: ${y.cls} ${y.err}`);
     }
   },
 );

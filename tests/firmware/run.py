@@ -67,7 +67,7 @@ def build_with_toolchain(tc: dict, cores: list[str], out: Path) -> dict[str, str
     mve = [("t_mve", cfg) for c in cores if c in MVE_CORES for cfg in configs(c) if cfg["fpu"] == "hard"]
     if mve and tc.get("mve_problem"):
         # the emulator would be right and the test would still fail: the hardware runs these encodings the same way
-        print(f"POMINIĘTO t_mve ({len(mve)} buildów): {tc['mve_problem']}")
+        print(f"POMINIĘTO t_mve ({len(mve)} buildów): {tc['mve_problem']}", flush=True)
     else:
         jobs += mve
     index = {}
@@ -162,7 +162,8 @@ def host_references(out: Path) -> dict[str, dict[str, list[float]]]:
     """Compile the numeric suites for the host (cc) and collect their printed outputs."""
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if not cc:
-        print("Brak kompilatora hosta (cc): wyniki liczbowe nie będą porównywane.")
+        # check.js reports every suite without reference values as an error: an unchecked result is not a pass
+        print("Brak kompilatora hosta (cc): nie ma z czym porównać wyników liczbowych. Zainstaluj gcc albo clang.")
         return {}
     refs = {}
     for suite in NUMERIC + ["t_newlib", "t_mve"]:
@@ -204,7 +205,7 @@ def main() -> int:
                 print("Nie znaleziono kompilatora ARM.")
                 return 2
             label, index = tc["banner"], build_with_toolchain(tc, cores, out)
-        print(f"{label}: zbudowano {sum(1 for v in index.values() if v)} / {len(index)}")
+        print(f"{label}: zbudowano {sum(1 for v in index.values() if v)} / {len(index)}", flush=True)
         (out / "index.json").write_text(json.dumps(index, indent=1))
         (out / "refs.json").write_text(json.dumps(host_references(out)))
         code = subprocess.run(

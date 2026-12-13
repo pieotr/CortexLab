@@ -20,7 +20,7 @@ import traceback
 import urllib.parse
 from pathlib import Path
 
-from . import __version__, accuracy, cmsis, projects, provision, settings
+from . import __version__, accuracy, cmsis, projects, provision, settings, validate
 from .build import fragment_build
 from .cores import CORES
 from .jobs import JOBS, error_text, start
@@ -116,9 +116,12 @@ def _is_dir(entry: Path) -> bool:
 
 def list_dir(body: dict) -> dict:
     """Folder browser for the project/toolchain pickers (hidden entries are skipped)."""
-    if IS_WIN and not body.get("path"):
+    raw = body.get("path")
+    if raw is not None and not isinstance(raw, str):
+        raise validate.RequestError("Ścieżka folderu musi być tekstem.")
+    if IS_WIN and not raw:
         return {"path": "", "dirs": windows_drives(), "files": []}
-    path = Path(str(body.get("path") or "") or Path.home()).expanduser().resolve()
+    path = Path(validate.path(body, "folder") if raw else Path.home()).expanduser().resolve()
     if not path.is_dir():
         raise RuntimeError(f"Folder {path} nie istnieje albo nie jest folderem. Wybierz inny.")
     try:
@@ -148,7 +151,7 @@ def read_file(body: dict) -> dict:
     ``probe``: the UI only tries a path from the debug info of an ELF (the file may be gone or on another computer);
     a missing or non-regular file then gives ``{"text": None}`` instead of an error, so no failed request is logged.
     """
-    path = Path(str(body.get("path") or "")).expanduser().resolve()
+    path = Path(validate.path(body, "ścieżkę pliku")).expanduser().resolve()
     probe = bool(body.get("probe"))
     try:
         st = path.stat()
@@ -202,23 +205,32 @@ def remove_toolchain(body: dict) -> dict:
 
 
 def set_default_toolchain(body: dict) -> dict:
+    """Remember the toolchain chosen in the UI (``id`` of a detected toolchain; empty or ``null`` forgets it)."""
+    tc_id = body.get("id") or None
+    if tc_id is not None and (not isinstance(tc_id, str) or not any(t["id"] == tc_id for t in detect())):
+        raise validate.RequestError(
+            f"Nie ma kompilatora o identyfikatorze {tc_id!r}. Odśwież listę kompilatorów w Ustawieniach i wybierz "
+            "jeden z niej."
+        )
     with settings.edit() as cfg:
-        cfg["default_toolchain"] = body.get("id")
+        cfg["default_toolchain"] = tc_id
     return {"ok": True}
 
 
 def start_download(body: dict) -> dict:
+    """Start the GCC download (one at a time). Only the built-in, checked sources are used: the UI cannot name
+    another address, so a script in the page could not make the helper fetch and run a program of its choice."""
     current = JOBS.get(provision.CURRENT["job"] or "")
     if current and current.state == "running":
         return current.to_json()
-    job = start("download", provision.download_toolchain, body)
+    job = start("download", provision.download_toolchain, {"make_default": body.get("make_default", True) is not False})
     provision.CURRENT["job"] = job.id
     return job.to_json()
 
 
 POST_ROUTES = {
     "/api/build/fragment": lambda body: start("fragment", fragment_build, body).to_json(),
-    "/api/project/scan": lambda body: projects.scan_project(body["path"]),
+    "/api/project/scan": lambda body: projects.scan_project(body.get("path")),
     "/api/project/build": lambda body: start("project", projects.project_build, body).to_json(),
     "/api/project/bench": lambda body: start("project-bench", projects.project_bench, body).to_json(),
     "/api/toolchains/download": start_download,
@@ -279,7 +291,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         try:
             parsed = urllib.parse.urlparse(origin)
-            return parsed.hostname in LOCAL_HOSTS and parsed.port == self.server.server_address[1]
+            # the page itself is http://; "null" (a file:// page, a sandboxed frame) has no host and is refused
+            local = parsed.scheme == "http" and parsed.hostname in LOCAL_HOSTS
+            return local and parsed.port == self.server.server_address[1]
         except ValueError:  # e.g. a port outside 0-65535
             return False
 

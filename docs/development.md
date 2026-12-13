@@ -23,14 +23,24 @@ python tests/firmware/run.py                          # regresja firmware: pierw
 python tests/firmware/run.py --toolchain clang --cores m0,m4,m7
 ```
 
+Pliki testów nazywa się od tematu, nie od wersji. Oczekiwane wartości biorą się z dokumentacji Arm,
+pomiarów na płytce albo specyfikacji funkcji; gdy test nie przechodzi, poprawia się kod, nie test.
+
 | Zestaw | Co sprawdza |
 |---|---|
-| `tests/js/timing.test.js` | model czasowy względem wartości z dokumentacji Arm, modeli GCC i pomiarów M7 (każda asercja podaje źródło) |
-| `tests/js/content.test.js` | lekcje (kod maszynowy, liczba linii C, symulacja na każdym rdzeniu), opis instrukcji, katalog CMSIS |
-| `tests/js/emulator.test.js` | każdy build demo: poprawne zakończenie, testy jednostkowe, zgodność wyników między buildami |
+| `tests/js/timing*.test.js` | model czasowy względem dokumentacji Arm, modeli GCC i pomiarów na płytkach (każda asercja podaje źródło); pochodzenie parametrów; sumy klas instrukcji i tryb „bez potoku” |
+| `tests/js/memory.test.js`, `pipeline*.test.js`, `irqload.test.js` | pamięć i magistrale, widok potoku, obciążenie przerwaniami |
+| `tests/js/emulator.test.js`, `emu_*.test.js`, `fpu.test.js`, `fpexc.test.js`, `mve.test.js` | każdy build demo (zakończenie, testy jednostkowe, zgodność wyników), przypadki brzegowe LDM/STM, maszyny, wyjątków, FPU i Helium, uszkodzone pliki ELF |
 | `tests/js/decoder.test.js` | dekoder kontra `llvm-objdump` na wszystkich instrukcjach buildów demo |
+| `tests/js/elf*.test.js` | odczyt ELF, analiza funkcji i linii, porównanie dwóch ELF, widok ELF |
+| `tests/js/harness*.test.js`, `logic_harness_types.test.js`, `headers.test.js` | parser deklaracji C, generator harnessu, nagłówki |
+| `tests/js/outputs.test.js`, `outedge.test.js`, `outtol.test.js`, `accuracy*.test.js`, `logic_*.test.js` | porównanie wyników i tolerancje, karta Dokładność, wnioski, ścieżki plików |
+| `tests/js/runner*.test.js`, `run_robustness.test.js` | przebieg „Uruchom”: postęp, błędy kompilacji i odczytu, zmiana modelu w trakcie, utrata połączenia z helperem, kod wyjścia |
+| `tests/js/*_ui.test.js`, `tabs_ui.test.js`, `charts.test.js`, `util_format.test.js`, `results_ui.test.js`, `configurator.test.js`, `projects.test.js` | widoki, nazwy i skróty klawiszowe, nieaktualne wyniki, wykresy, formaty liczb i liczebników, projekty |
+| `tests/js/content.test.js`, `facts_*.test.js`, `docs.test.js`, `insights.test.js`, `estimate.test.js` | lekcje, opis instrukcji, przykłady, zgodność dokumentacji z kodem, wersja, oszacowania |
 | `tests/js/suggest.test.js` | reguły sugestii wykrywają wzorce, a przepisany kod się kompiluje |
-| `tests/python/` | helper |
+| `tests/python/test_helper_*.py`, `test_server.py`, `test_flags.py`, `test_projects.py`, … | helper: flagi, żądania, serwer, importy projektów, runtime, CLI, build samodzielnej strony |
+| `tests/calib/run.py --expect` | programy kalibracyjne w emulatorze względem `tests/calib/expected.json` |
 | `tests/firmware/run.py` | programy z `tests/firmware/src` na wszystkich rdzeniach i poziomach optymalizacji: wyniki bit w bit z tym samym kodem na komputerze, testy jednostkowe, przerwania nie zmieniają wyników, funkcje CMSIS-DSP |
 
 `tests/firmware/run.py --gcc-libs <paczka GCC>` kompiluje testy clangiem i linkuje je z newlib-nano, libm i libgcc

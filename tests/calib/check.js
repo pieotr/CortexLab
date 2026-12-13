@@ -4,6 +4,8 @@
 //        [--expect=expected.json] [--json=out.json] [--quiet]
 // A variant runs the same ELF with model parameters changed (e.g. m4:fpOoo=0 = ACTLR.DISOOFP on a board). Keys of
 // that form in expected.json are variants too: with --expect (and no --set) they are run and checked as well.
+// With --expect every value must match exactly; a case or a run without a value in expected.json is an error too
+// ("?"), so that a new case cannot pass unchecked. expected.json is only read, never written.
 const fs = require('fs');
 const path = require('path');
 const { CL } = require(path.join(__dirname, '..', 'js', 'load.js'));
@@ -72,6 +74,9 @@ for (const n of names) {
     if (expected && expected[c] && n in expected[c] && expected[c][n] !== v) {
       mark = '!';
       failures++;
+    } else if (expected && expected[c] && v != null && !(n in expected[c])) {
+      mark = '?';
+      failures++;
     }
     line += (fmt(v) + mark).padStart(width[i]);
   });
@@ -79,12 +84,19 @@ for (const n of names) {
 }
 if (expected) {
   for (const c of keys)
+    if (!expected[c]) {
+      failures++;
+      console.log(`${c}: brak wartości w expected.json`);
+    }
+  for (const c of keys)
     for (const n of Object.keys(expected[c] || {}))
       if (!(n in results[c])) {
         failures++;
         console.log(`${c}/${n}: brak wyniku`);
       }
-  console.log(failures ? `niezgodne z expected.json: ${failures} (oznaczone „!”)` : 'zgodne z expected.json');
+  console.log(
+    failures ? `niezgodne z expected.json: ${failures} (oznaczone „!”, „?” = brak wartości)` : 'zgodne z expected.json',
+  );
 }
 const jsonOut = opt('json')[0];
 if (jsonOut) fs.writeFileSync(jsonOut, JSON.stringify(results, null, 1) + '\n');

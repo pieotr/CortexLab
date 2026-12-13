@@ -188,7 +188,7 @@ TEST(srednia_ruchoma)
     id: 'q15',
     title: 'q15: zwykłe C kontra SMLAD (SIMD)',
     blurb:
-      'Iloczyn skalarny na liczbach stałoprzecinkowych q15. SMLAD robi dwa mnożenia 16×16 i dwa dodawania w jednej instrukcji. Jeden LDR wczytuje od razu dwie próbki. M0 i M3 nie mają SMLAD (to instrukcja rozszerzenia DSP): __SMLAD to wtedy zwykły kod w C, a na M0 wariant B wychodzi kilka razy wolniejszy.',
+      'Iloczyn skalarny na liczbach stałoprzecinkowych q15. SMLAD robi dwa mnożenia 16×16 i dwa dodawania w jednej instrukcji. Jeden LDR wczytuje od razu dwie próbki. M0 i M3 nie mają SMLAD (to instrukcja rozszerzenia DSP): __SMLAD to wtedy zwykły kod w C. Na M0 z GCC wariant B wychodzi kilka razy wolniejszy: M0 nie czyta słowa spod adresu niepodzielnego przez 4, więc każdy odczyt dwóch próbek to wywołanie memcpy, które kopiuje bajt po bajcie. Clang czyta wtedy dwie połówki (LDRH) i oba warianty mają podobny czas.',
     variants: [
       {
         id: 'A',
@@ -324,7 +324,7 @@ void fir8(const float *x, float *y, int n)
     for (int i = 0; i < n; i++) {
         for (int k = TAPS - 1; k > 0; k--) d[k] = d[k - 1];
         d[0] = to_q31(x[i]);
-        int64_t acc = 0;                         /* Q62, 64 bity: SMLAL (M0: __aeabi_lmul) */
+        int64_t acc = 0;                         /* Q62, 64 bity (GCC: SMLAL; M0: __aeabi_lmul) */
         for (int k = 0; k < TAPS; k++) acc += (int64_t)h[k] * d[k];
         y[i] = (float)(int32_t)(acc >> 31) * (1.0f / 2147483648.0f);   /* Q31 */
     }
@@ -540,7 +540,7 @@ TEST(tryb_ustawiony_z_zewnatrz)
     id: 'double',
     title: 'FPU kontra CPU: 0.5 zamiast 0.5f',
     blurb:
-      'FPU w M4 liczy tylko float. Stała 0.5 bez sufiksu f i funkcja sqrt() przenoszą obliczenia na double, które M4 liczy programowo (wywołania funkcji biblioteki, np. __aeabi_dmul i __adddf3). Sprawdź też konfigurację „soft-float”.',
+      'FPU w M4 liczy tylko float. Stała 0.5 bez sufiksu f i funkcja sqrt() przenoszą obliczenia na double, które M4 liczy programowo (wywołania funkcji biblioteki, np. __aeabi_dmul i __aeabi_dadd, w buildach GCC widoczna jako __adddf3). Sprawdź też konfigurację „soft-float”.',
     variants: [
       {
         id: 'A',
@@ -719,7 +719,7 @@ void przetworz(const float *x, float *y, int n)
   cm(
     'cm_dot',
     'CMSIS: iloczyn skalarny f32 (arm_dot_prod_f32)',
-    'arm_dot_prod_f32 rozwija pętlę ×4, ale zostawia jeden akumulator, więc kolejność działań i wynik są takie jak w zwykłej pętli (zysk to mniej skoków i mniej obsługi licznika pętli). Wyjątek: na M55 z Helium (MVE-F) biblioteka sumuje w czterech torach wektora i dodaje je na końcu, więc wynik może się różnić w ostatnich bitach. Wersja q15 (arm_dot_prod_q15, nie ma jej w tym przykładzie) używa SMLALD: dwa mnożenia 16×16 i suma 64-bitowa w jednej instrukcji. Porównaj rdzenie: zysk jest największy na M4F, mniejszy na M7, a na M0 (float liczony programowo) prawie żaden.',
+    'arm_dot_prod_f32 rozwija pętlę ×4, ale zostawia jeden akumulator, więc kolejność działań i wynik są takie jak w zwykłej pętli (zysk to mniej skoków i mniej obsługi licznika pętli). Wyjątek: na M55 z Helium (MVE-F) biblioteka sumuje w czterech torach wektora i dodaje je na końcu, więc wynik może się różnić w ostatnich bitach. Wersja q15 (arm_dot_prod_q15, nie ma jej w tym przykładzie) używa SMLALD: dwa mnożenia 16×16 i suma 64-bitowa w jednej instrukcji. Porównaj rdzenie: na M4F i M7 zysk wynosi od kilku do ok. 30 % (zależnie od kompilatora i opcji), na M0 (float liczony programowo) prawie żaden, a na M55 z Helium wersja wektorowa jest 3–4 razy szybsza.',
     `#include <stdint.h>
 float dot(const float *a, const float *b, int n)
 {
@@ -831,7 +831,7 @@ void iir(const float *x, float *y, int n)
   cm(
     'cm_fft',
     'CMSIS: FFT 256 próbek rzeczywistych (arm_rfft_fast_f32)',
-    'Widmo amplitudowe 256 próbek. Wersja C to prosta DFT O(N²) z tablicą cos/sin liczoną raz, CMSIS to FFT radix-8/4/2 z tablicami twiddle. Zwróć uwagę na rozmiar flash: ogólna arm_rfft_fast_init_f32 bez LTO dociąga tablice wszystkich długości (ok. 77 KiB), a z -flto albo z arm_rfft_fast_init_256_f32 zostają tylko potrzebne (ok. 2,5 KiB; tak samo z GCC 14 i clangiem 23). Uwaga: arm_rfft_fast_f32 nadpisuje bufor wejściowy.',
+    'Widmo amplitudowe 256 próbek. Wersja C to prosta DFT O(N²) z tablicą cos/sin liczoną raz, CMSIS to FFT radix-8/4/2 z tablicami twiddle. Zwróć uwagę na rozmiar flash: ogólna arm_rfft_fast_init_f32 bez LTO dociąga tablice wszystkich długości (ok. 77 KiB), a z -flto albo z arm_rfft_fast_init_256_f32 zostają tylko potrzebne (ok. 2,4 KiB; tak samo z GCC 14 i clangiem 23). Uwaga: arm_rfft_fast_f32 nadpisuje bufor wejściowy.',
     `#include <stdint.h>
 #include <math.h>
 #define NFFT 256

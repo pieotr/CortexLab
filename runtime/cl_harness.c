@@ -111,13 +111,47 @@ __attribute__((weak)) CL_KEEP void _exit(int code) { cl_exit(code); }
  * każdego programu. */
 extern int cl__fflush(void *) __asm__("fflush") __attribute__((weak));
 #define CL__FLUSH() do { if (&cl__fflush != 0) cl__fflush(0); } while (0)
+/* Funkcje atexit i destruktory obiektów globalnych C++ (__cxa_atexit) woła newlib w __call_exitprocs; dołącza go każdy
+ * program, który coś rejestruje (__atexit.o), słaba referencja nie dołącza go innym. */
+extern void cl__call_exitprocs(int, void *) __asm__("__call_exitprocs") __attribute__((weak));
+#define CL__ATEXIT(code) do { if (&cl__call_exitprocs != 0) cl__call_exitprocs((code), 0); } while (0)
 #else
 #define CL__FLUSH() do { } while (0)
+#define CL__ATEXIT(code) do { } while (0)
 #endif
+extern void (*__fini_array_start[])(void);
+extern void (*__fini_array_end[])(void);
 
+/* Koniec programu jak exit() w C (C11 7.22.4.4 i 5.1.2.2.3: powrót z main to exit): funkcje atexit od ostatniej,
+ * destruktory (.fini_array, __attribute__((destructor))) od ostatniego, opróżnienie stdio. Po exit() z kodu newlib
+ * wywołał już funkcje atexit i zdjął je z listy, więc tu nic nie wywoła drugi raz. */
 void cl_exit(int code)
 {
+  CL__ATEXIT(code);
+  for (void (**f)(void) = __fini_array_end; f != __fini_array_start;) (*--f)();
   CL__FLUSH();
   CL__SIM1(0x00, code);
   for (;;) { __asm volatile ("" ::: "memory"); }
 }
+
+#ifdef CL__STDIO
+/* malloc (newlib) bierze pamięć przez _sbrk. Sterta rośnie od końca .bss (_end) do dolnej granicy stosu
+ * (_estack - _Min_Stack_Size z cl_link.ld), jak w sysmem.c z STM32CubeMX. _sbrk z libnosys nie sprawdza żadnej granicy:
+ * malloc(1 MB) przy 512 KB RAM zwracał wskaźnik zamiast NULL, a duża sterta nadpisywała stos. */
+#include <errno.h>
+#include <stddef.h>
+extern char _end, _Min_Stack_Size;   /* _end: nazwa zastrzeżona, „end” może być zmienną programu */
+extern uint32_t _estack;   /* typ jak w cl_startup.c: inny dałby ostrzeżenie -Wlto-type-mismatch przy -flto */
+__attribute__((weak)) CL_KEEP void *_sbrk(ptrdiff_t incr)
+{
+  static char *cl__heap;
+  char *prev = cl__heap ? cl__heap : &_end;
+  uintptr_t limit = (uintptr_t)&_estack - (uintptr_t)&_Min_Stack_Size;
+  if (incr > (ptrdiff_t)(limit - (uintptr_t)prev) || incr < (ptrdiff_t)((uintptr_t)&_end - (uintptr_t)prev)) {
+    errno = ENOMEM;
+    return (void *)-1;
+  }
+  cl__heap = prev + incr;
+  return prev;
+}
+#endif

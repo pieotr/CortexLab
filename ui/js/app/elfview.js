@@ -322,9 +322,9 @@
     el.innerHTML = `<section class="band">
     <div class="head2"><div><h1>Analiza ELF: kod, rozmiar i cykle</h1><p class="lede">${resKeys.length ? 'Build z porównania wybierzesz z listy „Build z porównania”, a własne pliki .elf przeciągniesz poniżej.' : 'Przeciągnij pliki .elf razem ze źródłami albo otwórz build z zakładki Porównanie przyciskiem „ELF”.'}</p>
     ${CL.ViewsHelpers.howTo(`<p>Pliki .elf (np. Debug i Release z CubeIDE) przeciągnij razem ze źródłami albo wskaż folder projektu. Rozdzielę funkcje na Twój kod, HAL i biblioteki, pokażę, co zajmuje najwięcej miejsca i cykli, które linie C kosztują najwięcej, i co można poprawić.</p><p>Build z porównania ma cykle z emulatora. Własny plik ma cykle z szacunku, a plik zbudowany z harnessem CortexLab uruchomisz w emulatorze przyciskiem „profiluj”.</p>`)}</div>${resPick}</div>
-    <div class="row elfin"><label class="drop grow" id="drop"><input type="file" id="elfIn" multiple><b>Upuść pliki .elf i źródła .c/.h</b> albo kliknij, żeby wybrać</label>
-      <div class="srcbox"><label class="btn" for="srcDir">Wskaż folder ze źródłami</label><input type="file" id="srcDir" webkitdirectory multiple hidden>
-      <small class="muted">${S.elfSrc.size ? `${S.elfSrc.size} plików źródłowych` : 'Źródła są potrzebne tylko do widoku C'}${R.helper.online ? '. Helper doczyta pliki z dysku sam.' : '.'}</small></div></div>
+    <div class="row elfin"><label class="drop grow" id="drop" tabindex="0" role="button"><input type="file" id="elfIn" multiple><b>Upuść pliki .elf i źródła .c/.h</b> albo kliknij, żeby wybrać</label>
+      <div class="srcbox"><button class="btn" id="srcDirB" type="button">Wskaż folder ze źródłami</button><input type="file" id="srcDir" webkitdirectory multiple hidden>
+      <small class="muted">${S.elfSrc.size ? `${U.pl(S.elfSrc.size, 'plik źródłowy', 'pliki źródłowe', 'plików źródłowych')}` : 'Źródła są potrzebne tylko do widoku C'}${R.helper.online ? '. Helper doczyta pliki z dysku sam.' : '.'}</small></div></div>
     ${E.length ? filesPanel(E, ei) : ''}
     ${ED ? ED.bar(E, ei) : ''}
     <div id="elfMain">${busy ? busyPanel() : ''}</div>
@@ -409,10 +409,22 @@
       drop.classList.remove('over');
       add([...ev.dataTransfer.files]);
     });
+    // pole wyboru plików i przycisk folderu z klawiatury (Tab, potem Enter albo Spacja), nie tylko myszą
+    drop.addEventListener('keydown', (ev) => {
+      if (ev.target !== drop || (ev.key !== 'Enter' && ev.key !== ' ')) return;
+      ev.preventDefault();
+      U.$('#elfIn', el).click();
+    });
+    U.$('#srcDirB', el).onclick = () => U.$('#srcDir', el).click();
     U.$('#elfIn', el).onchange = (ev) => add([...ev.target.files]);
     U.$('#srcDir', el).onchange = async (ev) => {
       const n = await addSources([...ev.target.files]);
-      U.toast(n ? `Wczytano ${n} plików źródłowych` : 'W folderze nie ma plików .c/.h', n ? 'ok' : 'err');
+      U.toast(
+        n
+          ? `Wczytano ${U.pl(n, 'plik źródłowy', 'pliki źródłowe', 'plików źródłowych')}`
+          : 'W folderze nie ma plików .c/.h',
+        n ? 'ok' : 'err',
+      );
       A.render();
     };
   }
@@ -621,7 +633,7 @@
         {
           v,
           color: catOf(f.cat).color,
-          tip: `<b>${esc(f.name)}</b><br>${esc(catOf(f.cat).label)}<br>${U.fmt(v)} ${unit}${unit === 'cykli' && tot ? ' (' + U.pct(f.dyn, tot) + ')' : ''}`,
+          tip: `<b>${esc(f.name)}</b><br>${esc(catOf(f.cat).label)}<br>${unit === 'cykli' ? U.pl(v, 'cykl', 'cykle', 'cykli') : U.fmt(v) + ' ' + unit}${unit === 'cykli' && tot ? ' (' + U.pct(f.dyn, tot) + ')' : ''}`,
         },
       ],
       val,
@@ -672,7 +684,7 @@
       const segs = EA.CATS.filter((c) => Aa.cats[c.id][field] > 0)
         .map((c) => {
           const v = Aa.cats[c.id][field];
-          return `<i style="flex:${v} 1 0;background:${c.color}" data-tip="<b>${esc(c.label)}</b><br>${field === 'size' ? U.fmtB(v) : U.fmt(v) + ' cykli'} · ${U.pct(v, total)}"></i>`;
+          return `<i style="flex:${v} 1 0;background:${c.color}" data-tip="<b>${esc(c.label)}</b><br>${field === 'size' ? U.fmtB(v) : U.pl(v, 'cykl', 'cykle', 'cykli')} · ${U.pct(v, total)}"></i>`;
         })
         .join('');
       return `<div class="comp"><span class="cl">${title}</span><div class="cb">${segs}</div></div>`;
@@ -770,7 +782,7 @@
             const f = [...l.fns][0];
             const txt = (srcText(e, l.path) || '').split('\n')[l.line - 1];
             const whys = Object.entries(l.why).sort((a, b) => b[1] - a[1]);
-            return `<button class="hl" data-fn="${esc(f.name)}" data-line="${l.line}" data-tip="${esc(`<b>${esc(l.path)}:${l.line}</b><br>${U.fmt(c)} cykli · ${l.bytes} B kodu${whys.length ? '<br>przestoje: ' + whys.map(([k, v]) => esc(P.REASON_PL[k] || k) + ' ' + U.fmt(v)).join(', ') : ''}`)}"><span class="hp">${EA.baseFile(l.path)}:${l.line}</span><span class="hcode">${txt ? CL.highlightC(txt.trim()) : `<span class="muted">${esc(f.name)}</span>`}</span><span class="hbar"><i style="width:${((100 * c) / maxL).toFixed(1)}%;background:${catOf(f.cat).color}"></i></span><span class="hv">${Aa.dynamic ? U.pct(c, tot) : fmtK(c)}</span></button>`;
+            return `<button class="hl" data-fn="${esc(f.name)}" data-line="${l.line}" data-tip="${esc(`<b>${esc(l.path)}:${l.line}</b><br>${U.pl(c, 'cykl', 'cykle', 'cykli')} · ${l.bytes} B kodu${whys.length ? '<br>przestoje: ' + whys.map(([k, v]) => esc(P.REASON_PL[k] || k) + ' ' + U.fmt(v)).join(', ') : ''}`)}"><span class="hp">${esc(EA.baseFile(l.path))}:${l.line}</span><span class="hcode">${txt ? CL.highlightC(txt.trim()) : `<span class="muted">${esc(f.name)}</span>`}</span><span class="hbar"><i style="width:${((100 * c) / maxL).toFixed(1)}%;background:${catOf(f.cat).color}"></i></span><span class="hv">${Aa.dynamic ? U.pct(c, tot) : fmtK(c)}</span></button>`;
           })
           .join('')}</div>`
       : noLines(Aa).none

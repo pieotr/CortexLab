@@ -7,7 +7,8 @@
  *   M4 dodatkowo pomiary na NUCLEO-G474RE (tam, gdzie płytka i TRM się różnią, podane są oba).
  *   M7: ARM nie publikuje tabeli; w nawiasie latencja wyniku według niezależnych pomiarów albo szacunek (opisany).
  *   M33: ARM nie publikuje tabeli; podane wartości to założenie modelu. P = koszt ponownego napełnienia potoku (1–3).
- *   M55: Arm Cortex-M55 Software Optimization Guide (tabela M55_CY niżej; w nawiasie latencja wyniku).
+ *   M55: Arm Cortex-M55 Software Optimization Guide (tabela M55_CY niżej; w nawiasie latencja wyniku); instrukcje,
+ *   których SOG nie opisuje (MRS, MSR, CPSID, WFI, SVC, DMB), mają dopisek „założenie”.
  * Pola: m mnemonik, g grupa, syn składnia, d opis, c odpowiednik w C, ex przykład, f flagi, cy cykle, n uwaga. */
 (function (CL) {
   'use strict';
@@ -21,7 +22,7 @@
       d: 'Kopiuje wartość z innego rejestru albo stałą do rejestru docelowego. Nic nie liczy, tylko przepisuje.',
       c: 'rd = rm;',
       ex: 'movs r0, #0      @ r0 = 0 i ustaw flagi',
-      f: 'N, Z (z S); C przy przesunięciu',
+      f: 'N, Z (z S); C, gdy drugi argument jest przesunięty albo jest stałą z obrotem (M3+)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
       n: 'MOV do PC (MOV pc, rX) działa jak skok.',
     },
@@ -53,7 +54,7 @@
       d: 'Wpisuje negację bitową (wszystkie bity odwrócone).',
       c: 'rd = ~rm;',
       ex: 'mvns r1, r1',
-      f: 'N, Z (z S)',
+      f: 'N, Z (z S); C, gdy drugi argument jest przesunięty albo jest stałą z obrotem (M3+)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
     {
@@ -228,7 +229,7 @@
         m4: '2–12 (pomiar: 4 + ⌈q/4⌉, q = liczba bitów ilorazu; iloraz 0: 3, dzielnik 0: 2)',
         m7: 'ok. 3–19 (pomiary)',
       },
-      n: 'Czas zależy od wielkości liczb (M4: od długości ilorazu, M7: ok. 3 + połowa liczby bitów wyniku). M0/M0+ nie ma dzielenia: kompilator woła __aeabi_idiv/__aeabi_uidiv, także dla stałego dzielnika, bo brakuje mnożenia 32×32→64. Na M3 i nowszych dzielenie przez stałą kompilator zamienia na UMULL/SMULL i przesunięcie.',
+      n: 'Czas zależy od wielkości liczb (M4: od długości ilorazu, M7: ok. 3 + połowa liczby bitów wyniku). M0/M0+ nie ma dzielenia: kompilator woła __aeabi_idiv/__aeabi_uidiv, także dla stałego dzielnika, bo brakuje mnożenia 32×32→64. Na M3 i nowszych dzielenie przez stałą kompilator zamienia na mnożenie (UMULL/SMULL; clang na rdzeniach z DSP dla liczb ze znakiem SMMLA) i przesunięcie.',
     },
     {
       m: 'CMP',
@@ -283,7 +284,7 @@
       d: 'Iloczyn bitowy: bit wyniku = 1 tylko gdy oba bity są 1. Wycina wybrane bity (maskowanie).',
       c: 'rd = rn & rm;',
       ex: 'ands r0, r1   @ r0 &= maska (M3+: and r0, r0, #0xFF)',
-      f: 'N, Z (z S)',
+      f: 'N, Z (z S); C, gdy drugi argument jest przesunięty albo jest stałą z obrotem (M3+)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
     {
@@ -294,7 +295,7 @@
       d: 'Suma bitowa: ustawia bity.',
       c: 'rd = rn | rm;',
       ex: 'movs r2, #(1 << 5)\norrs r1, r2   @ ustaw bit 5 (M3+: orr r1, r1, #(1 << 5))',
-      f: 'N, Z (z S)',
+      f: 'N, Z (z S); C, gdy drugi argument jest przesunięty albo jest stałą z obrotem (M3+)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
     {
@@ -305,7 +306,7 @@
       d: 'Różnica symetryczna (XOR): odwraca bity tam, gdzie maska ma 1.',
       c: 'rd = rn ^ rm;',
       ex: 'eors r0, r1   @ r0 ^= r1',
-      f: 'N, Z (z S)',
+      f: 'N, Z (z S); C, gdy drugi argument jest przesunięty albo jest stałą z obrotem (M3+)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
     {
@@ -316,7 +317,7 @@
       d: 'Kasuje bity wskazane maską (AND z negacją maski).',
       c: 'rd = rn & ~rm;',
       ex: 'movs r1, #0x0F\nbics r0, r1   @ skasuj 4 dolne bity (M3+: bic r0, r0, #0x0F)',
-      f: 'N, Z (z S)',
+      f: 'N, Z (z S); C, gdy drugi argument jest przesunięty albo jest stałą z obrotem (M3+)',
       cy: { m0: '1', m3: '1', m4: '1', m7: '1' },
     },
     {
@@ -523,7 +524,7 @@
       ex: 'str r5, [r1, #4]   @ py[1] = y (M3+: str r5, [r1], #4 to *py++ = y)',
       cy: {
         m0: '2 (1 przez port I/O M0+)',
-        m3: '1 (z przesunięciem rejestrem: 2, zaraz po LDR: 1; z przesunięciem stałym zaraz po LDR: 0)',
+        m3: '1 (z przesunięciem rejestrem: 2, zaraz po LDR: 1; z przesunięciem stałym zaraz po LDR: 0 według reguły TRM, przykład w TRM liczy 1)',
         m4: '1 (z przesunięciem rejestrem: 2, zaraz po LDR: 1; z przesunięciem stałym zaraz po LDR: 0, pomiar)',
         m7: '1',
       },
@@ -624,7 +625,7 @@
       c: 'goto etykieta;  /* BNE: if (wynik != 0) goto … */',
       ex: 'subs r2, r2, #1\nbne petla',
       cy: {
-        m0: '1 niewykonany, 3 wykonany',
+        m0: '1 niewykonany, 3 wykonany (M0+: 2)',
         m3: '1 / 2 (1+P, P = 1: adres celu znany już w dekodowaniu; cel 32-bit pod adresem 4n+2: +1)',
         m4: '1 / 2 (1+P, P = 1: adres celu znany już w dekodowaniu; cel 32-bit pod adresem 4n+2: +1)',
         m7: '1 przy trafionej predykcji (może iść w parze z inną instrukcją); błędna predykcja: kilka cykli (ARM nie podaje liczby, model: 7); skok bez warunku wykonany pierwszy raz: 3 (szacunek)',
@@ -737,7 +738,15 @@
       m: 'QADD16',
       g: 'SIMD',
       isa: 'dsp',
-      syn: ['QADD16 Rd, Rn, Rm', 'QSUB16', 'QADD8', 'QSUB8', 'QASX', 'QSAX'],
+      syn: [
+        'QADD16 Rd, Rn, Rm',
+        'QSUB16',
+        'QADD8',
+        'QSUB8',
+        'QASX',
+        'QSAX',
+        'UQADD16 / UQSUB16 / UQADD8 / UQSUB8 / UQASX / UQSAX (bez znaku)',
+      ],
       d: 'SIMD: dwa dodawania 16-bitowe (albo cztery 8-bitowe) naraz z nasyceniem. Jedna instrukcja przetwarza dwie próbki q15.',
       c: 'y[0] = sat16(a[0] + b[0]); y[1] = sat16(a[1] + b[1]);',
       ex: 'qadd16 r0, r1, r2',
@@ -1284,7 +1293,7 @@
       d: 'Maksimum i minimum element po elemencie; wersje A porównują wartości bezwzględne, VABD liczy |a − b|. Wersje zakończone na V redukują cały wektor do jednej liczby w rejestrze ogólnym. Ten rejestr też bierze udział w porównaniu, więc przed pierwszym użyciem trzeba w nim ustawić skrajną wartość. VABAV dodaje do rejestru sumę |a − b| wszystkich elementów (np. porównywanie bloków obrazu).',
       c: 'int32_t m = vmaxvq_s32(INT32_MIN, v);',
       ex: 'mov r0, #0x80000000\nvmaxv.s32 r0, q0',
-      cy: { m55: '2 (2 takty); VMAXV i podobne: 64 / rozmiar elementu taktów (np. 8 dla .S8)' },
+      cy: { m55: '2 (2 takty); VMAXV i podobne: 64 / rozmiar elementu taktów (np. 8 dla .S8); VABAV: 4 (5)' },
     },
     {
       m: 'VDUP (wektor)',
@@ -1326,7 +1335,7 @@
       d: 'Arytmetyka zespolona na parach (część rzeczywista, część urojona) w sąsiednich elementach. VCADD dodaje drugi argument obrócony o 90° albo 270°, czyli pomnożony przez i albo −i. VCMUL i VCMLA mnożą przez składową obróconą o podany kąt: para z kątami #0 i #90 daje pełny iloczyn zespolony, a VCMLA dodaje go do akumulatora.',
       c: 'y = vcmlaq_rot90_f32(vcmulq_f32(a, b), a, b);',
       ex: 'vcmul.f32 q2, q0, q1, #0\nvcmla.f32 q2, q0, q1, #90',
-      cy: { m55: '2 (2 takty, potok F)' },
+      cy: { m55: '2 (2 takty); VCMUL, VCMLA, VCADD.F: potok F, latencja 2; VCADD.I, VHCADD: potok I, latencja 1' },
     },
     {
       m: 'NOP',
@@ -1466,8 +1475,8 @@
     MOVT: '1',
     MVN: ALU55,
     ADR: '1',
-    MRS: '1',
-    MSR: '1',
+    MRS: '1 (założenie)',
+    MSR: '1 (założenie)',
     ADD: ALU55 + '; z przesunięciem: 1 (2)',
     ADC: ALU55,
     SUB: ALU55,
@@ -1481,7 +1490,7 @@
     UMAAL: '1 (2)',
     SDIV: '2–12 (latencja): 4 + ⌈(różnica długości dzielnej i dzielnika w bitach) / 4⌉; dzielnik dłuższy od dzielnej: 3, dzielnik 0: 2',
     CMP: ALU55,
-    CMN: ALU55,
+    CMN: '1 (16-bit też bez pary)',
     TST: ALU55,
     TEQ: '1',
     AND: ALU55,
@@ -1513,7 +1522,7 @@
     B: '2; przewidziany skok wstecz: 1',
     BL: '2',
     BX: 'BX LR: 2; BX/BLX rejestr: 3',
-    CBZ: '1; wykonany: 3',
+    CBZ: '1; wykonany: 3 (SOG podaje 3 bez podziału; niewykonany 1 to założenie modelu)',
     TBB: '1 + 3 (adres z odczytu jak LDR PC; kara 3 to założenie)',
     IT: ALU55,
     SSAT: '1',
@@ -1541,17 +1550,17 @@
     VCVT: '1 (2)',
     VMOV: '1 (2)',
     VLDR: '1 (2)',
-    VLDM: '⌈N/2⌉ + 1 (N słów 32-bit)',
+    VLDM: '⌈N/2⌉ + 1 (N słów 32-bit; SOG: (N/2)+1 bez definicji N)',
     VSEL: '1 (2)',
     VMAXNM: '1 (2)',
     VRINT: '1 (2)',
     VCVTA: '1 (2)',
     NOP: '1 (para)',
-    WFI: '1+',
-    CPSID: '1',
-    SVC: '≈12',
+    WFI: '1+ (założenie)',
+    CPSID: '1 (założenie)',
+    SVC: '≈12 (założenie)',
     BKPT: '—',
-    DMB: '1+B',
+    DMB: '1+B (założenie)',
   };
   for (const e of I) if (M55_CY[e.m] && !e.cy.m55) e.cy.m55 = M55_CY[e.m];
 
@@ -1696,7 +1705,7 @@
     if (/^smla[bt][bt]$|^smul[bt][bt]$|^smlaw|^smulw/.test(t)) out.push('smulbb');
     if (/^smlal[bt][bt]$|^smlsld|^smlald/.test(t)) out.push('smlald');
     if (/^(sml[as]|smu[as])dx$/.test(t)) out.push(ALIAS[t.slice(0, -1)] || t.slice(0, -1));
-    if (/^(s|u|q|sh|uh|uq)((add|sub)(8|16)|asx|sax)$/.test(t)) out.push(/^q/.test(t) ? 'qadd16' : 'sadd16');
+    if (/^(s|u|q|sh|uh|uq)((add|sub)(8|16)|asx|sax)$/.test(t)) out.push(/^u?q/.test(t) ? 'qadd16' : 'sadd16');
     if (/^(s|u)xta[bh]|^(s|u)xtb16|^uxtab16/.test(t)) out.push('sxtah');
     return out;
   }

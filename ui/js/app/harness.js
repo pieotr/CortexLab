@@ -3,6 +3,8 @@
   'use strict';
   const C = CL.C;
   const OUTT = { f32: 0, i32: 1, i16: 2, u32: 3, f64: 4, i8: 5, u16: 6, u8: 7 };
+  // gdzie w aplikacji pisze się harness ręcznie (komunikaty o argumentach, których generator nie przygotuje)
+  const MAN_HINT = 'przycisk „harness” nad edytorem, potem „edytuję harness ręcznie”';
   const CTYPE = {
     f32: 'float',
     f64: 'double',
@@ -264,6 +266,9 @@
   const norm = (t) => C.stripComments(t).replace(/\s+/g, ' ').trim();
 
   /** Enumerators of an enum body (tokens open..close) with values where they can be computed. */
+  /** Enum, którego stała nie mieści się w 32 bitach (GCC i clang dają mu 8 bajtów): wartości jako int64_t. */
+  const wideEnum = (consts) =>
+    (consts || []).some((c) => Number.isFinite(c.value) && (c.value < -(2 ** 31) || c.value > 2 ** 32 - 1));
   function enumConsts(T, open, close, src, known) {
     const out = [];
     let prev = -1,
@@ -850,7 +855,10 @@
       const b = spec.builtin.join(' ');
       if (b === 'void') return { cat: 'void', ctype: 'void', ptr: 0, dims: [] };
       const et = C.elemType(b);
-      return et ? { cat: 'num', type: et, ctype: b, ptr: 0, dims: [] } : { cat: 'ext', ctype: b, ptr: 0, dims: [] };
+      // chr: sam „char” (bez signed/unsigned), czyli typ napisów w C
+      return et
+        ? { cat: 'num', type: et, ctype: b, ptr: 0, dims: [], chr: b === 'char' }
+        : { cat: 'ext', ctype: b, ptr: 0, dims: [] };
     }
     const n = spec.tname;
     if (!n) return { cat: 'num', type: 'i32', ctype: 'int', ptr: 0, dims: [] };
@@ -1132,15 +1140,30 @@
       if (r.dims.length) {
         if (r.cat !== 'num' || r.valueOnly) return fail('tablica wielowymiarowa elementów, które nie są liczbami');
         const n = r.dims.map((d) => evalConst(d, env.known));
-        if (!n.every((x) => Number.isInteger(x) && x > 0))
-          return fail('tablica wielowymiarowa o wymiarze, którego nie da się policzyć');
-        a._inner = n.map((x) => `[${x}]`).join('');
-        a._innerN = n.reduce((x, y) => x * y, 1);
+        if (!n.every((x) => Number.isInteger(x) && x > 0)) {
+          // tablica o zmiennej długości (int m[n][n], float a[rows][cols]): wymiar z innych parametrów; guessSpec
+          // sprawdza, czy to parametry liczbowe, a resolveSpec liczy wymiar z ich wartości w zestawie 1
+          const dims = r.dims.map((d) =>
+            String(d)
+              .replace(/\b(static|const|volatile|restrict)\b/g, '')
+              .trim(),
+          );
+          if (!dims.every((d) => /^[A-Za-z_]\w*$/.test(d)))
+            return fail('tablica wielowymiarowa o wymiarze, którego nie da się policzyć');
+          a._vla = dims;
+          a._inner = dims.map((d) => `[${d}]`).join(''); // do pokazania typu (int (*)[n]); resolveSpec wpisze liczby
+        } else {
+          a._inner = n.map((x) => `[${x}]`).join('');
+          a._innerN = n.reduce((x, y) => x * y, 1);
+        }
       }
       if (r.cat === 'num' && !r.valueOnly) {
         a.type = r.type;
         a.fill = out ? 'zeros' : r.type === 'f32' || r.type === 'f64' ? 'sine' : 'noise';
         a._ctype = r.ctype;
+        // const char *s, char *buf: napis, więc ostatni element danych to '\0' (funkcja czyta do terminatora; bez
+        // niego czytała poza buforem i wynik zależał od tego, co leży za nim w pamięci danego buildu)
+        if (r.chr && !r.dims.length && !out) a._str = true;
         if (r.own) a._own = true; // własny typedef (np. q31_t jako int): bufor tego typu, nie int32_t
         if (r.amb) a._bytes = true; // typ z kilkoma definicjami (#if): rozmiar elementu zna tylko kompilator
       } else if (r.cat === 'void') {
@@ -1177,6 +1200,7 @@
         const n = evalConst(ot, env.known);
         if (Number.isInteger(n) && n > 0 && n <= MAX_LEN)
           a._declLen = /^[A-Za-z_]\w*$/.test(ot) && ot !== 'N' ? ot : String(n);
+        else if (/^[A-Za-z_]\w*$/.test(ot)) a._vlaLen = ot; // float x[n]: długość z parametru (guessSpec sprawdza)
       }
       return a;
     }
@@ -1188,7 +1212,14 @@
         return { name, kind: 'val', type: 'i32', supported: true, value: Number.isFinite(v) ? v : 0, _ctype: 'int' };
       }
       const first = (r.consts || [])[0];
-      const a = { name, kind: 'val', type: 'i32', supported: true, value: first ? first.name : 0, _enum: true };
+      const a = {
+        name,
+        kind: 'val',
+        type: wideEnum(r.consts) ? 'i64' : 'i32', // int32_t obcinał stałą 2^32 do 0
+        supported: true,
+        value: first ? first.name : 0,
+        _enum: true,
+      };
       if (r.ctype) a._ctype = r.ctype;
       if (r.consts && r.consts.length) a._consts = r.consts.map((c) => c.name);
       return a;
@@ -1289,6 +1320,19 @@
     const args = activeParams(func.params, env)
       .filter((p) => p.text.trim() !== '...')
       .map((p) => argFor(p, env));
+    // wymiar tablicy o zmiennej długości musi być parametrem liczby całkowitej tej funkcji (int f(int n, int m[n][n]))
+    const intVal = (d) =>
+      args.some((b) => b.kind === 'val' && b.supported && b.name === d && !b._enum && !/^f/.test(b.type));
+    args.forEach((a, i) => {
+      if (a._vlaLen && intVal(a._vlaLen)) a._declLen = a._vlaLen;
+      delete a._vlaLen;
+      if (!a._vla) return;
+      if (!a._vla.every(intVal)) {
+        const why = 'tablica wielowymiarowa o wymiarze, którego nie da się policzyć';
+        args[i] = { name: a.name, kind: 'buf', type: 'u8', supported: false, len: 'N', fill: 'zeros', dir: 'in' };
+        Object.assign(args[i], { value: 0, csv: '', _why: why, _ctype: a._ctype });
+      }
+    });
     for (const a of args) {
       if (a.kind !== 'val' || !a.supported || a._enum) continue;
       if (SIZE_NAMES.test(a.name)) a.value = 'N';
@@ -1326,10 +1370,12 @@
       ret = r.type;
       kind = 'num';
     } else if (r.cat === 'enum') {
-      ret = 'i32';
+      ret = wideEnum(r.consts) ? 'i64' : 'i32';
       kind = 'num';
     } else if (r.cat !== 'void') kind = 'rec';
     const spec = { func: func.name, args, ret, retC, _retKind: kind };
+    // enum z 8 bajtami: wynik jako jedna liczba i64 (CL_T_I64), nie 8 bajtów
+    if (r.cat === 'enum' && ret === 'i64') spec._retWide = true;
     if (func.sigText) spec._proto = protoText(func.sigText);
     if (kind === 'rec') {
       spec._retCt = r.ctype.trim();
@@ -1400,6 +1446,7 @@
     if (g._retMask) out._retMask = g._retMask;
     if (g._retPack) out._retPack = g._retPack;
     if (g._retConst) out._retConst = g._retConst;
+    if (g._retWide) out._retWide = true;
     return out;
   }
   /**
@@ -1416,6 +1463,7 @@
       const s0 = syncCall(c, env);
       const s = s0 === c ? JSON.parse(JSON.stringify(c)) : s0;
       if (files && files.length && !defined.has(s.func)) s._missing = true;
+      vlaDims(s, sp.N, constsOf(env));
       const r = String(s.ref || '').trim();
       if (r) {
         if (testFns === null)
@@ -1432,6 +1480,12 @@
   }
 
   const fmtR = (x) => (Math.abs(x) >= 1e6 ? x.toExponential(2) : String(x));
+  /** Value v outside the data range of argument a: for 64-bit types the limit is what JS numbers hold exactly (the
+   *  data are generated as numbers), not the range of the C type, and the message says so. */
+  const outOfType = (v, a, tlo, thi) =>
+    BIG_RANGE[a.type]
+      ? `${v} jest poza zakresem danych, które generator zapisuje dokładnie dla ${a._ctype || CTYPE[a.type]} (${fmtR(tlo)}…${fmtR(thi)}, czyli ±(2^53 − 1)).`
+      : `${v} nie mieści się w typie ${a._ctype || CTYPE[a.type]} (${fmtR(tlo)}…${fmtR(thi)}).`;
   /** Names of the files the harness generates for every build (a user file with such a name would be replaced). */
   const RESERVED_RE = /^(testy\.c|cl_main\.c|cl_user\.h|cl_harness\.[ch]|cl_startup\.c|cl_link\.ld)$/i;
   /** Functions to measure, from the code as it is now (no compiling): not static, not main. [{name, file, fn}] */
@@ -1451,7 +1505,9 @@
   /** A function of a C++ file that C code can call once it gets extern "C" (no template, method, reference or
    *  default argument). */
   function cCallable(fn) {
-    if (/\btemplate\b|::|\boperator\b/.test(fn.sigText || '')) return false;
+    // constexpr i consteval to funkcje inline (C++ [dcl.constexpr]): bez wywołania w C++ nie ma ich w programie,
+    // a prototyp z „constexpr” nie kompiluje się w cl_main.c
+    if (/\btemplate\b|::|\boperator\b|\bconstexpr\b|\bconsteval\b/.test(fn.sigText || '')) return false;
     return !(fn.params || []).some((p) => /&|=/.test(String(p.text || '').replace(/\[[^\]]*\]/g, '')));
   }
   function funcList(files) {
@@ -2062,8 +2118,33 @@
   function lenRefs(call) {
     const r = new Set();
     for (const a of call.args || [])
-      if (a.kind === 'buf') for (const m of String(a.len || '').match(/[A-Za-z_]\w*/g) || []) r.add(m);
+      if (a.kind === 'buf') {
+        for (const m of String(a.len || '').match(/[A-Za-z_]\w*/g) || []) r.add(m);
+        for (const d of a._vla || []) r.add(d); // wymiar tablicy o zmiennej długości: ta sama wartość w zestawach
+      }
     return r;
+  }
+  /**
+   * Inner dimensions of variable length arrays (int m[n][n]) from the values of their parameters in data set 1
+   * (those keep one value in every set): _inner "[4]" and _innerN like a constant array. Not computable (n = 0,
+   * a value the generator does not know): _vlaBad, which checkSpec reports.
+   */
+  function vlaDims(call, N, consts) {
+    const sc0 = {};
+    for (const a of call.args || []) if (a.kind === 'val') sc0[a.name] = scalarVal(a, 0, N, consts, 0, '').n;
+    for (const a of call.args || []) {
+      if (!a._vla || a.kind !== 'buf') continue;
+      const n = a._vla.map((d) => evalLen(d, sc0, N, consts));
+      delete a._vlaBad;
+      if (n.every((x) => Number.isInteger(x) && x >= 1 && x <= MAX_LEN)) {
+        a._inner = n.map((x) => `[${x}]`).join('');
+        a._innerN = n.reduce((x, y) => x * y, 1);
+      } else {
+        a._inner = n.map(() => '[1]').join('');
+        a._innerN = 1;
+        a._vlaBad = true;
+      }
+    }
   }
   /** A scalar that sets a buffer length (or equals N) keeps one value in every data set. */
   const fixedScalar = (a, refs) => refs.has(a.name) || String(a.value).trim() === 'N';
@@ -2118,6 +2199,17 @@
               .replace(/\b(inline|__inline__|__inline)\b\s*/g, '')
               .trim()};`,
           );
+      // f(int n, ...): harness przekazuje tylko nazwane parametry, więc va_arg czyta to, co akurat leży w rejestrach
+      // i na stosie (wynik zależy od buildu)
+      if (fn && fn.params.some((p) => p.text.trim() === '...'))
+        add(
+          ci,
+          null,
+          'func',
+          'warn',
+          `${call.func} ma zmienną liczbę argumentów („...”), a harness przekazuje tylko parametry nazwane. Jeśli funkcja czyta dalsze argumenty (va_arg), wynik zależy od buildu.`,
+          `Napisz main ręcznie z pełnym wywołaniem (${MAN_HINT}) albo zmierz funkcję pomocniczą bez „...”.`,
+        );
       const seed = sp.seed;
       const sc0 = {};
       call.args.forEach((a, ai) => {
@@ -2132,10 +2224,19 @@
             'type',
             'warn',
             `„${nm}”: generator nie umie przygotować tego argumentu${a._why ? ` (${a._why})` : ''}, więc funkcja nie zostanie wywołana.`,
-            'Napisz main ręcznie: Zaawansowane → własny harness.',
+            `Napisz main ręcznie: ${MAN_HINT}.`,
           );
           return;
         }
+        if (a._vlaBad)
+          add(
+            ci,
+            ai,
+            'len',
+            'err',
+            `„${nm}”: wymiar tablicy (${a._vla.join(' × ')}) musi mieć wartość od 1 do ${fmtR(MAX_LEN)}, a ma inną albo nieznaną.`,
+            `Ustaw ${a._vla.length > 1 ? 'parametry' : 'parametr'} ${a._vla.join(', ')} na liczbę dodatnią.`,
+          );
         if (a.kind === 'val') {
           const v = scalarVal(a, 0, N, consts, seed, visible);
           const [tlo, thi] = typeRange(a);
@@ -2156,8 +2257,8 @@
               ai,
               'value',
               'err',
-              `${a.value} nie mieści się w typie ${a._ctype || CTYPE[a.type]} (${fmtR(tlo)}…${fmtR(thi)}).`,
-              'Wpisz mniejszą wartość.',
+              `${a.value} nie mieści się w typie ${a._ctype || CTYPE[a.type]} (${BIG_RANGE[a.type] ? `${BIG_RANGE[a.type][0]}…${BIG_RANGE[a.type][1]}` : `${fmtR(tlo)}…${fmtR(thi)}`}).`,
+              v.below ? 'Wpisz większą wartość.' : 'Wpisz mniejszą wartość.',
             );
           else if (!isFloat(a.type) && isNum(String(a.value).trim()) && Number(a.value) !== Math.round(Number(a.value)))
             add(
@@ -2322,14 +2423,7 @@
       if (!isNum(v))
         add(ci, ai, k, 'err', `„${v}” nie jest liczbą.`, 'Wpisz liczbę albo zostaw puste (zakres domyślny).');
       else if (!fl && (Number(v) < tlo || Number(v) > thi))
-        add(
-          ci,
-          ai,
-          k,
-          'err',
-          `${v} nie mieści się w typie ${a._ctype || CTYPE[a.type]} (${fmtR(tlo)}…${fmtR(thi)}).`,
-          `Wpisz wartość od ${fmtR(tlo)} do ${fmtR(thi)}.`,
-        );
+        add(ci, ai, k, 'err', outOfType(v, a, tlo, thi), `Wpisz wartość od ${fmtR(tlo)} do ${fmtR(thi)}.`);
     }
     const [lo, hi] = rangeOf(a);
     if (isNum(a.min) || isNum(a.max))
@@ -2342,19 +2436,11 @@
   function checkData(a, ci, ai, add, len) {
     const [tlo, thi] = typeRange(a);
     const fl = isFloat(a.type);
-    const ct = a._ctype || CTYPE[a.type];
     if (a.fill === 'enum') return;
     if (a.fill === 'const') {
       if (!isNum(a.value)) add(ci, ai, 'const', 'err', `„${a.value}” nie jest liczbą.`, 'Wpisz liczbę.');
       else if (!fl && (Number(a.value) < tlo || Number(a.value) > thi))
-        add(
-          ci,
-          ai,
-          'const',
-          'err',
-          `${a.value} nie mieści się w typie ${ct} (${fmtR(tlo)}…${fmtR(thi)}).`,
-          `Wpisz wartość od ${fmtR(tlo)} do ${fmtR(thi)}.`,
-        );
+        add(ci, ai, 'const', 'err', outOfType(a.value, a, tlo, thi), `Wpisz wartość od ${fmtR(tlo)} do ${fmtR(thi)}.`);
       return;
     }
     if (a.fill === 'csv') {
@@ -2381,14 +2467,7 @@
       else {
         const over = !fl && toks.find((t) => Number(t) < tlo || Number(t) > thi);
         if (over)
-          add(
-            ci,
-            ai,
-            'csv',
-            'err',
-            `${over} nie mieści się w typie ${ct} (${fmtR(tlo)}…${fmtR(thi)}).`,
-            'Popraw dane albo zmień typ bufora w kodzie.',
-          );
+          add(ci, ai, 'csv', 'err', outOfType(over, a, tlo, thi), 'Popraw dane albo zmień typ bufora w kodzie.');
         else if (Number.isFinite(len) && toks.length !== len)
           add(
             ci,
@@ -2878,7 +2957,8 @@
         const many = new Set(),
           seen = new Set();
         for (const fn of scanOf(f.code).funcs) (seen.has(fn.name) ? many : seen).add(fn.name);
-        const cOk = (it) => !many.has(it.name) && !/\btemplate\b|::|\boperator\b|&|=/.test(it.text);
+        const cOk = (it) =>
+          !many.has(it.name) && !/\btemplate\b|::|\boperator\b|\bconstexpr\b|\bconsteval\b|&|=/.test(it.text);
         const decl = m.items.filter((it) => (it.k === 'proto' && it.name !== 'main' && cOk(it)) || it.k === 'var');
         // typy z nagłówka wariantu w tych prototypach (real_t, mode_t): nagłówek, jeśli nie ma w nim nic z C++
         const refs = new Set(decl.flatMap((it) => [...(it.refs || [])]));
@@ -3627,7 +3707,8 @@
     if (!call || !call.func) return out;
     if (retWatched(call)) {
       const rec = retKind(call) === 'rec';
-      const bytes = rec || OUTT[call.ret] == null;
+      // enum z 8 bajtami: harness wysyła jedną liczbę i64 (CL_T_I64), a nie bajty
+      const bytes = rec || (OUTT[call.ret] == null && !call._retWide);
       const type = bytes ? 'u8' : call.ret;
       out.push({
         key: 'ret',
@@ -3706,11 +3787,13 @@
     }
     const t = String(v == null ? '' : v).trim();
     if (ks.includes(t)) return { c: t, n: t in consts ? consts[t] : NaN };
+    const big = bigVal(t, a.type);
+    if (big) return big;
     const n = t === 'N' ? N : isCIdent(t) ? (t in consts ? consts[t] : NaN) : isNum(t) ? Number(t) : NaN;
     if (Number.isFinite(n)) {
       const [lo, hi] = typeRange(a);
       if (!isFloat(a.type) && (n < lo || n > hi))
-        return { c: lit(fit(n, a.type), a.type), n: fit(n, a.type), bad: 'range' };
+        return { c: lit(fit(n, a.type), a.type), n: fit(n, a.type), bad: 'range', below: n < lo };
       const f = fit(n, a.type);
       return { c: lit(f, a.type), n: f };
     }
@@ -3718,8 +3801,39 @@
     if (isCIdent(t) && isVisible(t, visible)) return { c: t, n: NaN };
     return { c: lit(0, a.type), n: NaN, bad: 'value' };
   }
+  // pełny zakres typów 64-bitowych (BigInt): wartość parametru wpisana przez użytkownika trafia do C bez zaokrąglenia
+  const BIG_RANGE = { i64: [-(2n ** 63n), 2n ** 63n - 1n], u64: [0n, 2n ** 64n - 1n] };
+  /**
+   * Integer literal for an int64_t / uint64_t parameter beyond 2^53 (JS numbers are exact only up to there):
+   * {c: exact C literal, n} or {…, bad: 'range'} outside the type; null for anything else.
+   */
+  function bigVal(t, type) {
+    const R = BIG_RANGE[type];
+    const m = R && /^([+-]?)(0x[0-9a-f]+|\d+)$/i.exec(t);
+    if (!m) return null;
+    let b = BigInt(m[2]);
+    if (m[1] === '-') b = -b;
+    if (b >= -(2n ** 53n) + 1n && b <= 2n ** 53n - 1n) return null; // dokładne jako liczba JS: zwykła ścieżka
+    const sfx = type === 'i64' ? 'LL' : 'ULL';
+    const c = (x) => (x === R[0] && type === 'i64' ? `(-${-x - 1n}LL - 1)` : `${x}${sfx}`);
+    if (b < R[0] || b > R[1]) {
+      const f = b < R[0] ? R[0] : R[1];
+      return { c: c(f), n: Number(f), bad: 'range', below: b < R[0] };
+    }
+    return { c: c(b), n: Number(b) };
+  }
   /** Data of a numeric input buffer in data set s: 1. as chosen, 2. random in the range, 3. extremes, then random. */
   function bufData(a, s, cnt, seed, ai) {
+    const d = bufData0(a, s, cnt, seed, ai);
+    if (!a._str || !d.length) return d;
+    // napis: dane losowe, sinus albo rampa bez własnego zakresu to znaki drukowalne ' '…'~' (bajt 0 w środku skracał
+    // napis), dane podane przez użytkownika zostają; ostatni element to '\0' w każdym zestawie danych
+    const gen = !FIXED_FILLS.has(a.fill) && !isNum(a.min) && !isNum(a.max);
+    const z = Array.from(d, (x) => (gen ? 32 + ((((x | 0) % 95) + 95) % 95) : x));
+    z[z.length - 1] = 0;
+    return z;
+  }
+  function bufData0(a, s, cnt, seed, ai) {
     const range = rangeOf(a);
     if (a.fill === 'enum')
       return a._consts && a._consts.length
@@ -3769,7 +3883,7 @@
         // typ, którego nie da się wypełnić danymi: bez wywołania (zamiast błędu kompilacji), testy działają dalej
         for (const a of bad)
           problems.push(
-            `${call.func}: parametr „${a.name}”${a._why ? ` (${a._why})` : ''} ma typ, którego generator nie obsługuje — napisz main ręcznie (zakładka harness).`,
+            `${call.func}: parametr „${a.name}”${a._why ? ` (${a._why})` : ''} ma typ, którego generator nie obsługuje — napisz main ręcznie (${MAN_HINT}).`,
           );
         body.push(
           `  /* ${call.func}: bez pomiaru — generator nie umie przygotować argumentu ${bad.map((a) => a.name).join(', ')} */`,
@@ -4017,6 +4131,7 @@
       };
       const retBase = `${call.func} → wynik`;
       const rt = call.ret,
+        rot = OUTT[rt] != null ? OUTT[rt] : call._retWide ? 8 : null, // typ CL_OUTPUT wyniku (null: bajty)
         rct = CTYPE[rt] || 'int32_t',
         recT = call._retCt || call.retC;
       // struktura z polem const nie da się przypisać: kopia bajtów zmiennej zainicjowanej wynikiem
@@ -4041,8 +4156,8 @@
           const n = nameOf(retBase, isRef);
           if (kind === 'num')
             o.push(
-              OUTT[rt] != null
-                ? `${ind}{ ${rct} cl_out = ${retVar}; CL_OUTPUT(${n}, &cl_out, 1, ${OUTT[rt]}); }`
+              rot != null
+                ? `${ind}{ ${rct} cl_out = ${retVar}; CL_OUTPUT(${n}, &cl_out, 1, ${rot}); }`
                 : `${ind}{ ${rct} cl_out = ${retVar}; CL_OUTPUT(${n}, &cl_out, sizeof cl_out, 7); }`,
             );
           else if (call._retPack) {
@@ -4077,8 +4192,8 @@
           );
           if (wRet)
             body.push(
-              OUTT[rt] != null
-                ? `    ${rct} cl_out = cl_ret; CL_OUTPUT(${nameOf(retBase)}, &cl_out, 1, ${OUTT[rt]}); }`
+              rot != null
+                ? `    ${rct} cl_out = cl_ret; CL_OUTPUT(${nameOf(retBase)}, &cl_out, 1, ${rot}); }`
                 : `    ${rct} cl_out = cl_ret; CL_OUTPUT(${nameOf(retBase)}, &cl_out, sizeof cl_out, 7); }`,
             );
           else body.push('    (void)cl_ret; }');

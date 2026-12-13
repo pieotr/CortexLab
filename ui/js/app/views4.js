@@ -171,7 +171,7 @@
     const mx = I.mix(sel.bench);
     const bnSegs = bn ? stallSegs(bn, sel.bench, 'przestój: ') : [];
     const mxSegs = mx.map((r) => ({ v: r.cyc, color: r.color, label: r.label }));
-    el.innerHTML = `<section class="band">
+    el.innerHTML = `<section class="band">${CL.ViewsHelpers.staleNote()}
       <div class="head2"><div><p class="eyebrow">Przegląd</p><h1>${nobr(h1)}</h1><p class="lede">${U.pl(list.length, 'build', 'buildy', 'buildów')}${spread > 1.05 ? ` (czasy od ${useUs ? U.fmtUs(f.cyc, f.mhz) : cyc(f.cyc)} do ${useUs ? U.fmtUs(rk.slowest.cyc, rk.slowest.mhz) : cyc(rk.slowest.cyc)})` : ''}, benchmark „${esc(f.bench.name)}”, ${esc([...new Set(list.map((m) => m.core.short + ' @ ' + m.mhz + ' MHz'))].join(', '))}${S.results.demo ? ' · <span class="tag">dane demo</span>' : ''}</p></div>
       <div class="row">${benchSel()}</div></div>
       <div class="kpis">
@@ -248,7 +248,7 @@
     const prov = conf.prov;
     const provTot = Object.values(prov).reduce((a, x) => a + x, 0) || 1;
 
-    el.innerHTML = `<section class="band">
+    el.innerHTML = `<section class="band">${CL.ViewsHelpers.staleNote()}
       <div class="head2"><div><p class="eyebrow">Analiza</p><h1>${nobr(esc(m.label))}</h1><p class="lede">${esc(m.core.name)} przy ${m.mhz} MHz, benchmark „${esc(b.name)}”, wariant ${esc(m.v.id)}${m.v.name && m.v.name !== m.v.id ? `: ${esc(m.v.name)}` : ''}.</p></div>
         <div class="row"><label class="fld">Build <select id="v4Key">${ks.map((k) => `<option value="${esc(k)}"${k === m.key ? ' selected' : ''}>${esc(M(k).label)}</option>`).join('')}</select></label>${benchSel()}</div></div>
       <div class="kpis">

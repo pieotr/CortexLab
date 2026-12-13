@@ -28,9 +28,14 @@ const run = (cmd, args, cwd) => {
   assert.equal(r.status, 0, `${cmd} ${args.join(' ')}\n${r.stderr}`);
   return r;
 };
-/** Builds the files in a new temporary folder; returns the path of a.elf. */
+const dirs = [];
+test.after(() => {
+  for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+});
+/** Builds the files in a new temporary folder (removed after the tests); returns the path of a.elf. */
 function build(cc, args, files) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-elfload-'));
+  dirs.push(dir);
   for (const [rel, code] of Object.entries(files)) fs.writeFileSync(path.join(dir, rel), code);
   const out = path.join(dir, 'a.elf');
   const src = Object.keys(files).filter((f) => !/\.ld$/.test(f));
@@ -40,13 +45,14 @@ function build(cc, args, files) {
 const parse = (file) => ELF.parseELF(new Uint8Array(fs.readFileSync(file)));
 const byName = (A, name) => A.fns.find((f) => f.name === name || f.aliases.includes(name));
 
+// vecInText: the vector table at the start of .text (one executable section from the flash origin)
 const LINK = (
   flash,
+  vecInText,
 ) => `MEMORY { FLASH (rx) : ORIGIN = ${flash}, LENGTH = 512K  RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 128K }
 ENTRY(Reset_Handler)
 SECTIONS {
-  .isr_vector : { KEEP(*(.isr_vector)) } > FLASH
-  .text : { *(.text*) *(.rodata*) } > FLASH
+${vecInText ? '' : '  .isr_vector : { KEEP(*(.isr_vector)) } > FLASH\n'}  .text : { ${vecInText ? 'KEEP(*(.isr_vector)) ' : ''}*(.text*) *(.rodata*) } > FLASH
   .data : { *(.data*) *(.ramfunc*) } > RAM AT > FLASH
   .bss : { *(.bss*) *(COMMON) } > RAM
 }
@@ -84,10 +90,10 @@ const GCC_ARGS = (ld) => [
 ];
 const cache = new Map();
 /** The test program linked with flash at `flash` (GCC or clang + lld). */
-function prog(flash, cc) {
-  const k = flash + cc;
+function prog(flash, cc, vecInText) {
+  const k = flash + cc + !!vecInText;
   if (!cache.has(k)) {
-    const files = Object.assign({ 'link.ld': LINK(flash) }, SRC);
+    const files = Object.assign({ 'link.ld': LINK(flash, vecInText) }, SRC);
     const args =
       cc === 'clang'
         ? [
@@ -263,14 +269,21 @@ for (const cc of ['gcc', 'clang'])
     { skip: cc === 'gcc' ? NO_GCC : !HAVE_CLANG && 'clang/ld.lld not available' },
     () => {
       const at0 = parse(prog('0x00000000', cc)),
-        at8 = parse(prog('0x08000000', cc));
+        at8 = parse(prog('0x08000000', cc)),
+        // the sequences at 0 then start inside an executable section: only "no function symbol at 0" drops them
+        atT = parse(prog('0x00000000', cc, true));
       assert.ok(!at0.funcs.some((f) => f.name === 'unused_big'), 'removed by the linker');
-      for (const elf of [at0, at8])
-        for (const f of elf.funcs.filter((x) => ['main', 'work', 'Reset_Handler'].includes(x.name)))
+      assert.equal(atT.sections.find((x) => x.name === '.text').addr, 0);
+      // every halfword of the real code keeps a row of its own source (main.c), none of unused.c
+      for (const elf of [at0, at8, atT]) {
+        const fns = elf.funcs.filter((x) => ['main', 'work', 'Reset_Handler'].includes(x.name));
+        assert.ok(fns.length >= 2, fns.map((f) => f.name).join());
+        for (const f of fns)
           for (let a = f.addr; a < f.addr + f.size; a += 2) {
             const lf = ELF.lineFor(elf, a);
-            if (lf) assert.doesNotMatch(lf.file, /unused\.c$/, `${f.name}+${a - f.addr}`);
+            assert.match((lf && lf.file) || 'no row', /main\.c$/, `${f.name}+${a - f.addr}`);
           }
+      }
       // the same categories and source files as the build at 0x08000000
       const key = (A) => A.fns.map((f) => [f.name, f.cat, path.basename(f.path || '')].join(' ')).sort();
       const core = CL.Timing.CORES.m4;
@@ -320,13 +333,52 @@ test('function in RAM (.data, VMA ≠ LMA): analysed from its code, counted as .
   assert.equal(st.cat.data, elf.byName['.data'].size);
   assert.equal(st.ram, st.cat.data + st.cat.bss);
   assert.equal(st.flash, st.cat.text + st.cat.rodata + st.cat.data);
-  // emulator profile: code in flash and in RAM, one small index per region instead of one spanning 0x08… to 0x20…
-  const run = CL.Machine.run(elf, { core: CL.Timing.CORES.m4, call: { name: 'main' }, maxIns: 1e5 });
+  // emulator profile: code in flash and in RAM; the function index of the profile covers the code of each region,
+  // not the whole span from 0x08000000 to 0x20000000 (one entry per halfword there would take 0.8 GB)
+  // (a freshly parsed file: EA.analyze above has already built the index of `elf`, so the run would not show it)
+  const fresh = parse(prog('0x08000000'));
+  // resident memory, not memoryUsage().arrayBuffers: Electron's Node (ELECTRON_RUN_AS_NODE) reports 0 for that
+  const mem0 = process.memoryUsage().rss;
+  const run = CL.Machine.run(fresh, { core: CL.Timing.CORES.m4, call: { name: 'main' }, maxIns: 1e5 });
+  const grew = process.memoryUsage().rss - mem0;
   assert.equal(run.halted.kind, 'return');
   assert.ok(run.funcs.find((f) => f.name === 'ramfn').self > 0, 'cycles of ramfn are attributed to it');
-  assert.ok(elf._fidx.arr.length < 1 << 16, `index of ${elf._fidx.arr.length} entries`);
-  assert.equal(elf._fidx.regions, 2);
+  assert.ok(grew < 256e6, `the run took ${(grew / 1e6).toFixed(0)} MB more memory`);
 });
+
+test(
+  'a global in .data (VMA ≠ LMA) that no code writes: the loop bound is its initial value from the flash copy',
+  {
+    skip: NO_GCC,
+  },
+  () => {
+    // `count` lives in RAM (VMA) and its initial value 37 in flash (LMA, `AT > FLASH`); the startup code here does not
+    // copy .data, so only the flash copy holds 37. The static analysis reads the value at the LMA (ELF: p_paddr of the
+    // segment holding .data); the emulator run copies .data like a startup code would and runs the loop 37 times.
+    const elf = parse(
+      build('arm-none-eabi-gcc', GCC_ARGS('link.ld'), {
+        'link.ld': LINK('0x08000000'),
+        'main.c': `volatile int sink;
+void Reset_Handler(void);
+__attribute__((section(".isr_vector"), used)) const void *vt[2] = {(void *)0x20010000u, Reset_Handler};
+int count = 37;
+__attribute__((noinline)) int work(void) { int s = 0; for (int i = 0; i < count; i++) s += i ^ sink; return s; }
+int main(void) { sink = work(); return 0; }
+void Reset_Handler(void) { main(); for (;;); }
+`,
+      }),
+    );
+    const data = elf.byName['.data'];
+    assert.ok(data.addr >>> 28 === 2 && data.lma >>> 24 === 8, 'count: VMA in RAM, LMA in flash');
+    const A = EA.analyze(elf, { core: CL.Timing.CORES.m4, iters: 5 });
+    const loops = byName(A, 'work').loops.filter((L) => L.trips && L.trips.entry > 0);
+    assert.equal(loops.length, 1, JSON.stringify(byName(A, 'work').loops.map((L) => L.trips)));
+    assert.deepEqual([loops[0].trips.kind, loops[0].trips.n], ['const', 37]);
+    const run = CL.Machine.run(elf, { core: CL.Timing.CORES.m4, call: { name: 'work' }, maxIns: 1e5 });
+    assert.equal(run.halted.kind, 'return');
+    assert.equal(run.ret.r0, (36 * 37) / 2, 'sink = 0: the sum of 0 … 36');
+  },
+);
 
 // ---------------------------------------------------------------- symbols
 test(

@@ -37,6 +37,17 @@ class SplitCmd(unittest.TestCase):
             self.assertTrue(procs.split_cmd('-DX="a', windows=windows))
 
 
+class QuoteCmd(unittest.TestCase):
+    def test_windows_commands_use_cmd_quoting(self):
+        cmd = [r"C:\Program Files\ST\bin\arm-none-eabi-gcc.exe", "-DX=a b", "-c", r"C:\Users\Paweł\kod.c"]
+        with mock.patch.object(procs, "IS_WIN", True):
+            line = procs.quote_cmd(cmd)
+        self.assertEqual(line, r'"C:\Program Files\ST\bin\arm-none-eabi-gcc.exe" "-DX=a b" -c C:\Users\Paweł\kod.c')
+        self.assertEqual(procs.split_cmd(line, windows=True), cmd)
+        with mock.patch.object(procs, "IS_WIN", False):
+            self.assertEqual(procs.quote_cmd(["gcc", "a b"]), "gcc 'a b'")
+
+
 class SanitizeName(unittest.TestCase):
     def test_safe_characters(self):
         self.assertEqual(procs.sanitize_name("a b/c:d.c"), "a_b_c_d.c")
@@ -58,6 +69,14 @@ class SanitizeName(unittest.TestCase):
             self.assertTrue(safe.endswith(ext), safe)
             self.assertLessEqual(len(safe), 60)
         self.assertEqual(procs.sanitize_name("a" * 100 + ".c", limit=120), "a" * 100 + ".c")
+
+    def test_windows_device_names_become_files(self):
+        # reserved names in every folder (Microsoft, "Naming Files, Paths, and Namespaces"); a trailing dot is dropped
+        self.assertEqual(procs.sanitize_name("nul.c"), "_nul.c")
+        self.assertEqual(procs.sanitize_name("CON.h"), "_CON.h")
+        self.assertEqual(procs.sanitize_name("com1"), "_com1")
+        self.assertEqual(procs.sanitize_name("console.c"), "console.c")
+        self.assertEqual(procs.sanitize_name("x.c."), "x.c_")
 
     def test_names_that_meet_in_one_file_are_an_error(self):
         self.assertEqual(procs.sanitize_names(["a b.c", "x.h"]), {"a b.c": "a_b.c", "x.h": "x.h"})
@@ -123,6 +142,45 @@ class Run(unittest.TestCase):
             procs._kill_tree(proc)
         self.assertEqual(run.call_args[0][0], ["taskkill", "/T", "/F", "/PID", "4321"])
         proc.kill.assert_called_once()
+
+
+class Stop(unittest.TestCase):
+    """Cancel from the UI: ``stop`` is polled while the program runs."""
+
+    @unittest.skipIf(sys.platform == "win32", "uses a shell script")
+    def test_stop_kills_the_program_and_its_children(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            script = Path(tmp) / "slow.sh"
+            script.write_text(f'#!/bin/sh\nsleep 30 &\necho $! > "{pid_file}"\nwait\n')
+            script.chmod(0o755)
+            flag = threading.Event()
+            threading.Timer(0.5, flag.set).start()
+            t0 = time.time()
+            code, out, _ = procs.run([str(script)], timeout=60, stop=flag.is_set)
+            self.assertEqual(code, procs.STOPPED)
+            self.assertIn("Przerwano", out)
+            self.assertLess(time.time() - t0, 5)
+            child = int(pid_file.read_text())
+        deadline = time.time() + 5
+        while time.time() < deadline and _alive(child):
+            time.sleep(0.05)
+        self.assertFalse(_alive(child), "the child of the stopped program is still running")
+
+    def test_stopped_before_the_start_runs_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mark = Path(tmp) / "ran"
+            prog = f"open({str(mark)!r}, 'w').close()"
+            code, out, secs = procs.run([sys.executable, "-c", prog], stop=lambda: True)
+            self.assertEqual((code, secs), (procs.STOPPED, 0.0))
+            self.assertIn("nie uruchomiono", out)
+            self.assertFalse(mark.exists())
+
+    def test_output_is_kept_while_polling(self):
+        prog = "import sys, time\nfor i in range(3):\n    print(i, flush=True); time.sleep(0.3)\nprint('x' * 200000)"
+        code, out, _ = procs.run([sys.executable, "-c", prog], stop=lambda: False)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "0\n1\n2\n" + "x" * 200000 + "\n")
 
 
 class StopAll(unittest.TestCase):

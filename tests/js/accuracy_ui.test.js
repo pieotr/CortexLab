@@ -122,7 +122,7 @@ test('without the helper or a host C compiler the tab says what to install', () 
   assert.match(strip(h), /długość, stała 256/);
   assert.match(h, /data-oq="@ret"/);
   assert.match(strip(h), /Wstaw albo napisz wzorzec w kroku 1/);
-  assert.match(h, /id="accRun" disabled/);
+  assert.match(h, /<button[^>]*id="accRun"[^>]*\sdisabled/);
   assert.doesNotMatch(h, /Q-1\.16/, 'signed formats end at Q15');
   assert.match(h, /<option value="15">Q15<\/option>/);
   // ułamkowe wejścia i całkowity wynik: podpowiedź formatu wyniku
@@ -257,7 +257,7 @@ test('results: summary table, a tie marks no winner, identical spreads are named
   assert.match(h, /A · konfiguracja 0 najmniejszy RMS/);
   assert.doesNotMatch(h, /identyczne błędy/);
   assert.match(raw, /data-hown="0"/);
-  assert.match(raw, /data-hmode="own" class="on"/);
+  assert.match(raw, /data-hmode="own"[^>]*aria-pressed="true"/);
   // błędy w jednostkach wartości zamiast LSB
   h = strip(draw());
   assert.match(h, /1,225 LSB/, 'RMS in LSB');
@@ -268,11 +268,26 @@ test('results: summary table, a tie marks no winner, identical spreads are named
   S.acc.units = 'lsb';
 });
 
+test('results: implementation labels from the project (variant name, configuration) are shown as text', () => {
+  const L = 2 ** -30;
+  S.accRes = fakeRes([
+    [0, L, -L, 2 * L],
+    [0, 100 * L, -100 * L, 200 * L],
+  ]);
+  S.accRes.impls[0].label = 'A <img src=x onerror=alert(1)>';
+  const raw = draw();
+  assert.doesNotMatch(raw, /<img/);
+  assert.match(raw, /A &lt;img src=x onerror=alert\(1\)&gt;/);
+});
+
 test('results: errors as large as the output range are reported as overflow', () => {
-  S.accRes = fakeRes([[0, 4, -4, 8]]); // Q1.30: zakres −2 … 2, błąd 8 to zawinięcie
+  // Q1.30 (int32): zakres −2 … 2; jedno zawinięcie int32 to błąd 2³² LSB = 2³² · 2⁻³⁰ = 4
+  S.accRes = fakeRes([[0, 4, 0, -4]]);
   const h = strip(draw());
-  assert.match(h, /Przepełnienie:/);
-  assert.match(h, /Q1\.30/);
+  assert.match(h, /Przepełnienie: błąd w A · konfiguracja 0 sięga zakresu formatu wyjścia \(Q1\.30: -2 … 2\)/);
+  // duży, ale zwykły błąd zaokrągleń (1/8 zakresu) to nie przepełnienie
+  S.accRes = fakeRes([[0, 0.25, -0.25, 0.125]]);
+  assert.doesNotMatch(strip(draw()), /Przepełnienie:/);
   S.accRes = null;
 });
 
